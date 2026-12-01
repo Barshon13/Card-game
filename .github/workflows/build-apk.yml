@@ -15,10 +15,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Setup Java 21 (Temurin)
         uses: actions/setup-java@v4
@@ -26,72 +26,30 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Install dependencies & build web assets
         run: |
-          npm install
+          npm install --no-audit --no-fund
           npm run build
 
-      - name: Install Capacitor & sync Android project
+      - name: Install Capacitor 7 & sync Android project
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           if [ ! -d "android" ]; then
             npx cap add android
           fi
           npx cap sync android
 
       - name: Patch AndroidManifest.xml (Landscape lock & Bluetooth/Wi-Fi permissions)
-        run: |
-          node -e '
-          const fs = require("fs");
-          const manifestPath = "android/app/src/main/AndroidManifest.xml";
-          let xml = fs.readFileSync(manifestPath, "utf8");
-
-          // 1. Lock .MainActivity orientation to sensorLandscape
-          const activityRegex = /<activity\b[^>]*android:name="[^"]*\.MainActivity"[^>]*>/s;
-          if (!activityRegex.test(xml)) {
-            throw new Error("Could not locate .MainActivity in AndroidManifest.xml");
-          }
-          xml = xml.replace(activityRegex, (tag) => {
-            if (/android:screenOrientation="[^"]*"/.test(tag)) {
-              return tag.replace(/android:screenOrientation="[^"]*"/, "android:screenOrientation=\"sensorLandscape\"");
-            }
-            return tag.replace(/>$/, " android:screenOrientation=\"sensorLandscape\">");
-          });
-
-          // 2. Inject required network, Wi-Fi, Bluetooth, Nearby & location permissions
-          const permissions = [
-            "android.permission.INTERNET",
-            "android.permission.ACCESS_WIFI_STATE",
-            "android.permission.CHANGE_WIFI_STATE",
-            "android.permission.BLUETOOTH",
-            "android.permission.BLUETOOTH_ADMIN",
-            "android.permission.BLUETOOTH_ADVERTISE",
-            "android.permission.BLUETOOTH_CONNECT",
-            "android.permission.BLUETOOTH_SCAN",
-            "android.permission.NEARBY_WIFI_DEVICES",
-            "android.permission.ACCESS_FINE_LOCATION"
-          ];
-
-          const missingLines = permissions
-            .filter((perm) => !xml.includes(`android:name="${perm}"`))
-            .map((perm) => `    <uses-permission android:name="${perm}" />`);
-
-          if (missingLines.length > 0) {
-            xml = xml.replace(
-              "</manifest>",
-              `${missingLines.join("\n")}\n</manifest>`
-            );
-          }
-
-          fs.writeFileSync(manifestPath, xml, "utf8");
-          console.log("Patched AndroidManifest.xml successfully.");
-          '
+        run: node scripts/patch-android-manifest.mjs
 
       - name: Build Debug APK via Gradle
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
 
       - name: Upload Dak Android APK Artifact
         uses: actions/upload-artifact@v4
