@@ -1,0 +1,101 @@
+name: Build Dak Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies & build web assets
+        run: |
+          npm install
+          npm run build
+
+      - name: Install Capacitor & sync Android project
+        run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/android
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Patch AndroidManifest.xml (Landscape lock & Bluetooth/Wi-Fi permissions)
+        run: |
+          node -e '
+          const fs = require("fs");
+          const manifestPath = "android/app/src/main/AndroidManifest.xml";
+          let xml = fs.readFileSync(manifestPath, "utf8");
+
+          // 1. Lock .MainActivity orientation to sensorLandscape
+          const activityRegex = /<activity\b[^>]*android:name="[^"]*\.MainActivity"[^>]*>/s;
+          if (!activityRegex.test(xml)) {
+            throw new Error("Could not locate .MainActivity in AndroidManifest.xml");
+          }
+          xml = xml.replace(activityRegex, (tag) => {
+            if (/android:screenOrientation="[^"]*"/.test(tag)) {
+              return tag.replace(/android:screenOrientation="[^"]*"/, "android:screenOrientation=\"sensorLandscape\"");
+            }
+            return tag.replace(/>$/, " android:screenOrientation=\"sensorLandscape\">");
+          });
+
+          // 2. Inject required network, Wi-Fi, Bluetooth, Nearby & location permissions
+          const permissions = [
+            "android.permission.INTERNET",
+            "android.permission.ACCESS_WIFI_STATE",
+            "android.permission.CHANGE_WIFI_STATE",
+            "android.permission.BLUETOOTH",
+            "android.permission.BLUETOOTH_ADMIN",
+            "android.permission.BLUETOOTH_ADVERTISE",
+            "android.permission.BLUETOOTH_CONNECT",
+            "android.permission.BLUETOOTH_SCAN",
+            "android.permission.NEARBY_WIFI_DEVICES",
+            "android.permission.ACCESS_FINE_LOCATION"
+          ];
+
+          const missingLines = permissions
+            .filter((perm) => !xml.includes(`android:name="${perm}"`))
+            .map((perm) => `    <uses-permission android:name="${perm}" />`);
+
+          if (missingLines.length > 0) {
+            xml = xml.replace(
+              "</manifest>",
+              `${missingLines.join("\n")}\n</manifest>`
+            );
+          }
+
+          fs.writeFileSync(manifestPath, xml, "utf8");
+          console.log("Patched AndroidManifest.xml successfully.");
+          '
+
+      - name: Build Debug APK via Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Dak Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dak-Card-Game-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
