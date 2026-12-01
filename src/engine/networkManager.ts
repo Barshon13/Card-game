@@ -1,3 +1,23 @@
+/**
+ * ============================================================================
+ * FIREBASE REALTIME DATABASE (v10+) CONFIGURATION — ONLINE ROOM CODE MODE
+ * ----------------------------------------------------------------------------
+ * Uncomment and paste your Firebase project's Realtime Database credentials
+ * below before building your Android APK via Capacitor. When left commented,
+ * NetworkManager automatically uses its safe offline/browser preview fallback
+ * (BroadcastChannel + localStorage cross-tab sync) with zero errors.
+ * ============================================================================
+ */
+// export const FIREBASE_CONFIG = {
+//   apiKey: 'YOUR_FIREBASE_API_KEY',
+//   authDomain: 'your-dak-project.firebaseapp.com',
+//   databaseURL: 'https://your-dak-project-default-rtdb.asia-southeast1.firebasedatabase.app',
+//   projectId: 'your-dak-project',
+//   storageBucket: 'your-dak-project.appspot.com',
+//   messagingSenderId: '123456789012',
+//   appId: '1:123456789012:web:abcdef1234567890',
+// };
+
 import {
   AvatarId,
   DEFAULT_PRIVATE_TEAM_NAMES,
@@ -9,6 +29,10 @@ import { MatchIdentityConfig, SeatId, TeamId } from './types';
 
 export type NetworkChannel = 'firebase' | 'bluetooth' | 'hotspot';
 export type PrivateMatchFormat = '4_HUMANS' | '2_HUMANS_2_BOTS';
+
+export const HOTSPOT_WS_ENDPOINT = 'ws://192.168.43.1:8080';
+export const NEARBY_SERVICE_ID = 'com.dak.cardgame.nearby';
+export const NEARBY_STRATEGY = 'P2P_STAR' as const;
 
 export interface NetworkSeatState {
   seatNumber: 1 | 2 | 3 | 4;
@@ -23,7 +47,7 @@ export interface NetworkSeatState {
 }
 
 export interface PrivateRoomState {
-  roomCode: string;
+  roomCode: string; // 4-digit numeric code (e.g., "4829")
   channel: NetworkChannel;
   matchFormat: PrivateMatchFormat;
   hostPlayerId: string;
@@ -64,21 +88,35 @@ type NetworkMessage =
 
 type RoomListener = (room: PrivateRoomState | null) => void;
 
-const BROADCAST_CHANNEL_NAME = 'dak_network_manager_v1';
-const STORAGE_ROOM_PREFIX = 'dak_private_room_v1_';
+const BROADCAST_CHANNEL_NAME = 'dak_network_manager_v2';
+const STORAGE_ROOM_PREFIX = 'dak_private_room_v2_';
 
-interface CapacitorNativeTransport {
-  broadcast?: (payload: string) => Promise<void> | void;
-  sendToHost?: (payload: string) => Promise<void> | void;
+interface CapacitorNearbyConnectionsPlugin {
+  startAdvertising?: (options: {
+    endpointName: string;
+    serviceId: string;
+    strategy: typeof NEARBY_STRATEGY;
+  }) => Promise<void> | void;
+  startDiscovery?: (options: {
+    serviceId: string;
+    strategy: typeof NEARBY_STRATEGY;
+  }) => Promise<void> | void;
+  sendPayload?: (options: { payload: string; endpointId?: string }) => Promise<void> | void;
+  stopAllEndpoints?: () => Promise<void> | void;
+  addListener?: (
+    eventName: 'payloadReceived',
+    listenerFunc: (data: { payload: string }) => void
+  ) => void;
 }
 
 declare global {
   interface Window {
+    FIREBASE_CONFIG?: {
+      databaseURL?: string;
+    };
     Capacitor?: {
       Plugins?: {
-        DakNearby?: CapacitorNativeTransport;
-        DakHotspot?: CapacitorNativeTransport;
-        DakFirebaseRoom?: CapacitorNativeTransport;
+        NearbyConnections?: CapacitorNearbyConnectionsPlugin;
       };
     };
   }
@@ -91,13 +129,12 @@ function createClientId(): string {
   return `dak-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/**
+ * Generates a crisp 4-digit numeric room code (1000–9999) for rapid sharing across phones.
+ */
 export function generatePrivateRoomCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = '';
-  for (let i = 0; i < 6; i++) {
-    out += chars[Math.floor(Math.random() * chars.length)];
-  }
-  return out;
+  const value = Math.floor(1000 + Math.random() * 9000);
+  return String(value);
 }
 
 function createInitialSeats(params: {
@@ -158,9 +195,11 @@ function createInitialSeats(params: {
 }
 
 /**
- * Unified NetworkManager for Dak Private Multiplayer Rooms.
- * Bridges Online Room Code (Firebase), Offline Bluetooth/Nearby, and Offline Wi-Fi Hotspot
- * with real-time username and custom team name synchronization across connected devices/tabs.
+ * Unified Host-Authoritative NetworkManager for Dak Private Multiplayer Rooms.
+ * Supports:
+ *  1. Online Room Code (Firebase Realtime Database v10+ REST/SDK bridge + browser fallback)
+ *  2. Offline Bluetooth / Nearby (window.Capacitor?.Plugins?.NearbyConnections, P2P_STAR)
+ *  3. Offline Hotspot (Local Wi-Fi WebSocket bridge at ws://192.168.43.1:8080 + safe fallback)
  */
 class DakNetworkManager {
   public readonly localPlayerId: string;
@@ -168,13 +207,16 @@ class DakNetworkManager {
   private pendingJoinCode: string | null = null;
   private listeners = new Set<RoomListener>();
   private bc: BroadcastChannel | null = null;
+  private hotspotSocket: WebSocket | null = null;
+  private nearbyListenerBound = false;
 
   constructor() {
     this.localPlayerId = createClientId();
-    this.initTransports();
+    this.initBrowserFallbackTransports();
+    this.bindCapacitorNearbyListener();
   }
 
-  private initTransports() {
+  private initBrowserFallbackTransports() {
     if (typeof window === 'undefined') return;
 
     if (typeof BroadcastChannel !== 'undefined') {
@@ -196,8 +238,90 @@ class DakNetworkManager {
         const room = JSON.parse(event.newValue) as PrivateRoomState;
         this.handleIncomingMessage({ type: 'ROOM_SYNC', room });
       } catch {
-        // Ignore malformed storage frames
+        // Ignore malformed frames
       }
+    });
+  }
+
+  private bindCapacitorNearbyListener() {
+    if (typeof window === 'undefined' || this.nearbyListenerBound) return;
+    const nearby = window.Capacitor?.Plugins?.NearbyConnections;
+    if (!nearby?.addListener) return;
+
+    try {
+      nearby.addListener('payloadReceived', ({ payload }) => {
+        try {
+          const parsed = JSON.parse(payload) as NetworkMessage;
+          this.handleIncomingMessage(parsed);
+        } catch {
+          // Ignore invalid payloads
+        }
+      });
+      this.nearbyListenerBound = true;
+    } catch {
+      // Safe preview fallback
+    }
+  }
+
+  private connectHotspotWebSocket() {
+    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+    // Avoid mixed-content WebSocket errors when running over HTTPS browser preview
+    if (window.location.protocol === 'https:') return;
+    if (
+      this.hotspotSocket &&
+      (this.hotspotSocket.readyState === WebSocket.OPEN ||
+        this.hotspotSocket.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    try {
+      const ws = new WebSocket(HOTSPOT_WS_ENDPOINT);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as NetworkMessage;
+          this.handleIncomingMessage(msg);
+        } catch {
+          // Ignore malformed JSON frames
+        }
+      };
+      ws.onerror = () => {
+        // Silently fall back to safe browser preview transport
+      };
+      ws.onclose = () => {
+        if (this.hotspotSocket === ws) {
+          this.hotspotSocket = null;
+        }
+      };
+      this.hotspotSocket = ws;
+    } catch {
+      this.hotspotSocket = null;
+    }
+  }
+
+  private closeHotspotWebSocket() {
+    if (this.hotspotSocket) {
+      try {
+        this.hotspotSocket.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.hotspotSocket = null;
+    }
+  }
+
+  private syncRoomToFirebaseRtdb(room: PrivateRoomState) {
+    if (typeof window === 'undefined') return;
+    const dbUrl = window.FIREBASE_CONFIG?.databaseURL;
+    if (!dbUrl) return;
+
+    const cleanBase = dbUrl.replace(/\/$/, '');
+    fetch(`${cleanBase}/dakRooms/${room.roomCode}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(room),
+    }).catch(() => {
+      // Safe fallback when offline or unconfigured
     });
   }
 
@@ -227,7 +351,7 @@ class DakNetworkManager {
         JSON.stringify(room)
       );
     } catch {
-      // Ignore quota errors
+      // Ignore storage quota restrictions
     }
   }
 
@@ -243,6 +367,9 @@ class DakNetworkManager {
   }
 
   private dispatchMessage(message: NetworkMessage, channel: NetworkChannel) {
+    const serialized = JSON.stringify(message);
+
+    // 1. Safe Browser Preview Sync (BroadcastChannel across local tabs)
     if (this.bc) {
       try {
         this.bc.postMessage(message);
@@ -251,16 +378,27 @@ class DakNetworkManager {
       }
     }
 
-    // Forward to native Capacitor transport bridge when packaged as an Android APK
-    if (typeof window !== 'undefined' && window.Capacitor?.Plugins) {
-      const serialized = JSON.stringify(message);
-      const plugin =
-        channel === 'firebase'
-          ? window.Capacitor.Plugins.DakFirebaseRoom
-          : channel === 'bluetooth'
-            ? window.Capacitor.Plugins.DakNearby
-            : window.Capacitor.Plugins.DakHotspot;
-      plugin?.broadcast?.(serialized);
+    // 2. Offline Bluetooth / Nearby (Capacitor NearbyConnections P2P_STAR)
+    if (channel === 'bluetooth' && typeof window !== 'undefined') {
+      const nearby = window.Capacitor?.Plugins?.NearbyConnections;
+      if (nearby?.sendPayload) {
+        try {
+          nearby.sendPayload({ payload: serialized });
+        } catch {
+          // Safe fallback
+        }
+      }
+    }
+
+    // 3. Offline Hotspot (Local Wi-Fi WebSocket ws://192.168.43.1:8080)
+    if (channel === 'hotspot') {
+      if (this.hotspotSocket && this.hotspotSocket.readyState === WebSocket.OPEN) {
+        try {
+          this.hotspotSocket.send(serialized);
+        } catch {
+          // Safe fallback
+        }
+      }
     }
   }
 
@@ -405,12 +543,50 @@ class DakNetworkManager {
   private commitHostRoom(room: PrivateRoomState) {
     this.currentRoom = room;
     this.persistRoomSnapshot(room);
+    if (room.channel === 'firebase') {
+      this.syncRoomToFirebaseRtdb(room);
+    }
     this.dispatchMessage({ type: 'ROOM_SYNC', room }, room.channel);
     this.emit();
   }
 
+  private activateChannelHardware(channel: NetworkChannel, role: 'host' | 'join', roomCode: string) {
+    if (channel === 'bluetooth' && typeof window !== 'undefined') {
+      this.closeHotspotWebSocket();
+      const nearby = window.Capacitor?.Plugins?.NearbyConnections;
+      if (role === 'host') {
+        try {
+          nearby?.startAdvertising?.({
+            endpointName: `DAK-${roomCode}`,
+            serviceId: NEARBY_SERVICE_ID,
+            strategy: NEARBY_STRATEGY,
+          });
+        } catch {
+          // Safe browser fallback
+        }
+      } else {
+        try {
+          nearby?.startDiscovery?.({
+            serviceId: NEARBY_SERVICE_ID,
+            strategy: NEARBY_STRATEGY,
+          });
+        } catch {
+          // Safe browser fallback
+        }
+      }
+      return;
+    }
+
+    if (channel === 'hotspot') {
+      this.connectHotspotWebSocket();
+      return;
+    }
+
+    this.closeHotspotWebSocket();
+  }
+
   /**
-   * Creates & hosts a new Private Room with strict match format and editable team names.
+   * Creates & hosts a new Host-Authoritative Private Room with a 4-digit room code.
    */
   public createRoom(params: {
     roomCode?: string;
@@ -420,7 +596,9 @@ class DakNetworkManager {
     hostAvatarId: AvatarId;
     teamNames?: TeamNames;
   }): PrivateRoomState {
-    const code = (params.roomCode ?? generatePrivateRoomCode()).toUpperCase();
+    const rawCode = (params.roomCode ?? generatePrivateRoomCode()).replace(/\D/g, '');
+    const code = rawCode.length === 4 ? rawCode : generatePrivateRoomCode();
+
     const teamNames: TeamNames = {
       X: sanitizeTeamName(
         params.teamNames?.X ?? DEFAULT_PRIVATE_TEAM_NAMES.X,
@@ -449,6 +627,7 @@ class DakNetworkManager {
     };
 
     this.pendingJoinCode = null;
+    this.activateChannelHardware(params.channel, 'host', code);
     this.commitHostRoom(room);
     return room;
   }
@@ -525,6 +704,7 @@ class DakNetworkManager {
 
   public setChannel(channel: NetworkChannel) {
     if (!this.currentRoom || this.currentRoom.hostPlayerId !== this.localPlayerId) return;
+    this.activateChannelHardware(channel, 'host', this.currentRoom.roomCode);
     this.commitHostRoom({
       ...this.currentRoom,
       channel,
@@ -610,7 +790,7 @@ class DakNetworkManager {
   }
 
   /**
-   * Attempts to join an existing Private Room over the chosen channel and syncs real username.
+   * Attempts to join an existing 4-digit Private Room and syncs real username across transports.
    */
   public joinRoom(params: {
     roomCode: string;
@@ -618,8 +798,9 @@ class DakNetworkManager {
     username: string;
     avatarId: AvatarId;
   }): { foundLocalSnapshot: boolean } {
-    const cleanCode = params.roomCode.trim().toUpperCase();
+    const cleanCode = params.roomCode.replace(/\D/g, '').slice(0, 4);
     this.pendingJoinCode = cleanCode;
+    this.activateChannelHardware(params.channel, 'join', cleanCode);
 
     this.dispatchMessage(
       {
@@ -665,6 +846,12 @@ class DakNetworkManager {
       },
       room.channel
     );
+    this.closeHotspotWebSocket();
+    try {
+      window.Capacitor?.Plugins?.NearbyConnections?.stopAllEndpoints?.();
+    } catch {
+      // Safe fallback
+    }
     this.currentRoom = null;
     this.pendingJoinCode = null;
     this.emit();

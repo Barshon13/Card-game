@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ClipboardList } from 'lucide-react';
 import { BiddingDock } from './components/BiddingDock';
 import {
   FirstTimeUsernameModal,
@@ -236,16 +235,38 @@ export default function App() {
                 <div className="relative w-full h-full max-h-[440px] sm:max-h-[490px] dak-leather-rim rounded-[96px] sm:rounded-[175px] md:rounded-[230px] p-2.5 sm:p-3.5 md:p-4 flex">
                   {/* Inner Rich Emerald Oval Felt */}
                   <div className="relative flex-1 dak-oval-felt rounded-[84px] sm:rounded-[160px] md:rounded-[214px] flex items-center justify-center overflow-visible">
-                    {/* Small Notepad / Scoreboard Icon on Top-Right Felt */}
+                    {/* Crisp White Notepad Icon on Top-Right Felt -> Opens Royal-Blue Scoreboard */}
                     <button
                       type="button"
                       onClick={() => setHistoryOpen(true)}
-                      aria-label="স্কোরবোর্ড ও রাউন্ড ইতিহাস"
-                      title="স্কোরবোর্ড ও রাউন্ড ইতিহাস"
-                      className="absolute top-3 right-6 sm:top-4 sm:right-12 z-30 px-2.5 py-1 rounded-xl bg-[#072114]/72 hover:bg-[#0B301E]/88 border border-[#E7BD4B]/38 shadow-md inline-flex items-center gap-1.5 text-[11px] font-bold text-[#F5E6BE] transition-colors cursor-pointer tabular-nums"
+                      aria-label="স্কোরবোর্ড খুলুন"
+                      title="স্কোরবোর্ড (Scoreboard)"
+                      className="group absolute top-2.5 right-6 sm:top-3.5 sm:right-12 z-30 flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/28 hover:bg-black/45 border border-white/25 shadow-lg transition-all active:scale-95 cursor-pointer tabular-nums"
                     >
-                      <ClipboardList className="w-3.5 h-3.5 text-[#F6D365] shrink-0" />
-                      <span>
+                      <svg
+                        viewBox="0 0 28 32"
+                        className="w-6 h-7 sm:w-7 sm:h-8 drop-shadow-[0_2px_4px_rgba(0,0,0,0.45)] shrink-0 group-hover:scale-105 transition-transform"
+                        aria-hidden="true"
+                      >
+                        <rect
+                          x="2.5"
+                          y="4.5"
+                          width="23"
+                          height="25.5"
+                          rx="3.5"
+                          fill="#FFFFFF"
+                          stroke="#CBD5E1"
+                          strokeWidth="1.2"
+                        />
+                        <rect x="6.5" y="1.5" width="3" height="5.5" rx="1.4" fill="#E2E8F0" stroke="#64748B" strokeWidth="0.8" />
+                        <rect x="12.5" y="1.5" width="3" height="5.5" rx="1.4" fill="#E2E8F0" stroke="#64748B" strokeWidth="0.8" />
+                        <rect x="18.5" y="1.5" width="3" height="5.5" rx="1.4" fill="#E2E8F0" stroke="#64748B" strokeWidth="0.8" />
+                        <line x1="6.5" y1="12" x2="21.5" y2="12" stroke="#1E40AF" strokeWidth="1.8" strokeLinecap="round" />
+                        <line x1="6.5" y1="17" x2="21.5" y2="17" stroke="#64748B" strokeWidth="1.4" strokeLinecap="round" />
+                        <line x1="6.5" y1="22" x2="18.5" y2="22" stroke="#64748B" strokeWidth="1.4" strokeLinecap="round" />
+                        <line x1="14" y1="10.5" x2="14" y2="25.5" stroke="#CBD5E1" strokeWidth="1" />
+                      </svg>
+                      <span className="text-[11px] font-black text-white drop-shadow">
                         {state.cumulativePoints.X}:{state.cumulativePoints.Y}
                       </span>
                     </button>

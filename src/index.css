@@ -107,12 +107,18 @@
   transform: scale(0.94);
 }
 
-/* Clean green circular D dealer badge */
-.dak-dealer-green {
-  background: radial-gradient(circle at 34% 28%, #4ade80 0%, #16a34a 52%, #14532d 100%);
+/* Clean golden circular D dealer badge */
+.dak-dealer-gold {
+  background: radial-gradient(circle at 32% 26%, #fff4b8 0%, #f5c842 46%, #b47812 100%);
   box-shadow:
-    0 3px 8px rgba(0, 0, 0, 0.55),
-    inset 0 1px 1px rgba(255, 255, 255, 0.55);
+    0 3px 9px rgba(0, 0, 0, 0.58),
+    inset 0 1px 1.5px rgba(255, 255, 255, 0.85);
+}
+
+/* Rotated vertical text for dark-navy left target strip inside Royal-Blue Scoreboard */
+.dak-vertical-strip-text {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
 }
 
 .dak-card-shadow {

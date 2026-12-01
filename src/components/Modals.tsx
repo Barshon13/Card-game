@@ -46,7 +46,7 @@ export const RulesModal: React.FC<RulesModalProps> = ({ open, onClose }) => {
                 <p className="text-[#C7DDD0]">
                   <strong className="text-white">টিম X:</strong> আপনি (দক্ষিণ) ও পার্টনার (উত্তর)।{' '}
                   <strong className="text-white">টিম Y:</strong> বট ১ (পশ্চিম) ও বট ২ (পূর্ব)।
-                  প্রতি রাউন্ডে সবুজ <strong className="text-[#4ADE80]">D</strong> ডিলার ব্যাজ ঘড়ির কাঁটার দিকে ঘোরে।
+                  প্রতি রাউন্ডে সোনালি <strong className="text-[#F6D365]">D</strong> ডিলার ব্যাজ ঘড়ির কাঁটার দিকে ঘোরে।
                   প্রথমে ৫টি করে তাস দেওয়া হয়, ডাক ও তুরুপ লুকানোর পর আরও ৪টি ও শেষ ৪টি করে তাস (মোট ১৩ তাস) দেওয়া হয়।
                 </p>
               </div>

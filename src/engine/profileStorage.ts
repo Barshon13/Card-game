@@ -40,7 +40,7 @@ export const DEFAULT_PROFILE: PlayerProfile = {
 
 export const DEFAULT_SETTINGS: GameSettings = {
   vibrationEnabled: true,
-  matchTargetScore: 100,
+  matchTargetScore: 50,
   offlineTeamNames: { ...DEFAULT_OFFLINE_TEAM_NAMES },
 };
 

@@ -23,13 +23,13 @@ interface PlayerSeatProps {
 }
 
 /**
- * Clean green circular "D" Dealer badge placed near the current dealer's rim.
+ * Golden circular "D" Dealer badge that rotates clockwise each round.
  */
 export const DealerBadge: React.FC<{ className?: string }> = ({ className = '' }) => (
   <span
     title="ডিলার"
     aria-label="ডিলার"
-    className={`dak-dealer-green inline-flex items-center justify-center w-6 h-6 rounded-full text-[11px] font-black text-white leading-none shrink-0 border-2 border-white ${className}`}
+    className={`dak-dealer-gold inline-flex items-center justify-center w-6 h-6 rounded-full text-[11px] font-black text-[#2C1602] leading-none shrink-0 border-2 border-[#FFF8D6] ${className}`}
   >
     D
   </span>

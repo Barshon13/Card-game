@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 import {
   generatePrivateRoomCode,
+  HOTSPOT_WS_ENDPOINT,
+  NEARBY_STRATEGY,
   NetworkChannel,
   networkManager,
   PrivateMatchFormat,
@@ -930,9 +932,9 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
   };
 
   const handleJoinAttempt = () => {
-    const cleaned = joinCode.trim().toUpperCase();
-    if (cleaned.length < 6) {
-      setJoinStatusBn('সঠিক ৬-অক্ষরের রুম কোড লিখুন।');
+    const cleaned = joinCode.replace(/\D/g, '').slice(0, 4);
+    if (cleaned.length < 4) {
+      setJoinStatusBn('সঠিক ৪-সংখ্যার রুম কোড লিখুন (যেমন: 4829)।');
       return;
     }
 
@@ -948,10 +950,10 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
     } else {
       setJoinStatusBn(
         channel === 'firebase'
-          ? `অনলাইন রুম ${cleaned} খোঁজা হচ্ছে... হোস্ট অনলাইন হলে "${profile.name}" যুক্ত হবে।`
+          ? `অনলাইন রুম ${cleaned} খোঁজা হচ্ছে... হোস্ট প্রস্তুত হলে "${profile.name}" যুক্ত হবে।`
           : channel === 'bluetooth'
-            ? `ব্লুটুথ (Nearby) রুম ${cleaned} খোঁজা হচ্ছে...`
-            : `Wi-Fi হটস্পট রুম ${cleaned} খোঁজা হচ্ছে...`
+            ? `ব্লুটুথ Nearby (${NEARBY_STRATEGY}) রুম ${cleaned} খোঁজা হচ্ছে...`
+            : `Wi-Fi হটস্পট (${HOTSPOT_WS_ENDPOINT}) রুম ${cleaned} খোঁজা হচ্ছে...`
       );
     }
   };
@@ -1377,25 +1379,28 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                   </div>
                 </>
               ) : (
-                /* JOIN ROOM VIEW */
+                /* JOIN ROOM VIEW (4-Digit Room Code) */
                 <div className="rounded-xl bg-[#051B11] border border-white/12 p-3.5 space-y-3">
                   <p className="text-xs text-[#C7DDD0] leading-relaxed">
                     {channel === 'firebase'
-                      ? `বন্ধুর তৈরি করা ৬-অক্ষরের রুম কোড লিখে "${profile.name}" নামে প্রাইভেট টেবিলে যোগ দিন।`
+                      ? `বন্ধুর তৈরি করা ৪-সংখ্যার রুম কোড লিখে "${profile.name}" নামে প্রাইভেট টেবিলে যোগ দিন।`
                       : channel === 'bluetooth'
-                        ? `ব্লুটুথ (Nearby) হোস্টের ৬-অক্ষরের রুম কোড দিয়ে "${profile.name}" নামে যুক্ত হোন।`
-                        : `হোস্টের Wi-Fi হটস্পটে যুক্ত হয়ে ৬-অক্ষরের রুম কোড দিয়ে "${profile.name}" নামে টেবিলে যোগ দিন।`}
+                        ? `ব্লুটুথ Nearby (${NEARBY_STRATEGY}) হোস্টের ৪-সংখ্যার রুম কোড দিয়ে "${profile.name}" নামে যুক্ত হোন।`
+                        : `হোস্টের Wi-Fi হটস্পট (${HOTSPOT_WS_ENDPOINT})-এ যুক্ত হয়ে ৪-সংখ্যার রুম কোড দিয়ে "${profile.name}" নামে টেবিলে যোগ দিন।`}
                   </p>
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={4}
                       value={joinCode}
                       onChange={(e) => {
-                        setJoinCode(e.target.value.toUpperCase().slice(0, 6));
+                        setJoinCode(e.target.value.replace(/\D/g, '').slice(0, 4));
                         setJoinStatusBn(null);
                       }}
-                      placeholder="৬-অক্ষরের রুম কোড"
-                      className="flex-1 h-10 px-3 rounded-lg bg-[#04140D] border border-white/20 text-sm font-black tracking-widest text-white uppercase focus:outline-none focus:border-[#4ADE80]"
+                      placeholder="৪-সংখ্যার কোড (যেমন: 4829)"
+                      className="flex-1 h-10 px-3 rounded-lg bg-[#04140D] border border-white/20 text-sm font-black tracking-[0.25em] text-white tabular-nums focus:outline-none focus:border-[#4ADE80]"
                       style={{ userSelect: 'text', WebkitUserSelect: 'text' }}
                     />
                     <button
