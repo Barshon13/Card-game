@@ -15,6 +15,7 @@ import java.net.URL
 @Immutable
 data class RemoteSponsorAd(
     val enabled: Boolean = false,
+    val admobEnabled: Boolean = false,
     val title: String = "Sponsored",
     val subtitle: String = "Tap to learn more",
     val imageUrl: String = "",
@@ -120,6 +121,7 @@ object RemoteAdsManager {
         val obj = JSONObject(raw)
         return RemoteSponsorAd(
             enabled = obj.optBoolean("enabled", false),
+            admobEnabled = obj.optBoolean("admobEnabled", false),
             title = obj.optString("title", "Sponsored").trim().take(60),
             subtitle = obj.optString("subtitle", "Tap to learn more").trim().take(90),
             imageUrl = obj.optString("imageUrl", "").trim(),

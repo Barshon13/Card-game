@@ -1,14 +1,10 @@
 {
   "enabled": false,
+  "admobEnabled": false,
   "title": "Sponsored",
   "subtitle": "Tap to learn more",
   "imageUrl": "",
   "clickUrl": "",
   "showOnHome": true,
-  "showAfterMatch": true,
-  "admobEnabled": true,
-  "showBannerOnHome": true,
-  "showInterstitialAfterMatch": true,
-  "bannerAdUnitId": "ca-app-pub-3940256099942544/6300978111",
-  "interstitialAdUnitId": "ca-app-pub-3940256099942544/1033173712"
+  "showAfterMatch": true
 }

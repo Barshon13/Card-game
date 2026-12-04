@@ -1,7 +1,9 @@
 package com.barshon.dak.engine
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.graphics.Bitmap
+import android.os.Bundle
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,6 +14,8 @@ import com.barshon.dak.network.NearbyBluetoothManager
 import com.barshon.dak.network.OnlineRoomManager
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
+import com.google.firebase.FirebaseApp
+import com.google.firebase.analytics.FirebaseAnalytics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -229,6 +233,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
         )
+
+        logAnalyticsEvent(FirebaseAnalytics.Event.APP_OPEN)
 
         // Remote Sponsor Ad loader (fails silently offline)
         viewModelScope.launch {
@@ -2096,6 +2102,20 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         humanObserver.resetForNewRound()
         if (!keepHistory) {
             hasRecordedCurrentMatchStats = false
+            val analyticsMode = when (mode) {
+                MatchMode.OFFLINE -> "offline"
+                MatchMode.PRIVATE -> if (_uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM) {
+                    "online_room"
+                } else {
+                    "bluetooth"
+                }
+            }
+            logAnalyticsEvent(
+                "match_started",
+                Bundle().apply {
+                    putString("mode", analyticsMode)
+                },
+            )
         }
         deckQueue = DakRulesAndAi.createShuffledDeck().toMutableList()
         val biddingOrder = DakRulesAndAi.getOrderStartingRightOf(dealerSeat)
@@ -2740,6 +2760,24 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             sfx.hapticTurnOrReveal()
             val localPoints = if (snap.localSeat.team == TeamId.X) newPointsX else newPointsY
             recordMatchStatsOnce(didWin = localDidWin, pointsEarned = localPoints)
+            val analyticsMode = when (snap.matchMode) {
+                MatchMode.OFFLINE -> "offline"
+                MatchMode.PRIVATE -> if (snap.privateRoom.channel == PrivateChannel.ONLINE_ROOM) {
+                    "online_room"
+                } else {
+                    "bluetooth"
+                }
+            }
+            logAnalyticsEvent(
+                "match_completed",
+                Bundle().apply {
+                    putString("mode", analyticsMode)
+                    putBoolean("did_win", localDidWin)
+                    putInt("rounds_played", snap.roundHistory.size + 1)
+                    putInt("score_x", newPointsX)
+                    putInt("score_y", newPointsY)
+                },
+            )
             if (snap.matchMode == MatchMode.OFFLINE) {
                 viewModelScope.launch {
                     prefsRepo.resetMatchProgress()
@@ -2772,6 +2810,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         hasRecordedCurrentMatchStats = true
         viewModelScope.launch {
             prefsRepo.recordMatchResult(won = didWin, pointsEarned = pointsEarned)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun logAnalyticsEvent(eventName: String, params: Bundle? = null) {
+        runCatching {
+            val app = getApplication<Application>()
+            if (FirebaseApp.getApps(app).isEmpty()) {
+                FirebaseApp.initializeApp(app)
+            }
+            if (FirebaseApp.getApps(app).isNotEmpty()) {
+                FirebaseAnalytics.getInstance(app).logEvent(eventName, params)
+            }
         }
     }
 

@@ -33,6 +33,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
@@ -46,8 +47,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -607,6 +610,59 @@ private fun ProfileStatBox(
     }
 }
 
+private const val PRIVACY_POLICY_URL = "YOUR_PRIVACY_POLICY_URL"
+
+private fun openPrivacyPolicyUrl(context: Context) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_POLICY_URL)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+    }
+}
+
+@Composable
+private fun PrivacyPolicyLinkRow(onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .dakPressScale(interaction)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF061B12))
+            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Security,
+                contentDescription = "Privacy Policy",
+                tint = DakColors.GoldSoft,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "Privacy Policy",
+                color = Color(0xFFE5F2EB),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.OpenInNew,
+            contentDescription = "Open Privacy Policy",
+            tint = Color(0xFF9FB8AA),
+            modifier = Modifier.size(15.dp),
+        )
+    }
+}
+
 @Composable
 fun SettingsModal(
     soundEnabled: Boolean,
@@ -619,6 +675,7 @@ fun SettingsModal(
     onResetMatch: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     var sound by remember(soundEnabled) { mutableStateOf(soundEnabled) }
     var vib by remember(vibrationEnabled) { mutableStateOf(vibrationEnabled) }
     var target by remember(matchTargetScore) { mutableIntStateOf(matchTargetScore) }
@@ -740,6 +797,8 @@ fun SettingsModal(
                 )
             }
 
+            PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
                     onClick = {
@@ -768,6 +827,7 @@ fun SettingsModal(
 
 @Composable
 fun RulesModal(onDismiss: () -> Unit) {
+    val context = LocalContext.current
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -797,6 +857,7 @@ fun RulesModal(onDismiss: () -> Unit) {
                 fontSize = 11.5.sp,
                 lineHeight = 16.sp,
             )
+            PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
             Button(
                 onClick = onDismiss,
                 colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
