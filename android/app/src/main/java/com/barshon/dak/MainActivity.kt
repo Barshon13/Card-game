@@ -506,7 +506,7 @@ private fun OnboardingFeltBackdrop() {
             ) {
                 PlayingCardCanvas(
                     card = card,
-                    isFaceUp = true,
+                    faceDown = false,
                     width = 74.dp,
                     height = 104.dp,
                 )
