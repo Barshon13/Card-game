@@ -1639,6 +1639,7 @@ private fun BiddingPanel(
                 val enabled = value >= minAllowed
                 val isRecommended = enabled && value == minAllowed
                 val chipInteraction = remember(value) { MutableInteractionSource() }
+                val onChipClick = remember(value, onBid) { { onBid(value) } }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -1675,7 +1676,8 @@ private fun BiddingPanel(
                             interactionSource = chipInteraction,
                             indication = null,
                             enabled = enabled,
-                        ) { onBid(value) },
+                            onClick = onChipClick,
+                        )
                 ) {
                     Text(
                         text = value.toString(),
@@ -1712,7 +1714,7 @@ private fun BiddingPanel(
                 ),
         ) {
             Text(
-                text = if (canPass) "PASS" else "FORCED: 7",
+                text = if (canPass) "PASS" else "Forced: 7",
                 color = Color.White,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Black,
@@ -1849,109 +1851,151 @@ private fun BottomPlayerHand(
                     // During TRICK_PLAY, strictly dim & lock all cards unless all 4 turn-lock conditions pass
                     val isIllegalDimmed = isTrickPlayPhase && !isLegal
 
-                    val offsetFromMid = idx - mid
-                    val spreadAngle = if (count <= 5) 2.2f else 1.15f
-                    val targetAngle = if (isSelected) 0f else offsetFromMid * spreadAngle
-                    val archY = abs(offsetFromMid) * (if (count <= 5) 1.3f else 0.65f)
-
-                    // Deal-in entrance spring animation when card first enters the hand
-                    val entryProgress = remember(card.id) { Animatable(0f) }
-                    LaunchedEffect(card.id) {
-                        entryProgress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(
-                                dampingRatio = 0.74f,
-                                stiffness = Spring.StiffnessMediumLow,
-                            ),
-                        )
-                    }
-
-                    var dragY by remember(card.id) { mutableFloatStateOf(0f) }
-
-                    // Smooth horizontal glide whenever cards are added, sorted, or played
-                    val animatedXDp by animateDpAsState(
-                        targetValue = stepDp * idx,
-                        animationSpec = spring(
-                            dampingRatio = 0.80f,
-                            stiffness = Spring.StiffnessMediumLow,
-                        ),
-                        label = "card_x",
+                    FannedHandCardItem(
+                        card = card,
+                        idx = idx,
+                        mid = mid,
+                        count = count,
+                        stepDp = stepDp,
+                        cardWidth = cardWidth,
+                        cardHeight = cardHeight,
+                        isSelected = isSelected,
+                        isLegal = isLegal,
+                        isPlayable = isPlayable,
+                        isIllegalDimmed = isIllegalDimmed,
+                        isHumanTrickTurn = isHumanTrickTurn,
+                        isHumanHideTrumpTurn = isHumanHideTrumpTurn,
+                        onCardTap = onCardTap,
+                        onCardSwipePlay = onCardSwipePlay,
+                        modifier = Modifier.align(Alignment.BottomStart),
                     )
-
-                    // Spring vertical lift: first tap rises -18dp with snappy spring(0.7f, 450f) & golden glow
-                    val liftDp by animateDpAsState(
-                        targetValue = when {
-                            isSelected -> (-18).dp
-                            isHumanTrickTurn && isLegal -> (archY - 6f).dp
-                            isIllegalDimmed -> (archY + 6f).dp
-                            else -> archY.dp
-                        },
-                        animationSpec = spring(
-                            dampingRatio = 0.7f,
-                            stiffness = 450f,
-                        ),
-                        label = "card_lift",
-                    )
-                    val rotZ by animateFloatAsState(
-                        targetValue = targetAngle,
-                        animationSpec = spring(stiffness = 450f),
-                        label = "card_rot",
-                    )
-                    val cardScale by animateFloatAsState(
-                        targetValue = if (isSelected) 1.07f else 1f,
-                        animationSpec = spring(
-                            dampingRatio = 0.7f,
-                            stiffness = 450f,
-                        ),
-                        label = "card_scale",
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .zIndex(if (isSelected || dragY < -6f) 45f else idx.toFloat())
-                            .graphicsLayer {
-                                val ep = entryProgress.value
-                                val dealDropY = with(density) { ((-95).dp * (1f - ep)).toPx() }
-                                translationX = with(density) { animatedXDp.toPx() }
-                                translationY = with(density) { liftDp.toPx() } + dragY + dealDropY
-                                rotationZ = if (dragY < -6f) 0f else rotZ * ep
-                                val s = (0.65f + 0.35f * ep) * (if (dragY < -10f) 1.07f else cardScale)
-                                scaleX = s
-                                scaleY = s
-                            }
-                            .then(
-                                if (isPlayable) {
-                                    Modifier.pointerInput(card.id, isPlayable) {
-                                        detectVerticalDragGestures(
-                                            onDragEnd = {
-                                                if (dragY < -38f) {
-                                                    onCardSwipePlay(card)
-                                                }
-                                                dragY = 0f
-                                            },
-                                            onDragCancel = { dragY = 0f },
-                                            onVerticalDrag = { _, dragAmount ->
-                                                dragY = (dragY + dragAmount).coerceIn(-120f, 0f)
-                                            },
-                                        )
-                                    }
-                                } else {
-                                    Modifier
-                                }
-                            ),
-                    ) {
-                        PlayingCardCanvas(
-                            card = card,
-                            highlightGold = isSelected || isHumanHideTrumpTurn,
-                            dimmed = isIllegalDimmed,
-                            width = cardWidth,
-                            height = cardHeight,
-                            onClick = if (isPlayable) ({ onCardTap(card) }) else null,
-                        )
-                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FannedHandCardItem(
+    card: Card,
+    idx: Int,
+    mid: Float,
+    count: Int,
+    stepDp: Dp,
+    cardWidth: Dp,
+    cardHeight: Dp,
+    isSelected: Boolean,
+    isLegal: Boolean,
+    isPlayable: Boolean,
+    isIllegalDimmed: Boolean,
+    isHumanTrickTurn: Boolean,
+    isHumanHideTrumpTurn: Boolean,
+    onCardTap: (Card) -> Unit,
+    onCardSwipePlay: (Card) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val offsetFromMid = idx - mid
+    val spreadAngle = if (count <= 5) 2.2f else 1.15f
+    val targetAngle = if (isSelected) 0f else offsetFromMid * spreadAngle
+    val archY = abs(offsetFromMid) * (if (count <= 5) 1.3f else 0.65f)
+
+    // Deal-in entrance spring animation when card first enters the hand
+    val entryProgress = remember(card.id) { Animatable(0f) }
+    LaunchedEffect(card.id) {
+        entryProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = 0.74f,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+        )
+    }
+
+    var dragY by remember(card.id) { mutableFloatStateOf(0f) }
+
+    // Smooth horizontal glide whenever cards are added, sorted, or played
+    val animatedXDp by animateDpAsState(
+        targetValue = stepDp * idx,
+        animationSpec = spring(
+            dampingRatio = 0.80f,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "card_x",
+    )
+
+    // Spring vertical lift: first tap rises -18dp with snappy spring(0.7f, 450f) & golden glow
+    val liftDp by animateDpAsState(
+        targetValue = when {
+            isSelected -> (-18).dp
+            isHumanTrickTurn && isLegal -> (archY - 6f).dp
+            isIllegalDimmed -> (archY + 6f).dp
+            else -> archY.dp
+        },
+        animationSpec = spring(
+            dampingRatio = 0.7f,
+            stiffness = 450f,
+        ),
+        label = "card_lift",
+    )
+    val rotZ by animateFloatAsState(
+        targetValue = targetAngle,
+        animationSpec = spring(stiffness = 450f),
+        label = "card_rot",
+    )
+    val cardScale by animateFloatAsState(
+        targetValue = if (isSelected) 1.07f else 1f,
+        animationSpec = spring(
+            dampingRatio = 0.7f,
+            stiffness = 450f,
+        ),
+        label = "card_scale",
+    )
+    val rememberedTap = remember(card.id, isPlayable, onCardTap) {
+        if (isPlayable) ({ onCardTap(card) }) else null
+    }
+
+    Box(
+        modifier = modifier
+            .zIndex(if (isSelected || dragY < -6f) 45f else idx.toFloat())
+            .graphicsLayer {
+                val ep = entryProgress.value
+                val dealDropY = with(density) { ((-95).dp * (1f - ep)).toPx() }
+                translationX = with(density) { animatedXDp.toPx() }
+                translationY = with(density) { liftDp.toPx() } + dragY + dealDropY
+                rotationZ = if (dragY < -6f) 0f else rotZ * ep
+                val s = (0.65f + 0.35f * ep) * (if (dragY < -10f) 1.07f else cardScale)
+                scaleX = s
+                scaleY = s
+            }
+            .then(
+                if (isPlayable) {
+                    Modifier.pointerInput(card.id, isPlayable, onCardSwipePlay) {
+                        detectVerticalDragGestures(
+                            onDragEnd = {
+                                if (dragY < -38f) {
+                                    onCardSwipePlay(card)
+                                }
+                                dragY = 0f
+                            },
+                            onDragCancel = { dragY = 0f },
+                            onVerticalDrag = { _, dragAmount ->
+                                dragY = (dragY + dragAmount).coerceIn(-120f, 0f)
+                            },
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            ),
+    ) {
+        PlayingCardCanvas(
+            card = card,
+            highlightGold = isSelected || isHumanHideTrumpTurn,
+            dimmed = isIllegalDimmed,
+            width = cardWidth,
+            height = cardHeight,
+            onClick = rememberedTap,
+        )
     }
 }

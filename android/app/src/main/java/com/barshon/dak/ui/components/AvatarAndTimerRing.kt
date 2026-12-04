@@ -82,16 +82,34 @@ fun IsolatedTurnTimerRing(
 ) {
     if (timer == null) return
 
-    val progress = remember(timer.turnKey) { Animatable(1f) }
+    val totalMs = (timer.totalSeconds.coerceIn(1, 20)) * 1000L
+    val initialProgress = remember(timer.turnKey) {
+        if (timer.turnDeadlineEpochMs > 0L) {
+            ((timer.turnDeadlineEpochMs - System.currentTimeMillis()).coerceIn(0L, totalMs).toFloat() / totalMs.toFloat())
+                .coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+    }
+    val progress = remember(timer.turnKey) { Animatable(initialProgress) }
     LaunchedEffect(timer.turnKey, isPaused) {
         if (isPaused) {
             progress.stop()
         } else {
-            val remainingMs = (timer.totalSeconds * 1000f * progress.value).toInt().coerceAtLeast(1)
+            val remainingMs = if (timer.turnDeadlineEpochMs > 0L) {
+                (timer.turnDeadlineEpochMs - System.currentTimeMillis()).coerceIn(1L, totalMs)
+            } else {
+                (totalMs * progress.value).toLong().coerceAtLeast(1L)
+            }
+            val startFrac = minOf(
+                progress.value,
+                (remainingMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f),
+            )
+            progress.snapTo(startFrac)
             progress.animateTo(
                 targetValue = 0f,
                 animationSpec = tween(
-                    durationMillis = remainingMs,
+                    durationMillis = remainingMs.toInt().coerceAtLeast(1),
                     easing = LinearEasing,
                 ),
             )

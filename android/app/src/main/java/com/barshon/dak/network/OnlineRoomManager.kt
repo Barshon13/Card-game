@@ -21,12 +21,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 /**
- * Firebase Realtime Database Online Room Manager (`rooms/{code}`) with:
- * - Explicit regional `DATABASE_URL` (`asia-southeast1` Singapore) so it never hangs on non-US databases
- * - 10-second connection timeout on room creation and join
- * - Background `Dispatchers.Default` callback processing so JSON parsing never touches Main thread
- * - `onDisconnect()` presence tracking (`players/{playerId}/online = false`) without deleting active rooms
- * - Auto-rejoin for both Clients & Host + clean `DISMISSED` match termination
+ * Low-latency Firebase Realtime Database Online Room Manager (`rooms/{code}`):
+ * - Explicit regional `DATABASE_URL` (`asia-southeast1`) + 10s connect timeout
+ * - Child-level listeners (`gameState`, `privateHands/{seat}`, `players`, `lastAction`, `status`, `quickChat`, `alerts`)
+ *   so gameplay turns NEVER re-download `players/*/avatarBase64` or rewrite the entire `rooms/{code}` node!
+ * - Background `Dispatchers.Default` snapshot & JSON processing (`onDataChange` never blocks `Dispatchers.Main`)
+ * - Proper `.info/connected` + `onDisconnect()` presence tracking & 45s rejoin support
  */
 class OnlineRoomManager(
     private val context: Context,
@@ -37,6 +37,7 @@ class OnlineRoomManager(
         players: Map<SeatId, String>,
         presence: Map<SeatId, Boolean>,
         avatars: Map<SeatId, String>,
+        playerIdsBySeat: Map<SeatId, String>,
         teamXName: String,
         teamYName: String,
         format: PrivateFormat,
@@ -65,26 +66,46 @@ class OnlineRoomManager(
     private var connectedListener: ValueEventListener? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     private var activeRoomRef: DatabaseReference? = null
     private var activePlayerPresenceRef: DatabaseReference? = null
-    private var roomListener: ValueEventListener? = null
+    private var statusRef: DatabaseReference? = null
+    private var statusListener: ValueEventListener? = null
+    private var playersRef: DatabaseReference? = null
+    private var playersListener: ValueEventListener? = null
+    private var modeRef: DatabaseReference? = null
+    private var modeListener: ValueEventListener? = null
+    private var teamXRef: DatabaseReference? = null
+    private var teamXListener: ValueEventListener? = null
+    private var teamYRef: DatabaseReference? = null
+    private var teamYListener: ValueEventListener? = null
+    private var gameStateRef: DatabaseReference? = null
+    private var gameStateListener: ValueEventListener? = null
+    private var quickChatRef: DatabaseReference? = null
+    private var quickChatListener: ValueEventListener? = null
     private var privateHandRef: DatabaseReference? = null
     private var privateHandListener: ValueEventListener? = null
-    private var packetsRef: DatabaseReference? = null
-    private var packetsListener: ChildEventListener? = null
+    private var lastActionRef: DatabaseReference? = null
+    private var lastActionListener: ChildEventListener? = null
     private var alertsRef: DatabaseReference? = null
     private var alertsListener: ChildEventListener? = null
+
     private val seenAlertKeys = HashSet<String>()
     private var listenStartedServerMs: Long = 0L
     private var lastSeenQuickChatId: String? = null
     private var lastDispatchedStateJson: String? = null
     private var dismissedNotified = AtomicBoolean(false)
 
+    @Volatile private var cachedFormat: PrivateFormat = PrivateFormat.TWO_FRIENDS_TWO_BOTS
+    @Volatile private var cachedTeamXName: String = "Team X"
+    @Volatile private var cachedTeamYName: String = "Team Y"
+    @Volatile private var cachedPlayers: Map<SeatId, String> = emptyMap()
+    @Volatile private var cachedPresence: Map<SeatId, Boolean> = emptyMap()
+    @Volatile private var cachedAvatars: Map<SeatId, String> = emptyMap()
+    @Volatile private var cachedPlayerIdsBySeat: Map<SeatId, String> = emptyMap()
+
     fun currentServerTimeMs(): Long = System.currentTimeMillis() + serverTimeOffsetMs
 
-    /**
-     * Host creates a unique 4-digit room (`1000..9999`) under `rooms/{code}` with a strict 10-second timeout.
-     */
     fun createRoom(
         hostId: String,
         hostName: String,
@@ -102,7 +123,7 @@ class OnlineRoomManager(
         val completed = AtomicBoolean(false)
         val timeoutRunnable = Runnable {
             if (completed.compareAndSet(false, true)) {
-                onError("Timed out (10s) creating room. Check internet & Firebase Realtime Database ($DATABASE_URL).")
+                onError("Timed out (10s) creating room. Check internet & Firebase Realtime Database.")
             }
         }
         mainHandler.postDelayed(timeoutRunnable, CONNECTION_TIMEOUT_MS)
@@ -110,7 +131,7 @@ class OnlineRoomManager(
         val initialPlayers = mutableMapOf<String, Any>(
             hostId to mutableMapOf<String, Any>(
                 "name" to cleanHostName,
-                "seat" to 0, // SeatId.SOUTH
+                "seat" to 0,
                 "seatName" to SeatId.SOUTH.name,
                 "online" to true,
                 "isBot" to false,
@@ -166,12 +187,6 @@ class OnlineRoomManager(
         }
     }
 
-    /**
-     * Client joins `rooms/{code}` with a strict 10-second timeout:
-     * - Validates room exists and is not DISMISSED
-     * - Automatically reclaims previous seat if `playerId` is rejoining
-     * - Writes real `playerName` under `players/{playerId}/name` and registers `onDisconnect()`
-     */
     fun joinRoom(
         code: String,
         playerId: String,
@@ -270,7 +285,7 @@ class OnlineRoomManager(
                 val candidateSeats = if (mode == "4_HUMANS") {
                     listOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST)
                 } else {
-                    listOf(SeatId.WEST) // North & East are locked bots in 2 Humans + 2 Bots
+                    listOf(SeatId.WEST)
                 }
                 val openSeat = candidateSeats.firstOrNull { it !in occupiedSeats }
                 if (openSeat == null) {
@@ -281,13 +296,7 @@ class OnlineRoomManager(
                     return@addOnSuccessListener
                 }
 
-                val seatIndex = when (openSeat) {
-                    SeatId.SOUTH -> 0
-                    SeatId.EAST -> 1
-                    SeatId.NORTH -> 2
-                    SeatId.WEST -> 3
-                }
-
+                val seatIndex = openSeat.seatIndex
                 val playerRef = ref.child("players").child(playerId)
                 val playerData = mutableMapOf<String, Any>(
                     "name" to cleanPlayerName,
@@ -322,9 +331,6 @@ class OnlineRoomManager(
         }
     }
 
-    /**
-     * Verifies if a saved active Online room is still live (`PLAYING` or `LOBBY`) for instant rejoin on app reopen.
-     */
     fun checkRoomActive(
         code: String,
         playerId: String,
@@ -381,9 +387,6 @@ class OnlineRoomManager(
         }
     }
 
-    /**
-     * Reattaches a Host back to their live Online room after app restart / network drop within 45s.
-     */
     fun rejoinAsHost(
         code: String,
         hostId: String,
@@ -398,6 +401,7 @@ class OnlineRoomManager(
             players: Map<SeatId, String>,
             presence: Map<SeatId, Boolean>,
             avatars: Map<SeatId, String>,
+            playerIdsBySeat: Map<SeatId, String>,
         ) -> Unit,
     ) {
         val cleanCode = code.trim()
@@ -440,7 +444,8 @@ class OnlineRoomManager(
             val format = if (mode == "4_HUMANS") PrivateFormat.FOUR_FRIENDS else PrivateFormat.TWO_FRIENDS_TWO_BOTS
             val teamX = snap.child("teamXName").getValue(String::class.java) ?: "Team X"
             val teamY = snap.child("teamYName").getValue(String::class.java) ?: "Team Y"
-            val stateJson = snap.child("stateJson").getValue(String::class.java)
+            val stateJson = snap.child("gameState").getValue(String::class.java)
+                ?: snap.child("stateJson").getValue(String::class.java)
 
             val handsMap = mutableMapOf<SeatId, String>()
             for (seat in SeatId.entries) {
@@ -448,10 +453,20 @@ class OnlineRoomManager(
                     handsMap[seat] = it
                 }
             }
-            val extracted = extractPlayersAndPresence(snap)
+            val extracted = extractPlayersAndPresence(snap.child("players"))
 
             listenToRoom(cleanCode, isHost = true, localSeat = SeatId.SOUTH, playerId = hostId)
-            onRejoined(stateJson, handsMap, format, teamX, teamY, extracted.players, extracted.presence, extracted.avatars)
+            onRejoined(
+                stateJson,
+                handsMap,
+                format,
+                teamX,
+                teamY,
+                extracted.players,
+                extracted.presence,
+                extracted.avatars,
+                extracted.playerIdsBySeat,
+            )
         }.addOnFailureListener { err ->
             if (!completed.compareAndSet(false, true)) return@addOnFailureListener
             mainHandler.removeCallbacks(timeoutRunnable)
@@ -526,7 +541,6 @@ class OnlineRoomManager(
 
     fun markMatchStarted(code: String, hostId: String) {
         val ref = db.child(code)
-        // Strictly cancel any room-level onDisconnect and only mark player online = false on blip
         ref.onDisconnect().cancel()
         val hostRef = ref.child("players").child(hostId)
         hostRef.onDisconnect().updateChildren(
@@ -540,22 +554,27 @@ class OnlineRoomManager(
     }
 
     /**
-     * Host broadcasts sanitized public state (`stateJson`) and each player's own private hand (`privateHands/{seat}`).
+     * Host writes ONLY the changed child nodes (`gameState` + only seats whose hand changed under `privateHands`),
+     * never rewriting the entire `rooms/{code}` tree or touching `players/*/avatarBase64`.
      */
     fun broadcastSanitizedState(
         code: String,
         publicStateJson: String,
-        privateHandsJsonBySeat: Map<SeatId, String>,
+        changedPrivateHandsBySeat: Map<SeatId, String>,
     ) {
-        val updates = mutableMapOf<String, Any>("stateJson" to publicStateJson)
-        privateHandsJsonBySeat.forEach { (seat, handJson) ->
+        val updates = HashMap<String, Any>(1 + changedPrivateHandsBySeat.size)
+        updates["gameState"] = publicStateJson
+        changedPrivateHandsBySeat.forEach { (seat, handJson) ->
             updates["privateHands/${seat.name}"] = handJson
         }
         db.child(code).updateChildren(updates)
     }
 
+    /**
+     * Clients write ONLY their lightweight action JSON under `lastAction/{key}`.
+     */
     fun sendPacket(code: String, key: String, jsonPayload: String) {
-        db.child(code).child("packets").child(key).setValue(jsonPayload)
+        db.child(code).child("lastAction").child(key).setValue(jsonPayload)
     }
 
     fun sendQuickChat(code: String, chatId: String, seat: SeatId, text: String) {
@@ -587,13 +606,16 @@ class OnlineRoomManager(
         val players: Map<SeatId, String>,
         val presence: Map<SeatId, Boolean>,
         val avatars: Map<SeatId, String>,
+        val playerIdsBySeat: Map<SeatId, String>,
     )
 
-    private fun extractPlayersAndPresence(snapshot: DataSnapshot): ExtractedPlayers {
+    private fun extractPlayersAndPresence(playersSnapshot: DataSnapshot): ExtractedPlayers {
         val players = mutableMapOf<SeatId, String>()
         val presence = mutableMapOf<SeatId, Boolean>()
         val avatars = mutableMapOf<SeatId, String>()
-        for (child in snapshot.child("players").children) {
+        val idsBySeat = mutableMapOf<SeatId, String>()
+        for (child in playersSnapshot.children) {
+            val pid = child.key ?: continue
             val sName = child.child("seatName").getValue(String::class.java)
             val sIdx = child.child("seat").getValue(Int::class.java)
             val seat = sName?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
@@ -609,11 +631,24 @@ class OnlineRoomManager(
             val avatarB64 = child.child("avatarBase64").getValue(String::class.java)?.takeIf { it.isNotBlank() }
             players[seat] = name
             presence[seat] = online
+            idsBySeat[seat] = pid
             if (avatarB64 != null) {
                 avatars[seat] = avatarB64
             }
         }
-        return ExtractedPlayers(players, presence, avatars)
+        return ExtractedPlayers(players, presence, avatars, idsBySeat)
+    }
+
+    private fun dispatchCachedLobbySync() {
+        onLobbyPlayersChanged(
+            cachedPlayers,
+            cachedPresence,
+            cachedAvatars,
+            cachedPlayerIdsBySeat,
+            cachedTeamXName,
+            cachedTeamYName,
+            cachedFormat,
+        )
     }
 
     private fun listenToRoom(
@@ -641,7 +676,7 @@ class OnlineRoomManager(
         val playerPresenceRef = ref.child("players").child(playerId)
         activePlayerPresenceRef = playerPresenceRef
 
-        // Proper Firebase Presence via .info/connected (never roomRef.onDisconnect().removeValue())
+        // Proper Firebase Presence via .info/connected
         val connListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val connected = snapshot.getValue(Boolean::class.java) ?: false
@@ -666,45 +701,106 @@ class OnlineRoomManager(
         connectedListener = connListener
         connectedRef.addValueEventListener(connListener)
 
-        val listener = object : ValueEventListener {
+        // 1. Targeted Status listener (only fires on LOBBY -> PLAYING -> DISMISSED)
+        val stRef = ref.child("status")
+        statusRef = stRef
+        val stListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val status = snapshot.getValue(String::class.java) ?: return
+                if (status == "DISMISSED" && dismissedNotified.compareAndSet(false, true)) {
+                    ref.child("dismissReason").get().addOnSuccessListener { reasonSnap ->
+                        val reason = reasonSnap.getValue(String::class.java)
+                            ?.takeIf { it.isNotBlank() } ?: "A player left the match"
+                        bgScope.launch { onRoomDismissed(reason) }
+                    }.addOnFailureListener {
+                        bgScope.launch { onRoomDismissed("A player left the match") }
+                    }
+                }
+            }
+            override fun onCancelled(error: DatabaseError) = onError(error.message)
+        }
+        statusListener = stListener
+        stRef.addValueEventListener(stListener)
+
+        // 2. Targeted Lobby Players & Settings listeners (NEVER fire during card plays!)
+        val mRef = ref.child("mode")
+        modeRef = mRef
+        val mListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val mode = snapshot.getValue(String::class.java) ?: return
+                bgScope.launch {
+                    cachedFormat = if (mode == "4_HUMANS") PrivateFormat.FOUR_FRIENDS else PrivateFormat.TWO_FRIENDS_TWO_BOTS
+                    dispatchCachedLobbySync()
+                }
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        modeListener = mListener
+        mRef.addValueEventListener(mListener)
+
+        val txRef = ref.child("teamXName")
+        teamXRef = txRef
+        val txListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val name = snapshot.getValue(String::class.java) ?: return
+                bgScope.launch {
+                    cachedTeamXName = name
+                    dispatchCachedLobbySync()
+                }
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        teamXListener = txListener
+        txRef.addValueEventListener(txListener)
+
+        val tyRef = ref.child("teamYName")
+        teamYRef = tyRef
+        val tyListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val name = snapshot.getValue(String::class.java) ?: return
+                bgScope.launch {
+                    cachedTeamYName = name
+                    dispatchCachedLobbySync()
+                }
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        teamYListener = tyListener
+        tyRef.addValueEventListener(tyListener)
+
+        val plRef = ref.child("players")
+        playersRef = plRef
+        val plListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                bgScope.launch {
+                    val extracted = extractPlayersAndPresence(snapshot)
+                    cachedPlayers = extracted.players
+                    cachedPresence = extracted.presence
+                    cachedAvatars = extracted.avatars
+                    cachedPlayerIdsBySeat = extracted.playerIdsBySeat
+                    dispatchCachedLobbySync()
+                }
+            }
+            override fun onCancelled(error: DatabaseError) = onError(error.message)
+        }
+        playersListener = plListener
+        plRef.addValueEventListener(plListener)
+
+        // 3. Targeted QuickChat listener
+        listenStartedServerMs = currentServerTimeMs()
+        val qcRef = ref.child("quickChat")
+        quickChatRef = qcRef
+        val qcListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 if (!snapshot.exists()) return
-                val status = snapshot.child("status").getValue(String::class.java) ?: "LOBBY"
-                if (status == "DISMISSED") {
-                    if (dismissedNotified.compareAndSet(false, true)) {
-                        val reason = snapshot.child("dismissReason").getValue(String::class.java)
-                            ?.takeIf { it.isNotBlank() } ?: "A player left the match"
-                        onRoomDismissed(reason)
-                    }
-                    return
-                }
-
-                val mode = snapshot.child("mode").getValue(String::class.java) ?: "2_HUMANS_2_BOTS"
-                val format = if (mode == "4_HUMANS") PrivateFormat.FOUR_FRIENDS else PrivateFormat.TWO_FRIENDS_TWO_BOTS
-                val teamX = snapshot.child("teamXName").getValue(String::class.java) ?: "Team X"
-                val teamY = snapshot.child("teamYName").getValue(String::class.java) ?: "Team Y"
-                val extracted = extractPlayersAndPresence(snapshot)
-                val stateJson = if (!isHost) snapshot.child("stateJson").getValue(String::class.java) else null
-                val chatSnap = snapshot.child("quickChat")
-                val chatId = chatSnap.child("id").getValue(String::class.java)
-                val chatTs = chatSnap.child("ts").getValue(Long::class.java)
-                    ?: chatSnap.child("ts").getValue(Double::class.java)?.toLong()
+                val chatId = snapshot.child("id").getValue(String::class.java) ?: return
+                val chatTs = snapshot.child("ts").getValue(Long::class.java)
+                    ?: snapshot.child("ts").getValue(Double::class.java)?.toLong()
                     ?: 0L
-                val chatSeatName = chatSnap.child("seat").getValue(String::class.java)
-                val chatText = chatSnap.child("text").getValue(String::class.java)
-
+                val chatSeatName = snapshot.child("seat").getValue(String::class.java)
+                val chatText = snapshot.child("text").getValue(String::class.java)
                 bgScope.launch {
-                    onLobbyPlayersChanged(extracted.players, extracted.presence, extracted.avatars, teamX, teamY, format)
-
-                    if (!isHost && !stateJson.isNullOrBlank() && stateJson != lastDispatchedStateJson) {
-                        lastDispatchedStateJson = stateJson
-                        onStateReceived(stateJson)
-                    }
-
-                    if (!chatId.isNullOrBlank() &&
-                        chatId != lastSeenQuickChatId &&
-                        chatTs >= listenStartedServerMs - 2_000L
-                    ) {
+                    if (chatId != lastSeenQuickChatId && chatTs >= listenStartedServerMs - 2_000L) {
                         lastSeenQuickChatId = chatId
                         val chatSeat = chatSeatName?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
                         if (chatSeat != null && !chatText.isNullOrBlank()) {
@@ -713,13 +809,12 @@ class OnlineRoomManager(
                     }
                 }
             }
-
-            override fun onCancelled(error: DatabaseError) = onError(error.message)
+            override fun onCancelled(error: DatabaseError) {}
         }
-        roomListener = listener
-        ref.addValueEventListener(listener)
+        quickChatListener = qcListener
+        qcRef.addValueEventListener(qcListener)
 
-        listenStartedServerMs = currentServerTimeMs()
+        // 4. Screenshot Alerts listener
         seenAlertKeys.clear()
         val aRef = ref.child("alerts")
         alertsRef = aRef
@@ -748,10 +843,10 @@ class OnlineRoomManager(
         aRef.limitToLast(5).addChildEventListener(aListener)
 
         if (isHost) {
-            // Host listens for incoming client action/chat packets
-            val pRef = ref.child("packets")
-            packetsRef = pRef
-            val pListener = object : ChildEventListener {
+            // Host listens ONLY to client actions under `lastAction`
+            val actRef = ref.child("lastAction")
+            lastActionRef = actRef
+            val actListener = object : ChildEventListener {
                 override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
                     val payload = snapshot.getValue(String::class.java) ?: return
                     snapshot.ref.removeValue()
@@ -764,10 +859,26 @@ class OnlineRoomManager(
                 override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) {}
                 override fun onCancelled(error: DatabaseError) {}
             }
-            packetsListener = pListener
-            pRef.addChildEventListener(pListener)
+            lastActionListener = actListener
+            actRef.addChildEventListener(actListener)
         } else {
-            // Client listens ONLY to its own sanitized private hand node
+            // Client listens ONLY to tiny `<600B` `gameState` node & its own `privateHands/{localSeat}` node
+            val gsRef = ref.child("gameState")
+            gameStateRef = gsRef
+            val gsListener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    val stateJson = snapshot.getValue(String::class.java) ?: return
+                    if (stateJson.isBlank() || stateJson == lastDispatchedStateJson) return
+                    lastDispatchedStateJson = stateJson
+                    bgScope.launch {
+                        onStateReceived(stateJson)
+                    }
+                }
+                override fun onCancelled(error: DatabaseError) = onError(error.message)
+            }
+            gameStateListener = gsListener
+            gsRef.addValueEventListener(gsListener)
+
             val hRef = ref.child("privateHands").child(localSeat.name)
             privateHandRef = hRef
             val hListener = object : ValueEventListener {
@@ -785,27 +896,50 @@ class OnlineRoomManager(
     }
 
     fun disconnect() {
-        roomListener?.let { activeRoomRef?.removeEventListener(it) }
+        statusListener?.let { statusRef?.removeEventListener(it) }
+        playersListener?.let { playersRef?.removeEventListener(it) }
+        modeListener?.let { modeRef?.removeEventListener(it) }
+        teamXListener?.let { teamXRef?.removeEventListener(it) }
+        teamYListener?.let { teamYRef?.removeEventListener(it) }
+        gameStateListener?.let { gameStateRef?.removeEventListener(it) }
+        quickChatListener?.let { quickChatRef?.removeEventListener(it) }
         privateHandListener?.let { privateHandRef?.removeEventListener(it) }
-        packetsListener?.let { packetsRef?.removeEventListener(it) }
+        lastActionListener?.let { lastActionRef?.removeEventListener(it) }
         alertsListener?.let { alertsRef?.removeEventListener(it) }
         serverOffsetListener?.let { serverOffsetRef.removeEventListener(it) }
         connectedListener?.let { connectedRef.removeEventListener(it) }
         runCatching { activePlayerPresenceRef?.onDisconnect()?.cancel() }
-        roomListener = null
+        statusListener = null
+        playersListener = null
+        modeListener = null
+        teamXListener = null
+        teamYListener = null
+        gameStateListener = null
+        quickChatListener = null
         privateHandListener = null
-        packetsListener = null
+        lastActionListener = null
         alertsListener = null
         serverOffsetListener = null
         connectedListener = null
         activeRoomRef = null
         activePlayerPresenceRef = null
+        statusRef = null
+        playersRef = null
+        modeRef = null
+        teamXRef = null
+        teamYRef = null
+        gameStateRef = null
+        quickChatRef = null
         privateHandRef = null
-        packetsRef = null
+        lastActionRef = null
         alertsRef = null
         seenAlertKeys.clear()
         lastSeenQuickChatId = null
         lastDispatchedStateJson = null
+        cachedPlayers = emptyMap()
+        cachedPresence = emptyMap()
+        cachedAvatars = emptyMap()
+        cachedPlayerIdsBySeat = emptyMap()
         dismissedNotified.set(false)
     }
 }

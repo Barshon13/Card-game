@@ -272,19 +272,42 @@ fun DakGameRoot(
                         onSelectOffline = { viewModel.onHomeOfflineClicked() },
                     )
                 } else {
+                    val onBackCb = remember(viewModel) { { viewModel.onTableBackPressed() } }
+                    val onOpenRulesCb = remember { { rulesOpen = true } }
+                    val onOpenPauseCb = remember(viewModel) { { viewModel.pauseOfflineMatch() } }
+                    val onOpenSettingsCb = remember { { settingsOpen = true } }
+                    val onOpenScoreboardCb = remember { { scoreboardOpen = true } }
+                    val onBidCb = remember(viewModel, state.localSeat) {
+                        { amount: Int -> viewModel.submitBidAction(state.localSeat, BidActionType.BID, amount); Unit }
+                    }
+                    val onPassCb = remember(viewModel, state.localSeat) {
+                        { viewModel.submitBidAction(state.localSeat, BidActionType.PASS); Unit }
+                    }
+                    val onCardTapCb = remember(viewModel) {
+                        { card: Card -> viewModel.onHumanCardTap(card) }
+                    }
+                    val onCardSwipePlayCb = remember(viewModel) {
+                        { card: Card -> viewModel.onHumanCardSwipePlay(card) }
+                    }
+                    val onShowTrumpCb = remember(viewModel, state.localSeat) {
+                        { viewModel.triggerShowTrump(state.localSeat); Unit }
+                    }
+                    val onSendQuickChatCb = remember(viewModel) {
+                        { text: String -> viewModel.sendQuickChat(text) }
+                    }
                     GameTableScreen(
                         state = state,
-                        onBack = { viewModel.onTableBackPressed() },
-                        onOpenRules = { rulesOpen = true },
-                        onOpenPause = { viewModel.pauseOfflineMatch() },
-                        onOpenSettings = { settingsOpen = true },
-                        onOpenScoreboard = { scoreboardOpen = true },
-                        onBid = { amount -> viewModel.submitBidAction(state.localSeat, BidActionType.BID, amount) },
-                        onPass = { viewModel.submitBidAction(state.localSeat, BidActionType.PASS) },
-                        onCardTap = { card -> viewModel.onHumanCardTap(card) },
-                        onCardSwipePlay = { card -> viewModel.onHumanCardSwipePlay(card) },
-                        onShowTrump = { viewModel.triggerShowTrump(state.localSeat) },
-                        onSendQuickChat = { text -> viewModel.sendQuickChat(text) },
+                        onBack = onBackCb,
+                        onOpenRules = onOpenRulesCb,
+                        onOpenPause = onOpenPauseCb,
+                        onOpenSettings = onOpenSettingsCb,
+                        onOpenScoreboard = onOpenScoreboardCb,
+                        onBid = onBidCb,
+                        onPass = onPassCb,
+                        onCardTap = onCardTapCb,
+                        onCardSwipePlay = onCardSwipePlayCb,
+                        onShowTrump = onShowTrumpCb,
+                        onSendQuickChat = onSendQuickChatCb,
                     )
                 }
             }

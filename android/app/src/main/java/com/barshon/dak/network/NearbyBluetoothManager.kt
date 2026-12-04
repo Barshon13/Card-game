@@ -18,8 +18,10 @@ import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -27,12 +29,14 @@ import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Offline Bluetooth / Nearby 1-tap multiplayer transport powered by Google Nearby Connections
+ * High-speed Offline Bluetooth / Nearby transport powered by Google Nearby Connections
  * (`com.google.android.gms:play-services-nearby:19.3.0`) using `Strategy.P2P_STAR`:
- * - Host calls `startAdvertising()` and auto-accepts up to 3 nearby peers.
- * - Clients call `startDiscovery()`, display discovered Hosts in a live list, and tap to connect.
- * - Transmits the exact same JSON game packets (`DakSyncCodec`) via `Payload.fromBytes(...)`.
+ * - Host advertises via `P2P_STAR` and stops advertising/discovery the moment `startGame()` runs.
+ * - ALL `PayloadCallback.onPayloadReceived` JSON parsing runs on `Dispatchers.Default`.
+ * - ALL outgoing `Payload.fromBytes(...)` sends are queued sequentially via a dedicated `Channel`
+ *   per endpoint processed on a single-thread `sendDispatcher`.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class NearbyBluetoothManager(
     context: Context,
     private val onHostFound: (endpointId: String, hostName: String) -> Unit,
@@ -47,10 +51,6 @@ class NearbyBluetoothManager(
         const val SERVICE_ID = "com.barshon.dak"
         const val MAX_HOST_PEERS = 3
 
-        /**
-         * Returns the exact Android runtime permissions required before calling
-         * `startAdvertising()` or `startDiscovery()` on the current Android API level.
-         */
         fun requiredPermissions(): Array<String> {
             return when {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
@@ -76,22 +76,50 @@ class NearbyBluetoothManager(
 
     private val client = Nearby.getConnectionsClient(context.applicationContext)
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val sendDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val sendScope = CoroutineScope(SupervisorJob() + sendDispatcher)
     private val connectedEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val pendingEndpointNames = ConcurrentHashMap<String, String>()
+    private val endpointSendChannels = ConcurrentHashMap<String, Channel<ByteArray>>()
     private var isHostRole: Boolean = false
     private var pingLoopJob: Job? = null
 
+    private fun ensureEndpointSendChannel(endpointId: String): Channel<ByteArray> {
+        return endpointSendChannels.computeIfAbsent(endpointId) { ep ->
+            Channel<ByteArray>(Channel.UNLIMITED).also { channel ->
+                sendScope.launch {
+                    for (bytes in channel) {
+                        if (ep !in connectedEndpoints) continue
+                        runCatching {
+                            client.sendPayload(ep, Payload.fromBytes(bytes))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun closeEndpointSendChannel(endpointId: String) {
+        endpointSendChannels.remove(endpointId)?.close()
+    }
+
+    private fun enqueuePayloadBytes(endpointId: String, bytes: ByteArray) {
+        if (endpointId !in connectedEndpoints) return
+        ensureEndpointSendChannel(endpointId).trySend(bytes)
+    }
+
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
-            if (payload.type == Payload.Type.BYTES) {
-                val bytes = payload.asBytes() ?: return
+            if (payload.type != Payload.Type.BYTES) return
+            val bytes = payload.asBytes() ?: return
+            bgScope.launch {
                 val text = String(bytes, Charsets.UTF_8)
                 if (text.contains("\"type\":\"PING\"")) {
                     val ts = runCatching { JSONObject(text).optLong("ts", 0L) }.getOrDefault(0L)
                     if (ts > 0L) {
-                        sendJsonTo(endpointId, "{\"type\":\"PONG\",\"ts\":$ts}")
+                        enqueuePayloadBytes(endpointId, "{\"type\":\"PONG\",\"ts\":$ts}".toByteArray(Charsets.UTF_8))
                     }
-                    return
+                    return@launch
                 }
                 if (text.contains("\"type\":\"PONG\"")) {
                     val ts = runCatching { JSONObject(text).optLong("ts", 0L) }.getOrDefault(0L)
@@ -99,11 +127,9 @@ class NearbyBluetoothManager(
                         val rtt = (SystemClock.elapsedRealtime() - ts).toInt().coerceIn(1, 2500)
                         onLatencyMeasured(endpointId, rtt)
                     }
-                    return
+                    return@launch
                 }
-                bgScope.launch {
-                    onPacketReceived(endpointId, text)
-                }
+                onPacketReceived(endpointId, text)
             }
         }
 
@@ -112,7 +138,6 @@ class NearbyBluetoothManager(
 
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
-            // Auto-accept up to 3 nearby peers on Host; reject if lobby is full
             if (isHostRole && connectedEndpoints.size >= MAX_HOST_PEERS) {
                 client.rejectConnection(endpointId)
                 return
@@ -125,8 +150,8 @@ class NearbyBluetoothManager(
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
             if (result.status.isSuccess) {
                 connectedEndpoints.add(endpointId)
+                ensureEndpointSendChannel(endpointId)
                 if (!isHostRole) {
-                    // Client connected to Host -> stop scanning to save radio bandwidth
                     client.stopDiscovery()
                 }
                 val peerName = pendingEndpointNames[endpointId] ?: "Friend"
@@ -141,6 +166,7 @@ class NearbyBluetoothManager(
         override fun onDisconnected(endpointId: String) {
             connectedEndpoints.remove(endpointId)
             pendingEndpointNames.remove(endpointId)
+            closeEndpointSendChannel(endpointId)
             onPeerDisconnected(endpointId)
         }
     }
@@ -212,31 +238,32 @@ class NearbyBluetoothManager(
     }
 
     /**
-     * Sends a sanitized JSON payload to a specific connected peer (e.g. per-seat private hand).
+     * Stops advertising & discovery immediately when match begins so 100% of radio bandwidth goes to gameplay.
      */
-    fun sendJsonTo(endpointId: String, json: String) {
-        if (endpointId !in connectedEndpoints) return
-        bgScope.launch {
-            val payload = Payload.fromBytes(json.toByteArray(Charsets.UTF_8))
-            client.sendPayload(endpointId, payload)
-        }
+    fun stopLobbyDiscoveryAndAdvertising() {
+        runCatching { client.stopAdvertising() }
+        runCatching { client.stopDiscovery() }
     }
 
     /**
-     * Current number of connected nearby peer endpoints.
+     * Queues a JSON payload sequentially to a specific connected peer via its dedicated FIFO Channel.
      */
+    fun sendJsonTo(endpointId: String, json: String) {
+        if (endpointId !in connectedEndpoints) return
+        enqueuePayloadBytes(endpointId, json.toByteArray(Charsets.UTF_8))
+    }
+
     val connectedCount: Int
         get() = connectedEndpoints.size
 
     /**
-     * Broadcasts a JSON game packet to all connected peers (Host -> Clients or Client -> Host).
+     * Queues a JSON packet sequentially to every connected peer via each endpoint's FIFO Channel.
      */
     fun broadcastJson(json: String) {
         if (connectedEndpoints.isEmpty()) return
-        val targets = connectedEndpoints.toList()
-        bgScope.launch {
-            val payload = Payload.fromBytes(json.toByteArray(Charsets.UTF_8))
-            client.sendPayload(targets, payload)
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        connectedEndpoints.forEach { ep ->
+            enqueuePayloadBytes(ep, bytes)
         }
     }
 
@@ -246,8 +273,10 @@ class NearbyBluetoothManager(
             while (isActive) {
                 delay(4_000L)
                 if (connectedEndpoints.isNotEmpty()) {
-                    val payload = Payload.fromBytes("{\"type\":\"PING\",\"ts\":${SystemClock.elapsedRealtime()}}".toByteArray(Charsets.UTF_8))
-                    client.sendPayload(connectedEndpoints.toList(), payload)
+                    val bytes = "{\"type\":\"PING\",\"ts\":${SystemClock.elapsedRealtime()}}".toByteArray(Charsets.UTF_8)
+                    connectedEndpoints.forEach { ep ->
+                        enqueuePayloadBytes(ep, bytes)
+                    }
                 }
             }
         }
@@ -259,6 +288,7 @@ class NearbyBluetoothManager(
         runCatching { client.stopAdvertising() }
         runCatching { client.stopDiscovery() }
         runCatching { client.stopAllEndpoints() }
+        endpointSendChannels.keys.toList().forEach { closeEndpointSendChannel(it) }
         connectedEndpoints.clear()
         pendingEndpointNames.clear()
         isHostRole = false

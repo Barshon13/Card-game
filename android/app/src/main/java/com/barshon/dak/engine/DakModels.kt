@@ -194,6 +194,7 @@ data class ActiveTurnTimer(
     val totalSeconds: Int = 20,
     val turnKey: String,
     val turnStartTimestamp: Long = 0L,
+    val turnDeadlineEpochMs: Long = 0L,
 )
 
 @Immutable
@@ -290,14 +291,17 @@ data class DakUiState(
     val dealFlights: List<DealFlight> = emptyList(),
     val biddingOrder: List<SeatId> = emptyList(),
     val currentBidderIndex: Int = 0,
+    val currentBidderSeat: SeatId? = null,
     val bids: Map<SeatId, BidEntry> = emptyMap(),
     val highestBid: Int? = null,
     val highestBidder: SeatId? = null,
     val activeTurnSeat: SeatId? = null,
     val selectedCardId: String? = null,
     val trump: TrumpState = TrumpState(),
-    val stateVersion: Long = 0L,
+    val stateSeq: Long = 0L,
     val turnStartTimestamp: Long = 0L,
+    val turnDeadlineEpochMs: Long = 0L,
+    val pendingActionSeq: Long = 0L,
     val isWaitingForHostAck: Boolean = false,
     val isTrickResolving: Boolean = false,
     val isPaused: Boolean = false,
@@ -363,15 +367,21 @@ data class DakUiState(
 
     val isHumanBiddingTurn: Boolean
         get() = !isPaused &&
+            !isWaitingForHostAck &&
+            pendingActionSeq == 0L &&
             phase == GamePhase.BIDDING &&
-            currentBidderIndex in biddingOrder.indices &&
-            biddingOrder[currentBidderIndex] == localSeat
+            (currentBidderSeat == localSeat ||
+                (currentBidderSeat == null && currentBidderIndex in biddingOrder.indices && biddingOrder[currentBidderIndex] == localSeat))
 
     val isHumanAutoSevenMandatory: Boolean
-        get() = isHumanBiddingTurn && currentBidderIndex == 3 && highestBid == null
+        get() = isHumanBiddingTurn &&
+            (localSeat == dealerSeat || currentBidderIndex == 3) &&
+            highestBid == null
 
     val isHumanHideTrumpTurn: Boolean
         get() = !isPaused &&
+            !isWaitingForHostAck &&
+            pendingActionSeq == 0L &&
             phase == GamePhase.HIDE_TRUMP &&
             highestBidder == localSeat &&
             trump.hiddenCard == null
@@ -383,5 +393,6 @@ data class DakUiState(
             !trump.isAnimatingReveal &&
             !isTrickResolving &&
             trickResolution == null &&
-            !isWaitingForHostAck
+            !isWaitingForHostAck &&
+            pendingActionSeq == 0L
 }

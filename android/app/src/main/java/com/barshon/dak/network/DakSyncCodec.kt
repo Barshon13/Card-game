@@ -42,10 +42,17 @@ object DakSyncCodec {
         data class RematchVote(val seat: SeatId) : ClientPacket()
     }
 
-    fun encodeClientPacket(packet: ClientPacket, sentServerTs: Long = 0L): String {
+    fun encodeClientPacket(
+        packet: ClientPacket,
+        sentServerTs: Long = 0L,
+        clientStateSeq: Long = 0L,
+    ): String {
         val obj = JSONObject()
         if (sentServerTs > 0L) {
             obj.put("ts", sentServerTs)
+        }
+        if (clientStateSeq > 0L) {
+            obj.put("seq", clientStateSeq)
         }
         when (packet) {
             is ClientPacket.JoinHello -> {
@@ -97,8 +104,9 @@ object DakSyncCodec {
         JSONObject(json).optLong("ts", 0L)
     }.getOrDefault(0L)
 
-    fun extractHostServerTs(json: String): Long = runCatching {
-        JSONObject(json).optLong("hostServerTs", 0L)
+    fun extractHostClockMs(json: String): Long = runCatching {
+        val obj = JSONObject(json)
+        obj.optLong("hostClockMs", obj.optLong("hostServerTs", 0L))
     }.getOrDefault(0L)
 
     fun decodeClientPacket(json: String): ClientPacket? = runCatching {
@@ -130,6 +138,29 @@ object DakSyncCodec {
             "REMATCH_VOTE" -> ClientPacket.RematchVote(seat = SeatId.valueOf(obj.getString("seat")))
             else -> null
         }
+    }.getOrNull()
+
+    data class ActionRejectedPayload(
+        val seat: SeatId,
+        val rejectedSeq: Long,
+        val reason: String,
+    )
+
+    fun encodeActionRejected(seat: SeatId, rejectedSeq: Long, reason: String): String = JSONObject().apply {
+        put("type", "ACTION_REJECTED")
+        put("seat", seat.name)
+        put("rejectedSeq", rejectedSeq)
+        put("reason", reason)
+    }.toString()
+
+    fun decodeActionRejected(json: String): ActionRejectedPayload? = runCatching {
+        val obj = JSONObject(json)
+        if (obj.optString("type") != "ACTION_REJECTED") return null
+        ActionRejectedPayload(
+            seat = SeatId.valueOf(obj.getString("seat")),
+            rejectedSeq = obj.optLong("rejectedSeq", 0L),
+            reason = obj.optString("reason", "Turn updated"),
+        )
     }.getOrNull()
 
     data class LobbySyncPayload(
@@ -229,54 +260,72 @@ object DakSyncCodec {
         obj.optString("reason", "A player left the match").ifBlank { "A player left the match" }
     }.getOrNull()
 
-    fun extractStateVersion(json: String): Long = runCatching {
-        JSONObject(json).optLong("stateVersion", 0L)
+    fun extractStateSeq(json: String): Long = runCatching {
+        val obj = JSONObject(json)
+        obj.optLong("stateSeq", obj.optLong("stateVersion", 0L))
     }.getOrDefault(0L)
 
     /**
-     * Serializes sanitized public game state (never leaks opponent hands or unrevealed trump card).
-     * When `includeStaticMeta` is false, omits static playerNames/teamNames/roundHistory to keep packets minimal.
+     * Ultra-lightweight (<600B during gameplay) sanitized public game state:
+     * - NEVER includes `avatarBase64` (exchanged once in Lobby & cached in memory)
+     * - NEVER includes 1-second timer ticks (single `turnDeadlineEpochMs` once per turn)
+     * - Includes monotonic `stateSeq` to discard out-of-order / stale packets
+     * - Uses compact card IDs (`spades-14`) & omits static/empty metadata during active turns
      */
     fun encodeSanitizedPublicState(
         state: DakUiState,
         includeStaticMeta: Boolean = true,
-        hostServerTs: Long = 0L,
+        hostClockMs: Long = 0L,
     ): String {
         val obj = JSONObject()
         obj.put("type", "PUBLIC_STATE")
-        obj.put("stateVersion", state.stateVersion)
-        obj.put("turnStartTimestamp", state.turnStartTimestamp)
-        if (hostServerTs > 0L) {
-            obj.put("hostServerTs", hostServerTs)
-        }
-        obj.put("roundSummaryDeadlineMs", state.roundSummaryDeadlineMs)
-        obj.put("isTrickResolving", state.isTrickResolving)
+        obj.put("stateSeq", state.stateSeq)
         obj.put("phase", state.phase.name)
         obj.put("roundNumber", state.roundNumber)
         obj.put("dealerSeat", state.dealerSeat.name)
         obj.put("currentBidderIndex", state.currentBidderIndex)
-        obj.put("highestBid", state.highestBid ?: JSONObject.NULL)
-        obj.put("highestBidder", state.highestBidder?.name ?: JSONObject.NULL)
-        obj.put("activeTurnSeat", state.activeTurnSeat?.name ?: JSONObject.NULL)
-        obj.put("trickNumber", state.trickNumber)
-        obj.put("leadSuit", state.leadSuit?.name ?: JSONObject.NULL)
-        obj.put("matchWinnerTeam", state.matchWinnerTeam?.name ?: JSONObject.NULL)
+        state.currentBidderSeat?.let { obj.put("currentBidderSeat", it.name) }
+        if (state.turnDeadlineEpochMs > 0L) {
+            obj.put("turnDeadlineEpochMs", state.turnDeadlineEpochMs)
+            state.turnTimer?.totalSeconds?.takeIf { it != 20 }?.let { obj.put("turnTotalSec", it) }
+            if (hostClockMs > 0L) {
+                obj.put("hostClockMs", hostClockMs)
+            }
+        } else if (hostClockMs > 0L && includeStaticMeta) {
+            obj.put("hostClockMs", hostClockMs)
+        }
+        if (state.roundSummaryDeadlineMs > 0L) {
+            obj.put("roundSummaryDeadlineMs", state.roundSummaryDeadlineMs)
+        }
+        if (state.isTrickResolving) {
+            obj.put("isTrickResolving", true)
+        }
+        state.highestBid?.let { obj.put("highestBid", it) }
+        state.highestBidder?.let { obj.put("highestBidder", it.name) }
+        state.activeTurnSeat?.let { obj.put("activeTurnSeat", it.name) }
+        if (state.trickNumber > 0) {
+            obj.put("trickNumber", state.trickNumber)
+        }
+        state.leadSuit?.let { obj.put("leadSuit", it.name) }
+        state.matchWinnerTeam?.let { obj.put("matchWinnerTeam", it.name) }
 
-        val rematchArr = JSONArray()
-        state.rematchRequestedBySeats.forEach { rematchArr.put(it.name) }
-        obj.put("rematchVotes", rematchArr)
+        if (state.rematchRequestedBySeats.isNotEmpty()) {
+            val rematchArr = JSONArray()
+            state.rematchRequestedBySeats.forEach { rematchArr.put(it.name) }
+            obj.put("rematchVotes", rematchArr)
+        }
 
-        val remoteHumansArr = JSONArray()
-        state.remoteHumanSeats.forEach { remoteHumansArr.put(it.name) }
-        obj.put("remoteHumanSeats", remoteHumansArr)
+        if (includeStaticMeta && state.remoteHumanSeats.isNotEmpty()) {
+            val remoteHumansArr = JSONArray()
+            state.remoteHumanSeats.forEach { remoteHumansArr.put(it.name) }
+            obj.put("remoteHumanSeats", remoteHumansArr)
+        }
 
-        val pingsObj = JSONObject()
-        state.peerPingMs.forEach { (seat, ms) -> pingsObj.put(seat.name, ms) }
-        obj.put("peerPingMs", pingsObj)
-
-        val deadlinesObj = JSONObject()
-        state.peerDisconnectDeadlinesMs.forEach { (seat, deadline) -> deadlinesObj.put(seat.name, deadline) }
-        obj.put("peerDisconnectDeadlinesMs", deadlinesObj)
+        if (state.peerDisconnectDeadlinesMs.isNotEmpty()) {
+            val deadlinesObj = JSONObject()
+            state.peerDisconnectDeadlinesMs.forEach { (seat, deadline) -> deadlinesObj.put(seat.name, deadline) }
+            obj.put("peerDisconnectDeadlinesMs", deadlinesObj)
+        }
 
         if (includeStaticMeta) {
             val namesObj = JSONObject()
@@ -286,71 +335,70 @@ object DakSyncCodec {
             val teamsObj = JSONObject()
             state.teamNames.forEach { (team, name) -> teamsObj.put(team.name, name) }
             obj.put("teamNames", teamsObj)
-
-            if (state.seatAvatarBase64.isNotEmpty()) {
-                val avatarsObj = JSONObject()
-                state.seatAvatarBase64.forEach { (seat, b64) ->
-                    if (b64.isNotBlank()) avatarsObj.put(seat.name, b64)
-                }
-                obj.put("seatAvatarBase64", avatarsObj)
-            }
         }
 
         val countsObj = JSONObject()
         state.hands.forEach { (seat, cards) -> countsObj.put(seat.name, cards.size) }
         obj.put("handCounts", countsObj)
 
-        if (state.phase == GamePhase.DEALING_WAVE_1 || state.phase == GamePhase.BIDDING || includeStaticMeta) {
-            val biddingOrderArr = JSONArray()
-            state.biddingOrder.forEach { biddingOrderArr.put(it.name) }
-            obj.put("biddingOrder", biddingOrderArr)
+        if (state.phase == GamePhase.BIDDING || state.phase == GamePhase.HIDE_TRUMP || includeStaticMeta) {
+            if (state.bids.isNotEmpty()) {
+                val bidsObj = JSONObject()
+                state.bids.forEach { (seat, entry) ->
+                    bidsObj.put(
+                        seat.name,
+                        JSONObject().apply {
+                            put("action", entry.action.name)
+                            if (entry.amount != null) put("amount", entry.amount)
+                            if (entry.isAutoSeven) put("isAutoSeven", true)
+                        },
+                    )
+                }
+                obj.put("bids", bidsObj)
+            }
+        }
 
-            val bidsObj = JSONObject()
-            state.bids.forEach { (seat, entry) ->
-                bidsObj.put(
-                    seat.name,
+        if (state.trump.hiddenCard != null || state.trump.isRevealed || state.trump.revealStage != RevealStage.NONE) {
+            val trumpObj = JSONObject().apply {
+                put("isRevealed", state.trump.isRevealed)
+                state.trump.hiddenBy?.let { put("hiddenBy", it.name) }
+                state.trump.revealedBy?.let { put("revealedBy", it.name) }
+                state.trump.mustPlayRevealerSeat?.let { put("mustPlayRevealerSeat", it.name) }
+                put("revealStage", state.trump.revealStage.name)
+                if (state.trump.cardInCenterSlot) put("cardInCenterSlot", true)
+                if (state.trump.hiddenCard != null) put("hasHiddenCard", true)
+                // Strict sanitization: expose suit & exact card ONLY once revealed
+                if (state.trump.isRevealed && state.trump.hiddenCard != null) {
+                    put("suit", state.trump.suit?.name ?: state.trump.hiddenCard.suit.name)
+                    put("revealedCard", encodeCompactCard(state.trump.hiddenCard))
+                }
+            }
+            obj.put("trump", trumpObj)
+        }
+
+        if (state.currentTrickPlays.isNotEmpty()) {
+            val playsArr = JSONArray()
+            state.currentTrickPlays.forEach { play ->
+                playsArr.put(
                     JSONObject().apply {
-                        put("action", entry.action.name)
-                        put("amount", entry.amount ?: JSONObject.NULL)
-                        put("isAutoSeven", entry.isAutoSeven)
+                        put("s", play.seat.name)
+                        put("c", encodeCompactCard(play.card))
                     },
                 )
             }
-            obj.put("bids", bidsObj)
-        }
-
-        val trumpObj = JSONObject().apply {
-            put("isRevealed", state.trump.isRevealed)
-            put("hiddenBy", state.trump.hiddenBy?.name ?: JSONObject.NULL)
-            put("revealedBy", state.trump.revealedBy?.name ?: JSONObject.NULL)
-            put("mustPlayRevealerSeat", state.trump.mustPlayRevealerSeat?.name ?: JSONObject.NULL)
-            put("revealStage", state.trump.revealStage.name)
-            put("cardInCenterSlot", state.trump.cardInCenterSlot)
-            put("hasHiddenCard", state.trump.hiddenCard != null)
-            // Strict sanitization: expose suit & exact card ONLY once revealed
-            if (state.trump.isRevealed && state.trump.hiddenCard != null) {
-                put("suit", state.trump.suit?.name ?: state.trump.hiddenCard.suit.name)
-                put("revealedCard", encodeCard(state.trump.hiddenCard))
+            obj.put("plays", playsArr)
+        } else if (state.centerTrickCards.isNotEmpty()) {
+            val playsArr = JSONArray()
+            state.centerTrickCards.entries.sortedBy { it.key }.forEach { (idx, card) ->
+                playsArr.put(
+                    JSONObject().apply {
+                        put("s", SeatId.fromIndex(idx).name)
+                        put("c", encodeCompactCard(card))
+                    },
+                )
             }
+            obj.put("plays", playsArr)
         }
-        obj.put("trump", trumpObj)
-
-        val centerObj = JSONObject()
-        state.centerTrickCards.forEach { (seatIdx, card) ->
-            centerObj.put(seatIdx.toString(), encodeCard(card))
-        }
-        obj.put("centerTrickCards", centerObj)
-
-        val playsArr = JSONArray()
-        state.currentTrickPlays.forEach { play ->
-            playsArr.put(
-                JSONObject().apply {
-                    put("seat", play.seat.name)
-                    put("card", encodeCard(play.card))
-                },
-            )
-        }
-        obj.put("currentTrickPlays", playsArr)
 
         state.trickResolution?.let { res ->
             obj.put(
@@ -359,7 +407,7 @@ object DakSyncCodec {
                     put("winnerSeat", res.winnerSeat.name)
                     put("winningTeam", res.winningTeam.name)
                     put("winningCardId", res.winningCardId)
-                    put("sweeping", res.sweeping)
+                    if (res.sweeping) put("sweeping", true)
                 },
             )
         }
@@ -377,51 +425,47 @@ object DakSyncCodec {
         obj.put("cumulativePoints", pointsObj)
 
         if (includeStaticMeta || state.phase == GamePhase.ROUND_SUMMARY || state.phase == GamePhase.MATCH_OVER) {
-            val historyArr = JSONArray()
-            state.roundHistory.forEach { h ->
-                historyArr.put(
+            if (state.roundHistory.isNotEmpty()) {
+                val historyArr = JSONArray()
+                state.roundHistory.forEach { h ->
+                    historyArr.put(
+                        JSONObject().apply {
+                            put("roundNumber", h.roundNumber)
+                            put("bid", h.bid)
+                            put("callingTeam", h.callingTeam.name)
+                            h.trumpSuit?.let { put("trumpSuit", it.name) }
+                            put("deltaX", h.deltaX)
+                            put("deltaY", h.deltaY)
+                        },
+                    )
+                }
+                obj.put("roundHistory", historyArr)
+            }
+        }
+
+        // Send lastCompletedTrick only right after a trick completes or on summary/static sync
+        val shouldIncludeLastTrick = state.lastCompletedTrick != null &&
+            (includeStaticMeta || state.phase == GamePhase.ROUND_SUMMARY ||
+                (state.currentTrickPlays.isEmpty() && state.centerTrickCards.isEmpty() && state.trickResolution == null))
+        if (shouldIncludeLastTrick) {
+            state.lastCompletedTrick?.let { lt ->
+                obj.put(
+                    "lastCompletedTrick",
                     JSONObject().apply {
-                        put("roundNumber", h.roundNumber)
-                        put("bid", h.bid)
-                        put("callingTeam", h.callingTeam.name)
-                        put("trumpSuit", h.trumpSuit?.name ?: JSONObject.NULL)
-                        put("deltaX", h.deltaX)
-                        put("deltaY", h.deltaY)
+                        put("trickNumber", lt.trickNumber)
+                        put("winnerSeat", lt.winnerSeat.name)
+                        put("winningTeam", lt.winningTeam.name)
+                        val arr = JSONArray()
+                        lt.plays.forEach { p ->
+                            arr.put(JSONObject().apply {
+                                put("s", p.seat.name)
+                                put("c", encodeCompactCard(p.card))
+                            })
+                        }
+                        put("plays", arr)
                     },
                 )
             }
-            obj.put("roundHistory", historyArr)
-        }
-
-        state.lastCompletedTrick?.let { lt ->
-            obj.put(
-                "lastCompletedTrick",
-                JSONObject().apply {
-                    put("trickNumber", lt.trickNumber)
-                    put("winnerSeat", lt.winnerSeat.name)
-                    put("winningTeam", lt.winningTeam.name)
-                    val arr = JSONArray()
-                    lt.plays.forEach { p ->
-                        arr.put(JSONObject().apply {
-                            put("seat", p.seat.name)
-                            put("card", encodeCard(p.card))
-                        })
-                    }
-                    put("plays", arr)
-                },
-            )
-        }
-
-        state.turnTimer?.let { timer ->
-            obj.put(
-                "turnTimer",
-                JSONObject().apply {
-                    put("seat", timer.seat.name)
-                    put("totalSeconds", timer.totalSeconds)
-                    put("turnKey", timer.turnKey)
-                    put("turnStartTimestamp", timer.turnStartTimestamp)
-                },
-            )
         }
 
         return obj.toString()
@@ -432,7 +476,7 @@ object DakSyncCodec {
         obj.put("type", "PRIVATE_HAND")
         obj.put("seat", seat.name)
         val arr = JSONArray()
-        cards.forEach { arr.put(encodeCard(it)) }
+        cards.forEach { arr.put(encodeCompactCard(it)) }
         obj.put("cards", arr)
         return obj.toString()
     }
@@ -443,22 +487,26 @@ object DakSyncCodec {
         val arr = obj.getJSONArray("cards")
         val cards = mutableListOf<Card>()
         for (i in 0 until arr.length()) {
-            cards.add(decodeCard(arr.getJSONObject(i)))
+            decodeCardAny(arr.get(i))?.let { cards.add(it) }
         }
         seat to cards
     }.getOrNull()
 
     /**
-     * Merges sanitized Host public state into a Client's UI state (preserving the Client's own private hand).
+     * Merges sanitized Host public state into a Client's UI state (preserving the Client's own private hand and cached avatars).
      */
     fun applySanitizedPublicState(
         current: DakUiState,
         json: String,
         localSeat: SeatId,
+        clockOffsetMs: Long = 0L,
     ): DakUiState = runCatching {
         val obj = JSONObject(json)
         if (obj.optString("type") != "PUBLIC_STATE") return current
 
+        val incomingSeq = obj.optLong("stateSeq", obj.optLong("stateVersion", current.stateSeq))
+        val phase = GamePhase.valueOf(obj.getString("phase"))
+        val dealerSeat = SeatId.valueOf(obj.getString("dealerSeat"))
         val namesObj = obj.optJSONObject("playerNames")
         val names = if (namesObj != null) {
             SeatId.entries.associateWith { seat ->
@@ -476,34 +524,28 @@ object DakSyncCodec {
         } else {
             current.teamNames
         }
-        val avatarsObj = obj.optJSONObject("seatAvatarBase64")
-        val syncedAvatars = if (avatarsObj != null) {
-            mutableMapOf<SeatId, String>().apply {
-                for (seat in SeatId.entries) {
-                    avatarsObj.optString(seat.name).takeIf { it.isNotBlank() && it != "null" }?.let {
-                        put(seat, it)
-                    }
-                }
-                current.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { put(localSeat, it) }
-            }
-        } else {
-            current.seatAvatarBase64
-        }
 
+        // Reconstruct deterministic counter-clockwise right-hand bidding order from dealerSeat
         val orderArr = obj.optJSONArray("biddingOrder")
-        val order = if (orderArr != null) {
+        val order = if (orderArr != null && orderArr.length() == 4) {
             mutableListOf<SeatId>().apply {
                 for (i in 0 until orderArr.length()) {
                     add(SeatId.valueOf(orderArr.getString(i)))
                 }
             }
         } else {
-            current.biddingOrder
+            com.barshon.dak.engine.DakRulesAndAi.getOrderStartingRightOf(dealerSeat)
         }
 
+        val currentBidderIndex = obj.optInt("currentBidderIndex", 0)
+        val parsedBidderSeat = obj.optString("currentBidderSeat")
+            .takeIf { it.isNotEmpty() && it != "null" }
+            ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
+            ?: if (phase == GamePhase.BIDDING) order.getOrNull(currentBidderIndex) else null
+
         val bidsObj = obj.optJSONObject("bids")
-        val bidsMap = if (bidsObj != null) {
-            mutableMapOf<SeatId, BidEntry>().apply {
+        val bidsMap = when {
+            bidsObj != null -> mutableMapOf<SeatId, BidEntry>().apply {
                 for (seat in SeatId.entries) {
                     bidsObj.optJSONObject(seat.name)?.let { e ->
                         put(
@@ -511,21 +553,21 @@ object DakSyncCodec {
                             BidEntry(
                                 seat = seat,
                                 action = BidActionType.valueOf(e.getString("action")),
-                                amount = if (e.isNull("amount")) null else e.getInt("amount"),
+                                amount = if (!e.has("amount") || e.isNull("amount")) null else e.getInt("amount"),
                                 isAutoSeven = e.optBoolean("isAutoSeven", false),
                             ),
                         )
                     }
                 }
             }
-        } else {
-            current.bids
+            phase == GamePhase.DEALING_WAVE_1 -> emptyMap()
+            else -> current.bids
         }
 
         val trumpObj = obj.optJSONObject("trump")
         val isRevealed = trumpObj?.optBoolean("isRevealed", false) ?: false
         val revealedCard = if (isRevealed && trumpObj?.has("revealedCard") == true) {
-            decodeCard(trumpObj.getJSONObject("revealedCard"))
+            decodeCardAny(trumpObj.get("revealedCard"))
         } else {
             null
         }
@@ -556,23 +598,24 @@ object DakSyncCodec {
                 val key = keys.next()
                 val idx = key.toIntOrNull() ?: continue
                 if (idx in 0..3) {
-                    centerMap[idx] = decodeCard(cObj.getJSONObject(key))
+                    decodeCardAny(cObj.get(key))?.let { centerMap[idx] = it }
                 }
             }
         }
 
         val plays = mutableListOf<TrickPlay>()
         val seenPlaySeats = mutableSetOf<Int>()
-        obj.optJSONArray("currentTrickPlays")?.let { arr ->
+        val playsArr = obj.optJSONArray("plays") ?: obj.optJSONArray("currentTrickPlays")
+        playsArr?.let { arr ->
             for (i in 0 until arr.length()) {
                 val item = arr.getJSONObject(i)
-                val seat = SeatId.valueOf(item.getString("seat"))
-                val card = decodeCard(item.getJSONObject("card"))
+                val seatStr = item.optString("s").ifBlank { item.getString("seat") }
+                val seat = SeatId.valueOf(seatStr)
+                val rawCard = if (item.has("c")) item.get("c") else item.get("card")
+                val card = decodeCardAny(rawCard) ?: continue
                 if (seenPlaySeats.add(seat.seatIndex)) {
                     plays.add(TrickPlay(seat, card))
-                    if (seat.seatIndex !in centerMap) {
-                        centerMap[seat.seatIndex] = card
-                    }
+                    centerMap[seat.seatIndex] = card
                 }
             }
         }
@@ -617,7 +660,10 @@ object DakSyncCodec {
             val arr = lt.getJSONArray("plays")
             for (i in 0 until arr.length()) {
                 val p = arr.getJSONObject(i)
-                ltPlays.add(TrickPlay(SeatId.valueOf(p.getString("seat")), decodeCard(p.getJSONObject("card"))))
+                val seatStr = p.optString("s").ifBlank { p.getString("seat") }
+                val rawCard = if (p.has("c")) p.get("c") else p.get("card")
+                val card = decodeCardAny(rawCard) ?: continue
+                ltPlays.add(TrickPlay(SeatId.valueOf(seatStr), card))
             }
             LastCompletedTrick(
                 trickNumber = lt.getInt("trickNumber"),
@@ -625,20 +671,45 @@ object DakSyncCodec {
                 winnerSeat = SeatId.valueOf(lt.getString("winnerSeat")),
                 winningTeam = TeamId.valueOf(lt.getString("winningTeam")),
             )
-        }
+        } ?: if (phase == GamePhase.DEALING_WAVE_1) null else current.lastCompletedTrick
+
+        val activeTurnSeat = obj.optString("activeTurnSeat")
+            .takeIf { it.isNotEmpty() && it != "null" }
+            ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
+        val roundNumber = obj.optInt("roundNumber", current.roundNumber)
+        val trickNumber = obj.optInt("trickNumber", 0)
+        val isTrickResolving = obj.optBoolean("isTrickResolving", trickRes != null)
+        val rawDeadline = obj.optLong("turnDeadlineEpochMs", 0L)
+        val adjustedDeadline = if (rawDeadline > 0L) rawDeadline - clockOffsetMs else 0L
+        val turnTotalSec = obj.optInt("turnTotalSec", 20).coerceIn(1, 20)
 
         val timer = obj.optJSONObject("turnTimer")?.let { t ->
             ActiveTurnTimer(
                 seat = SeatId.valueOf(t.getString("seat")),
                 totalSeconds = t.optInt("totalSeconds", 20),
                 turnKey = t.getString("turnKey"),
-                turnStartTimestamp = t.optLong("turnStartTimestamp", obj.optLong("turnStartTimestamp", 0L)),
+                turnStartTimestamp = t.optLong("turnStartTimestamp", 0L),
+                turnDeadlineEpochMs = t.optLong("turnDeadlineEpochMs", adjustedDeadline),
             )
+        } ?: if (activeTurnSeat != null &&
+            adjustedDeadline > 0L &&
+            phase in setOf(GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY) &&
+            !isTrickResolving &&
+            trickRes == null
+        ) {
+            ActiveTurnTimer(
+                seat = activeTurnSeat,
+                totalSeconds = turnTotalSec,
+                turnKey = "${phase.name}-$roundNumber-$trickNumber-$currentBidderIndex-${plays.size}-${activeTurnSeat.name}-${trumpState.isRevealed}-$rawDeadline",
+                turnStartTimestamp = (adjustedDeadline - turnTotalSec * 1000L).coerceAtLeast(0L),
+                turnDeadlineEpochMs = adjustedDeadline,
+            )
+        } else {
+            null
         }
 
         val tricksObj = obj.optJSONObject("roundTricksWon")
         val ptsObj = obj.optJSONObject("cumulativePoints")
-        val isTrickResolving = obj.optBoolean("isTrickResolving", trickRes != null)
         val winnerTeam = obj.optString("matchWinnerTeam")
             .takeIf { it.isNotEmpty() && it != "null" }
             ?.let { runCatching { TeamId.valueOf(it) }.getOrNull() }
@@ -657,15 +728,6 @@ object DakSyncCodec {
             }
         } ?: current.remoteHumanSeats
 
-        val mergedPings = current.peerPingMs.toMutableMap()
-        obj.optJSONObject("peerPingMs")?.let { pObj ->
-            for (seat in SeatId.entries) {
-                if (pObj.has(seat.name)) {
-                    mergedPings[seat] = pObj.optInt(seat.name, 65).coerceIn(1, 3000)
-                }
-            }
-        }
-
         val deadlinesMap = mutableMapOf<SeatId, Long>()
         obj.optJSONObject("peerDisconnectDeadlinesMs")?.let { dObj ->
             for (seat in SeatId.entries) {
@@ -677,24 +739,27 @@ object DakSyncCodec {
         }
 
         current.copy(
-            stateVersion = obj.optLong("stateVersion", current.stateVersion),
-            turnStartTimestamp = obj.optLong("turnStartTimestamp", current.turnStartTimestamp),
+            stateSeq = incomingSeq,
+            turnStartTimestamp = timer?.turnStartTimestamp ?: 0L,
+            turnDeadlineEpochMs = adjustedDeadline,
+            pendingActionSeq = 0L,
             roundSummaryDeadlineMs = obj.optLong("roundSummaryDeadlineMs", 0L),
             isWaitingForHostAck = false,
             isTrickResolving = isTrickResolving,
-            phase = GamePhase.valueOf(obj.getString("phase")),
-            roundNumber = obj.optInt("roundNumber", current.roundNumber),
-            dealerSeat = SeatId.valueOf(obj.getString("dealerSeat")),
+            phase = phase,
+            roundNumber = roundNumber,
+            dealerSeat = dealerSeat,
             playerNames = names,
             teamNames = teams,
-            seatAvatarBase64 = syncedAvatars,
+            seatAvatarBase64 = current.seatAvatarBase64,
             biddingOrder = order,
-            currentBidderIndex = obj.optInt("currentBidderIndex", 0),
+            currentBidderIndex = currentBidderIndex,
+            currentBidderSeat = parsedBidderSeat,
             bids = bidsMap,
-            highestBid = if (obj.isNull("highestBid")) null else obj.optInt("highestBid"),
+            highestBid = if (!obj.has("highestBid") || obj.isNull("highestBid")) null else obj.optInt("highestBid"),
             highestBidder = obj.optString("highestBidder").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
-            activeTurnSeat = obj.optString("activeTurnSeat").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
-            trickNumber = obj.optInt("trickNumber", 0),
+            activeTurnSeat = activeTurnSeat,
+            trickNumber = trickNumber,
             leadSuit = obj.optString("leadSuit").takeIf { it.isNotEmpty() && it != "null" }?.let(Suit::valueOf),
             trump = trumpState,
             centerTrickCards = centerMap,
@@ -712,7 +777,6 @@ object DakSyncCodec {
             matchWinnerTeam = winnerTeam,
             rematchRequestedBySeats = rematchVotes,
             remoteHumanSeats = remoteHumans,
-            peerPingMs = mergedPings,
             peerDisconnectDeadlinesMs = deadlinesMap,
             lastCompletedTrick = lastTrick,
             turnTimer = timer,
@@ -1056,6 +1120,24 @@ object DakSyncCodec {
         )
         restoredState to deckList
     }.getOrNull()
+
+    private fun encodeCompactCard(card: Card): String = "${card.suit.name.lowercase()}-${card.rank}"
+
+    private fun decodeCardAny(raw: Any?): Card? {
+        return when (raw) {
+            is String -> decodeCompactCard(raw)
+            is JSONObject -> decodeCard(raw)
+            else -> null
+        }
+    }
+
+    private fun decodeCompactCard(token: String): Card? {
+        val parts = token.split('-')
+        if (parts.size != 2) return null
+        val suit = runCatching { Suit.valueOf(parts[0].uppercase()) }.getOrNull() ?: return null
+        val rank = parts[1].toIntOrNull()?.takeIf { it in 2..14 } ?: return null
+        return Card(id = "${suit.name.lowercase()}-$rank", suit = suit, rank = rank)
+    }
 
     private fun encodeCard(card: Card): JSONObject = JSONObject().apply {
         put("id", card.id)
