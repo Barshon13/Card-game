@@ -1,0 +1,1475 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { sfx } from './audio';
+import { chooseAiHiddenTrumpCard, computeAiBidDecision } from './biddingAi';
+import {
+  createOfflinePlayerNames,
+  createStandardDeck,
+  getClockwiseOrderAfterDealer,
+  getNextClockwiseSeat,
+  getOppositeTeam,
+  PLAYERS,
+  shuffleDeck,
+  sortHand,
+} from './deck';
+import {
+  canTriggerShowTrump,
+  computeAiTrickDecision,
+  determineTrickWinner,
+  getLegalCards,
+} from './playAi';
+import { networkManager, PeerConnectionStatus } from './networkManager';
+import { DEFAULT_OFFLINE_TEAM_NAMES } from './profileStorage';
+import { calculateRoundScore, OPPOSITE_TEAM_FIXED_TARGET } from './scoring';
+import { clearPersistedMatch, loadPersistedMatch, savePersistedMatch } from './storage';
+import { toBnDigits } from './i18n';
+import {
+  Card,
+  DakGameState,
+  MatchIdentityConfig,
+  RoundHistoryEntry,
+  RoundTargets,
+  SeatId,
+} from './types';
+
+export const TURN_TIMER_SECONDS = 20;
+export const PRIVATE_TURN_SECONDS = TURN_TIMER_SECONDS;
+
+export interface ActiveTurnTimer {
+  seat: SeatId;
+  secondsLeft: number;
+  totalSeconds: number;
+  startedAt?: number;
+  turnKey?: string;
+}
+
+export interface SeatReactionDisplay {
+  id: number;
+  text: string;
+}
+
+function createEmptyHands(): Record<SeatId, Card[]> {
+  return { south: [], west: [], north: [], east: [] };
+}
+
+function createEmptyTable(): Record<SeatId, Card | null> {
+  return { south: null, west: null, north: null, east: null };
+}
+
+function formatPossessiveBn(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed === 'আপনি') return 'আপনার';
+  return `${trimmed}-এর`;
+}
+
+function getCleanTeamShortName(teamName: string): string {
+  return teamName.replace(/\s*\([^)]*\)\s*$/, '').trim() || teamName;
+}
+
+function createInitialState(identity?: MatchIdentityConfig): DakGameState {
+  const saved = loadPersistedMatch();
+  const initialDealer: SeatId = saved?.nextDealerSeat ?? 'south';
+  const defaultIdentity: MatchIdentityConfig = identity ?? {
+    mode: 'OFFLINE',
+    playerNames: createOfflinePlayerNames(PLAYERS.south.nameBn),
+    teamNames: { ...DEFAULT_OFFLINE_TEAM_NAMES },
+  };
+
+  return {
+    phase: 'TITLE',
+    matchMode: defaultIdentity.mode,
+    playerNames: { ...defaultIdentity.playerNames },
+    teamNames: { ...defaultIdentity.teamNames },
+    roundNumber: saved?.nextRoundNumber ?? 1,
+    dealerSeat: initialDealer,
+    hands: createEmptyHands(),
+    remainingDeck: [],
+    biddingOrder: getClockwiseOrderAfterDealer(initialDealer),
+    currentBidderIndex: 0,
+    bids: {},
+    highestBid: null,
+    highestBidder: null,
+    activeTurnSeat: null,
+    isAiThinking: false,
+    trump: {
+      hiddenCard: null,
+      hiddenBy: null,
+      isRevealed: false,
+      revealedBy: null,
+      revealStage: 'none',
+      isAnimatingReveal: false,
+      cardInCenterSlot: false,
+      suit: null,
+    },
+    trickNumber: 0,
+    trickLeader: null,
+    leadSuit: null,
+    currentTrickPlays: [],
+    tableCards: createEmptyTable(),
+    trickResolution: null,
+    lastCompletedTrick: null,
+    roundTricksWon: { X: 0, Y: 0 },
+    lastScoredTeam: null,
+    cumulativePoints: saved?.cumulativePoints ?? { X: 0, Y: 0 },
+    lastRoundScore: null,
+    roundHistory: saved?.roundHistory ?? [],
+    statusBannerBn: 'ডাক খেলার জন্য প্রস্তুত',
+    toast: null,
+    dealFlights: [],
+    selectedCardId: null,
+  };
+}
+
+export function useDakGame(initialIdentity?: MatchIdentityConfig) {
+  const [state, setState] = useState<DakGameState>(() => createInitialState(initialIdentity));
+  const [isMuted, setIsMuted] = useState<boolean>(() => sfx.isMuted());
+  const [seatReactions, setSeatReactions] = useState<
+    Partial<Record<SeatId, SeatReactionDisplay>>
+  >({});
+  const [turnTimer, setTurnTimer] = useState<ActiveTurnTimer | null>(null);
+  const [peerConnectionStatus, setPeerConnectionStatus] = useState<
+    Record<SeatId, PeerConnectionStatus>
+  >({
+    south: 'connected',
+    west: 'connected',
+    north: 'connected',
+    east: 'connected',
+  });
+
+  const timersRef = useRef<number[]>([]);
+  const reactionTimersRef = useRef<Partial<Record<SeatId, number>>>({});
+  const reactionCounterRef = useRef<number>(0);
+  const prevReconnectingRef = useRef<boolean>(false);
+  const sessionIdRef = useRef<number>(0);
+  const flightCounterRef = useRef<number>(0);
+  const toastCounterRef = useRef<number>(0);
+  const pulseCounterRef = useRef<number>(0);
+  const stateRef = useRef<DakGameState>(state);
+  stateRef.current = state;
+
+  const clearAllTimers = useCallback(() => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+  }, []);
+
+  const schedule = useCallback((fn: () => void, delayMs: number, expectedSession: number) => {
+    const id = window.setTimeout(() => {
+      if (sessionIdRef.current !== expectedSession) return;
+      fn();
+    }, delayMs);
+    timersRef.current.push(id);
+    return id;
+  }, []);
+
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback(
+    (textBn: string, accent: 'gold' | 'emerald' | 'crimson' = 'gold', durationMs = 2200) => {
+      const session = sessionIdRef.current;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      toastCounterRef.current += 1;
+      const id = toastCounterRef.current;
+      setState((prev) => ({ ...prev, toast: { id, textBn, accent } }));
+      toastTimerRef.current = schedule(
+        () => {
+          toastTimerRef.current = null;
+          setState((prev) => (prev.toast?.id === id ? { ...prev, toast: null } : prev));
+        },
+        durationMs,
+        session
+      );
+    },
+    [schedule]
+  );
+
+  const triggerSeatReaction = useCallback((seat: SeatId, text: string) => {
+    const existing = reactionTimersRef.current[seat];
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+    }
+    reactionCounterRef.current += 1;
+    const id = reactionCounterRef.current;
+    setSeatReactions((prev) => ({ ...prev, [seat]: { id, text } }));
+    reactionTimersRef.current[seat] = window.setTimeout(() => {
+      setSeatReactions((prev) => {
+        if (prev[seat]?.id !== id) return prev;
+        const next = { ...prev };
+        delete next[seat];
+        return next;
+      });
+      delete reactionTimersRef.current[seat];
+    }, 2500);
+  }, []);
+
+  const sendReaction = useCallback(
+    (text: string) => {
+      sfx.unlock();
+      sfx.playCardTap();
+      triggerSeatReaction('south', text);
+
+      const curr = stateRef.current;
+      if (curr.matchMode === 'PRIVATE') {
+        networkManager.sendChatReaction('south', text);
+        return;
+      }
+
+      // Smart offline bot reply occasionally when user chats
+      if (curr.phase !== 'TITLE' && Math.random() < 0.65) {
+        const session = sessionIdRef.current;
+        const replySeat: SeatId = text.includes('Trump') ? 'north' : Math.random() < 0.5 ? 'north' : 'west';
+        const replyText = text.includes('Hurry')
+          ? '😎'
+          : text.includes('Trump')
+            ? '🔥'
+            : text.includes('Nice')
+              ? '😎'
+              : '😂';
+        schedule(
+          () => {
+            triggerSeatReaction(replySeat, replyText);
+          },
+          780,
+          session
+        );
+      }
+    },
+    [schedule, triggerSeatReaction]
+  );
+
+  useEffect(() => {
+    const unsubReactions = networkManager.subscribeChatReactions((incoming) => {
+      if (incoming.senderId === networkManager.localPlayerId) return;
+      triggerSeatReaction(incoming.seat, incoming.text);
+    });
+    const unsubConn = networkManager.subscribeConnectionStatus((statusMap) => {
+      setPeerConnectionStatus(statusMap);
+      const anyReconnecting = (Object.values(statusMap) as PeerConnectionStatus[]).some(
+        (s) => s === 'reconnecting'
+      );
+      if (
+        anyReconnecting &&
+        !prevReconnectingRef.current &&
+        stateRef.current.matchMode === 'PRIVATE' &&
+        stateRef.current.phase !== 'TITLE'
+      ) {
+        showToast('পুনরায় কানেক্ট হচ্ছে...', 'crimson', 2400);
+      }
+      prevReconnectingRef.current = anyReconnecting;
+    });
+
+    return () => {
+      unsubReactions();
+      unsubConn();
+      clearAllTimers();
+      (Object.values(reactionTimersRef.current) as (number | undefined)[]).forEach((t) => {
+        if (t !== undefined) window.clearTimeout(t);
+      });
+    };
+  }, [clearAllTimers, showToast, triggerSeatReaction]);
+
+  const toggleMute = useCallback(() => {
+    const next = !sfx.isMuted();
+    sfx.setMuted(next);
+    setIsMuted(next);
+    if (!next) {
+      sfx.unlock();
+      sfx.playCardTap();
+    }
+  }, []);
+
+  /**
+   * Rapid 60fps flying deal helper:
+   * Spawns concurrent spinning cards from the central deck stack toward all 4 seats clockwise.
+   */
+  const runDealWave = useCallback(
+    (params: {
+      dealerSeat: SeatId;
+      cardsPerPlayer: number;
+      stepMs: number;
+      session: number;
+      onComplete: () => void;
+    }) => {
+      const { dealerSeat, cardsPerPlayer, stepMs, session, onComplete } = params;
+      const dealOrder = getClockwiseOrderAfterDealer(dealerSeat);
+      const totalCards = cardsPerPlayer * 4;
+
+      for (let step = 0; step < totalCards; step++) {
+        const targetSeat = dealOrder[step % 4];
+        const spinDeg = (step % 2 === 0 ? 1 : -1) * (10 + (step % 3) * 2.5);
+
+        schedule(
+          () => {
+            sfx.playCardDeal((step % 4) * 0.45);
+            flightCounterRef.current += 1;
+            const flightId = flightCounterRef.current;
+
+            setState((prev) => {
+              if (prev.remainingDeck.length === 0) return prev;
+              const [dealtCard, ...restDeck] = prev.remainingDeck;
+              const nextSeatHand =
+                targetSeat === 'south'
+                  ? sortHand([...prev.hands.south, dealtCard])
+                  : [...prev.hands[targetSeat], dealtCard];
+
+              return {
+                ...prev,
+                remainingDeck: restDeck,
+                hands: {
+                  ...prev.hands,
+                  [targetSeat]: nextSeatHand,
+                },
+                dealFlights: [
+                  ...prev.dealFlights.slice(-5),
+                  { id: flightId, toSeat: targetSeat, spinDeg },
+                ],
+              };
+            });
+
+            // Clean up finished flight entry after animation settles
+            schedule(
+              () => {
+                setState((prev) => ({
+                  ...prev,
+                  dealFlights: prev.dealFlights.filter((f) => f.id !== flightId),
+                }));
+              },
+              320,
+              session
+            );
+          },
+          step * stepMs,
+          session
+        );
+      }
+
+      schedule(onComplete, totalCards * stepMs + 280, session);
+    },
+    [schedule]
+  );
+
+  /**
+   * Keeps Offline usernames & team names synchronized whenever profile or settings change.
+   */
+  const syncOfflineIdentity = useCallback((identity: MatchIdentityConfig) => {
+    setState((prev) => {
+      if (prev.matchMode === 'PRIVATE' && prev.phase !== 'TITLE') return prev;
+      return {
+        ...prev,
+        playerNames: { ...identity.playerNames },
+        teamNames: { ...identity.teamNames },
+      };
+    });
+  }, []);
+
+  /**
+   * Starts Phase 1 (First Deal - 5 Cards) for a given round & dealer.
+   */
+  const beginRoundDeal = useCallback(
+    (
+      dealerSeat: SeatId,
+      roundNumber: number,
+      keepMatchData: boolean,
+      identityOverride?: MatchIdentityConfig
+    ) => {
+      sfx.unlock();
+      clearAllTimers();
+      sessionIdRef.current += 1;
+      const session = sessionIdRef.current;
+
+      const activeMode = identityOverride?.mode ?? stateRef.current.matchMode;
+      if (!keepMatchData && activeMode === 'OFFLINE') {
+        clearPersistedMatch();
+      }
+
+      const shuffled = shuffleDeck(createStandardDeck());
+      const biddingOrder = getClockwiseOrderAfterDealer(dealerSeat);
+
+      setState((prev) => {
+        const nextIdentity: MatchIdentityConfig = identityOverride ?? {
+          mode: prev.matchMode,
+          playerNames: prev.playerNames,
+          teamNames: prev.teamNames,
+        };
+        return {
+          ...createInitialState(nextIdentity),
+          phase: 'DEALING_WAVE_1',
+          roundNumber,
+          dealerSeat,
+          remainingDeck: shuffled,
+          biddingOrder,
+          cumulativePoints: keepMatchData ? prev.cumulativePoints : { X: 0, Y: 0 },
+          roundHistory: keepMatchData ? prev.roundHistory : [],
+          statusBannerBn: `রাউন্ড ${roundNumber} · প্রথম ৫টি করে তাস দেওয়া হচ্ছে...`,
+        };
+      });
+
+      // Phase 1: Deal 5 cards to each player (20 cards total)
+      runDealWave({
+        dealerSeat,
+        cardsPerPlayer: 5,
+        stepMs: 68,
+        session,
+        onComplete: () => {
+          setState((prev) => {
+            const first = prev.biddingOrder[0];
+            return {
+              ...prev,
+              phase: 'BIDDING',
+              currentBidderIndex: 0,
+              activeTurnSeat: first,
+              dealFlights: [],
+              statusBannerBn: '',
+            };
+          });
+        },
+      });
+    },
+    [clearAllTimers, runDealWave]
+  );
+
+  const startOrContinueMatch = useCallback(
+    (offlineIdentity?: MatchIdentityConfig) => {
+      const saved = loadPersistedMatch();
+      const curr = stateRef.current;
+      const isReturningFromPrivate = curr.matchMode === 'PRIVATE';
+
+      const dealer = isReturningFromPrivate
+        ? saved?.nextDealerSeat ?? 'south'
+        : curr.dealerSeat;
+      const round = isReturningFromPrivate
+        ? saved?.nextRoundNumber ?? 1
+        : curr.roundNumber;
+      const hasHistory = isReturningFromPrivate
+        ? (saved?.roundHistory.length ?? 0) > 0
+        : curr.roundHistory.length > 0;
+
+      if (isReturningFromPrivate && saved) {
+        setState((prev) => ({
+          ...prev,
+          cumulativePoints: saved.cumulativePoints,
+          roundHistory: saved.roundHistory,
+        }));
+      }
+
+      beginRoundDeal(dealer, round, hasHistory, offlineIdentity);
+    },
+    [beginRoundDeal]
+  );
+
+  const startPrivateMatch = useCallback(
+    (privateIdentity: MatchIdentityConfig) => {
+      beginRoundDeal('south', 1, false, privateIdentity);
+    },
+    [beginRoundDeal]
+  );
+
+  const resetMatch = useCallback(
+    (initialDealer: SeatId = 'south') => {
+      beginRoundDeal(initialDealer, 1, false);
+    },
+    [beginRoundDeal]
+  );
+
+  /**
+   * Clears saved scores & history while staying cleanly on the Home Lobby screen.
+   */
+  const resetSavedProgressOnly = useCallback(() => {
+    clearAllTimers();
+    sessionIdRef.current += 1;
+    clearPersistedMatch();
+    setState((prev) =>
+      createInitialState({
+        mode: 'OFFLINE',
+        playerNames: prev.playerNames,
+        teamNames: prev.teamNames,
+      })
+    );
+  }, [clearAllTimers]);
+
+  const startNextRound = useCallback(() => {
+    const curr = stateRef.current;
+    const nextDealer = getNextClockwiseSeat(curr.dealerSeat);
+    const nextRound = curr.roundNumber + 1;
+    beginRoundDeal(nextDealer, nextRound, true);
+  }, [beginRoundDeal]);
+
+  const returnToTitle = useCallback(
+    (offlineIdentity?: MatchIdentityConfig) => {
+      clearAllTimers();
+      sessionIdRef.current += 1;
+      const saved = loadPersistedMatch();
+      setState((prev) => {
+        const nextIdentity: MatchIdentityConfig = offlineIdentity ?? {
+          mode: 'OFFLINE',
+          playerNames: prev.playerNames,
+          teamNames: prev.teamNames,
+        };
+        if (prev.matchMode === 'PRIVATE') {
+          networkManager.leaveRoom();
+          return createInitialState(nextIdentity);
+        }
+        return {
+          ...createInitialState(nextIdentity),
+          cumulativePoints: saved?.cumulativePoints ?? prev.cumulativePoints,
+          roundHistory: saved?.roundHistory ?? prev.roundHistory,
+          roundNumber:
+            prev.phase === 'ROUND_SUMMARY' ? prev.roundNumber + 1 : prev.roundNumber,
+          dealerSeat:
+            prev.phase === 'ROUND_SUMMARY'
+              ? getNextClockwiseSeat(prev.dealerSeat)
+              : prev.dealerSeat,
+        };
+      });
+    },
+    [clearAllTimers]
+  );
+
+  /**
+   * Advances to Phase 3 (Hidden Trump) once bidding completes.
+   */
+  const transitionToHideTrump = useCallback(
+    (session: number) => {
+      schedule(
+        () => {
+          const snap = stateRef.current;
+          const winnerSeat = snap.highestBidder ?? snap.dealerSeat;
+          const winnerMeta = PLAYERS[winnerSeat];
+          const isHumanWinner = winnerMeta.isHuman;
+
+          setState((prev) => ({
+            ...prev,
+            phase: 'HIDE_TRUMP',
+            activeTurnSeat: winnerSeat,
+            isAiThinking: !isHumanWinner,
+            selectedCardId: null,
+            statusBannerBn: '',
+          }));
+        },
+        680,
+        session
+      );
+    },
+    [schedule]
+  );
+
+  /**
+   * Records a bid or pass from the current bidder and advances bidding clockwise.
+   */
+  const submitBidAction = useCallback(
+    (seat: SeatId, action: 'bid' | 'pass', amount?: number) => {
+      const session = sessionIdRef.current;
+
+      setState((prev) => {
+        if (prev.phase !== 'BIDDING') return prev;
+        const expectedSeat = prev.biddingOrder[prev.currentBidderIndex];
+        if (expectedSeat !== seat) return prev;
+
+        const isForcedAutoSeven =
+          action === 'bid' &&
+          amount === 7 &&
+          prev.currentBidderIndex === 3 &&
+          prev.highestBid === null;
+
+        if (action === 'bid') {
+          const minLegal = prev.highestBid === null ? 7 : prev.highestBid + 1;
+          if (amount === undefined || amount < minLegal || amount > 13) {
+            return prev;
+          }
+          if (isForcedAutoSeven) {
+            sfx.playAutoSeven();
+          } else {
+            sfx.playBidCall(amount);
+          }
+        } else {
+          if (prev.currentBidderIndex === 3 && prev.highestBid === null) {
+            return prev;
+          }
+          sfx.playBidPass();
+        }
+
+        const nextHighestBid = action === 'bid' ? amount! : prev.highestBid;
+        const nextHighestBidder = action === 'bid' ? seat : prev.highestBidder;
+        const nextBids = {
+          ...prev.bids,
+          [seat]: { seat, action, amount, isAutoSeven: isForcedAutoSeven || undefined },
+        };
+
+        const nextIndex = prev.currentBidderIndex + 1;
+        const bidderName = prev.playerNames[seat];
+
+        if (nextIndex >= 4) {
+          const finalWinner = nextHighestBidder ?? prev.dealerSeat;
+          const finalBid = nextHighestBid ?? 7;
+          const winnerTeam = PLAYERS[finalWinner].team;
+          const winnerName = prev.playerNames[finalWinner];
+          const winnerTeamName = prev.teamNames[winnerTeam];
+          transitionToHideTrump(session);
+
+          return {
+            ...prev,
+            bids: nextBids,
+            highestBid: finalBid,
+            highestBidder: finalWinner,
+            currentBidderIndex: 4,
+            activeTurnSeat: null,
+            isAiThinking: false,
+            statusBannerBn: `${winnerName} ${finalBid} ডাক দিয়েছে · ডাক টিম: ${winnerTeamName}`,
+          };
+        }
+
+        const nextSeat = prev.biddingOrder[nextIndex];
+        return {
+          ...prev,
+          bids: nextBids,
+          highestBid: nextHighestBid,
+          highestBidder: nextHighestBidder,
+          currentBidderIndex: nextIndex,
+          activeTurnSeat: nextSeat,
+          isAiThinking: false,
+          statusBannerBn:
+            action === 'bid'
+              ? `${bidderName} ${toBnDigits(amount ?? 7)} ডাক দিয়েছে · এখন ${formatPossessiveBn(prev.playerNames[nextSeat])} পালা`
+              : `${bidderName} পাস করেছে · এখন ${formatPossessiveBn(prev.playerNames[nextSeat])} পালা`,
+        };
+      });
+    },
+    [transitionToHideTrump]
+  );
+
+  /**
+   * Drives Auto-7 rule and AI bidding turns during Phase 2.
+   */
+  useEffect(() => {
+    if (state.phase !== 'BIDDING') return;
+    if (state.currentBidderIndex >= 4) return;
+
+    const session = sessionIdRef.current;
+    const currentSeat = state.biddingOrder[state.currentBidderIndex];
+
+    // AUTO-7 RULE: First 3 players passed -> If AI is Dealer, auto-assign 7 after brief pause;
+    // If Human is Dealer, let the Bidding Panel open with Pass disabled and 7 highlighted!
+    if (state.currentBidderIndex === 3 && state.highestBid === null) {
+      if (PLAYERS[currentSeat].isHuman) {
+        return;
+      }
+
+      const timerId = schedule(
+        () => {
+          sfx.playAutoSeven();
+          setState((prev) => {
+            if (prev.phase !== 'BIDDING' || prev.currentBidderIndex !== 3 || prev.highestBid !== null) {
+              return prev;
+            }
+            const dealerName = prev.playerNames[currentSeat];
+            return {
+              ...prev,
+              bids: {
+                ...prev.bids,
+                [currentSeat]: {
+                  seat: currentSeat,
+                  action: 'bid',
+                  amount: 7,
+                  isAutoSeven: true,
+                },
+              },
+              highestBid: 7,
+              highestBidder: currentSeat,
+              currentBidderIndex: 4,
+              activeTurnSeat: null,
+              isAiThinking: false,
+              statusBannerBn: `সবাই পাস করেছে · অটো-৭ নিয়মে ডিলার ${dealerName} ৭ ডাক দিয়েছে`,
+            };
+          });
+          transitionToHideTrump(session);
+        },
+        740,
+        session
+      );
+
+      return () => window.clearTimeout(timerId);
+    }
+
+    if (PLAYERS[currentSeat].isHuman) {
+      return;
+    }
+
+    setState((prev) => (prev.isAiThinking ? prev : { ...prev, isAiThinking: true }));
+
+    // Paced 700ms–900ms bot decision window so clockwise flow is easy to follow
+    const botThinkDelayMs = 730 + ((state.currentBidderIndex * 57 + state.roundNumber * 31) % 165);
+
+    const aiTimer = schedule(
+      () => {
+        const decision = computeAiBidDecision({
+          seat: currentSeat,
+          hand: state.hands[currentSeat],
+          currentHighestBid: state.highestBid,
+          currentHighestBidder: state.highestBidder,
+        });
+
+        if (decision.action === 'bid') {
+          submitBidAction(currentSeat, 'bid', decision.amount);
+        } else {
+          submitBidAction(currentSeat, 'pass');
+        }
+      },
+      botThinkDelayMs,
+      session
+    );
+
+    return () => window.clearTimeout(aiTimer);
+  }, [
+    state.phase,
+    state.currentBidderIndex,
+    state.biddingOrder,
+    state.highestBid,
+    state.highestBidder,
+    state.hands,
+    state.roundNumber,
+    schedule,
+    submitBidAction,
+    transitionToHideTrump,
+  ]);
+
+  /**
+   * Phase 4: Second & Third Deal (4 + 4 cards), then transitions directly into Trick 1 Play!
+   */
+  const runSecondAndThirdDeal = useCallback(
+    (dealerSeat: SeatId, session: number) => {
+      setState((prev) => ({
+        ...prev,
+        phase: 'DEALING_WAVE_2',
+        activeTurnSeat: null,
+        isAiThinking: false,
+        statusBannerBn: 'দ্বিতীয় ভাগ · সবাইকে আরও ৪টি করে তাস দেওয়া হচ্ছে...',
+      }));
+
+      runDealWave({
+        dealerSeat,
+        cardsPerPlayer: 4,
+        stepMs: 60,
+        session,
+        onComplete: () => {
+          setState((prev) => ({
+            ...prev,
+            phase: 'DEALING_PAUSE',
+            dealFlights: [],
+            statusBannerBn: 'দ্বিতীয় ভাগ সম্পন্ন · শেষ ৪টি করে তাস দেওয়া হচ্ছে...',
+          }));
+
+          schedule(
+            () => {
+              setState((prev) => ({
+                ...prev,
+                phase: 'DEALING_WAVE_3',
+                statusBannerBn: 'শেষ ভাগ · চূড়ান্ত ৪টি করে তাস দেওয়া হচ্ছে...',
+              }));
+
+              runDealWave({
+                dealerSeat,
+                cardsPerPlayer: 4,
+                stepMs: 60,
+                session,
+                onComplete: () => {
+                  sfx.playTrickReady();
+                  setState((prev) => {
+                    const callingSeat = prev.highestBidder ?? prev.dealerSeat;
+                    const firstLeader = getNextClockwiseSeat(callingSeat);
+                    return {
+                      ...prev,
+                      phase: 'TRICK_PLAY',
+                      trickNumber: 1,
+                      trickLeader: firstLeader,
+                      leadSuit: null,
+                      currentTrickPlays: [],
+                      tableCards: createEmptyTable(),
+                      activeTurnSeat: firstLeader,
+                      dealFlights: [],
+                      statusBannerBn: `চাল ১/১৩ · ${prev.playerNames[firstLeader]} প্রথম চাল দেবে`,
+                    };
+                  });
+                },
+              });
+            },
+            480,
+            session
+          );
+        },
+      });
+    },
+    [runDealWave, schedule]
+  );
+
+  /**
+   * Commits 1 card as Hidden Trump (Phase 3) with flip & glide into center slot, then deals 4+4.
+   */
+  const commitHiddenTrump = useCallback(
+    (seat: SeatId, cardId: string) => {
+      const session = sessionIdRef.current;
+      const curr = stateRef.current;
+      if (curr.phase !== 'HIDE_TRUMP' || curr.highestBidder !== seat) return;
+      const card = curr.hands[seat].find((c) => c.id === cardId);
+      if (!card) return;
+
+      sfx.playTrumpHide();
+
+      setState((prev) => {
+        if (prev.phase !== 'HIDE_TRUMP' || prev.highestBidder !== seat) return prev;
+        const found = prev.hands[seat].find((c) => c.id === cardId);
+        if (!found) return prev;
+        const remainingSeatHand = prev.hands[seat].filter((c) => c.id !== cardId);
+
+        return {
+          ...prev,
+          hands: {
+            ...prev.hands,
+            [seat]: seat === 'south' ? sortHand(remainingSeatHand) : remainingSeatHand,
+          },
+          trump: {
+            hiddenCard: found,
+            hiddenBy: seat,
+            isRevealed: false,
+            revealedBy: null,
+            revealStage: 'hidden',
+            isAnimatingReveal: false,
+            cardInCenterSlot: true,
+            suit: found.suit,
+          },
+          isAiThinking: false,
+          selectedCardId: null,
+          statusBannerBn: '',
+        };
+      });
+
+      schedule(
+        () => {
+          runSecondAndThirdDeal(curr.dealerSeat, session);
+        },
+        760,
+        session
+      );
+    },
+    [runSecondAndThirdDeal, schedule]
+  );
+
+  /**
+   * Drives AI hidden trump selection during Phase 3.
+   */
+  useEffect(() => {
+    if (state.phase !== 'HIDE_TRUMP') return;
+    if (state.trump.hiddenCard !== null) return;
+    const bidderSeat = state.highestBidder;
+    if (!bidderSeat || PLAYERS[bidderSeat].isHuman) return;
+
+    const session = sessionIdRef.current;
+    const aiTimer = schedule(
+      () => {
+        const chosen = chooseAiHiddenTrumpCard(state.hands[bidderSeat]);
+        if (chosen) {
+          commitHiddenTrump(bidderSeat, chosen.id);
+        }
+      },
+      840,
+      session
+    );
+
+    return () => window.clearTimeout(aiTimer);
+  }, [state.phase, state.trump.hiddenCard, state.highestBidder, state.hands, schedule, commitHiddenTrump]);
+
+  /**
+   * Triggers "তুরুপ দেখান" (Show Trump):
+   * 1. Crisp 3D Y-axis card flip (rotateY 180deg) + golden pulse glow + HUD suit update + Bengali toast.
+   * 2. Glides the revealed card back into the highest bidder's hand smoothly.
+   */
+  const triggerShowTrump = useCallback(
+    (triggeredBy: SeatId, _isAutoTrick13 = false) => {
+      const session = sessionIdRef.current;
+      const curr = stateRef.current;
+      if (curr.phase !== 'TRICK_PLAY') return;
+      if (curr.trump.isRevealed || !curr.trump.hiddenCard || !curr.trump.hiddenBy) return;
+
+      sfx.unlock();
+      sfx.playTrumpReveal();
+
+      // Step 1: 3D flip face-up + golden pulse glow in center slot
+      setState((prev) => ({
+        ...prev,
+        isAiThinking: false,
+        trump: {
+          ...prev.trump,
+          isRevealed: true,
+          revealedBy: triggeredBy,
+          revealStage: 'flipping',
+          isAnimatingReveal: true,
+          cardInCenterSlot: true,
+        },
+        statusBannerBn: '',
+      }));
+
+      // Step 2: Glide card smoothly toward the bidder's hand
+      schedule(
+        () => {
+          sfx.playCardDeal(0.7);
+          setState((prev) => ({
+            ...prev,
+            trump: {
+              ...prev.trump,
+              revealStage: 'gliding_back',
+            },
+          }));
+        },
+        680,
+        session
+      );
+
+      // Step 3: Card arrives in bidder's hand & active turn resumes
+      schedule(
+        () => {
+          setState((prev) => {
+            if (!prev.trump.hiddenCard || !prev.trump.hiddenBy) return prev;
+            const targetSeat = prev.trump.hiddenBy;
+            const alreadyReturned = prev.hands[targetSeat].some(
+              (c) => c.id === prev.trump.hiddenCard!.id
+            );
+            const updatedHand = alreadyReturned
+              ? prev.hands[targetSeat]
+              : targetSeat === 'south'
+                ? sortHand([...prev.hands.south, prev.trump.hiddenCard])
+                : [...prev.hands[targetSeat], prev.trump.hiddenCard];
+
+            return {
+              ...prev,
+              hands: {
+                ...prev.hands,
+                [targetSeat]: updatedHand,
+              },
+              trump: {
+                ...prev.trump,
+                revealStage: 'returned',
+                isAnimatingReveal: false,
+                cardInCenterSlot: false,
+              },
+              statusBannerBn: '',
+            };
+          });
+        },
+        1040,
+        session
+      );
+    },
+    [schedule]
+  );
+
+  /**
+   * Plays a legal card from `seat` into the center cross-cluster and resolves 4-card tricks
+   * with exact 600ms hold -> collapse & sweep (scale 0.5 + fade) + winning team pill pulse.
+   */
+  const playCard = useCallback(
+    (seat: SeatId, cardId: string) => {
+      const session = sessionIdRef.current;
+      const curr = stateRef.current;
+
+      if (curr.phase !== 'TRICK_PLAY') return;
+      if (curr.activeTurnSeat !== seat) return;
+      if (curr.trump.isAnimatingReveal) return;
+
+      const seatHand = curr.hands[seat];
+      const legal = getLegalCards(seatHand, curr.leadSuit);
+      const chosenCard = legal.find((c) => c.id === cardId);
+      if (!chosenCard) return;
+
+      sfx.unlock();
+      sfx.playCardPlay();
+
+      const nextHand = seatHand.filter((c) => c.id !== cardId);
+      const nextPlays = [...curr.currentTrickPlays, { seat, card: chosenCard }];
+      const nextLeadSuit = curr.leadSuit ?? chosenCard.suit;
+      const nextTableCards = {
+        ...curr.tableCards,
+        [seat]: chosenCard,
+      };
+
+      if (nextPlays.length < 4) {
+        const nextSeat = getNextClockwiseSeat(seat);
+        setState((prev) => ({
+          ...prev,
+          hands: {
+            ...prev.hands,
+            [seat]: nextHand,
+          },
+          leadSuit: nextLeadSuit,
+          currentTrickPlays: nextPlays,
+          tableCards: nextTableCards,
+          activeTurnSeat: nextSeat,
+          isAiThinking: false,
+          selectedCardId: null,
+          statusBannerBn: `চাল ${toBnDigits(prev.trickNumber)}/১৩ · ${formatPossessiveBn(prev.playerNames[nextSeat])} পালা`,
+        }));
+        return;
+      }
+
+      // 4th card landed -> hold 600ms so winning card is crystal clear!
+      const activeTrumpSuit = curr.trump.isRevealed ? curr.trump.suit : null;
+      const winnerPlay = determineTrickWinner(nextPlays, activeTrumpSuit)!;
+      const winningTeam = PLAYERS[winnerPlay.seat].team;
+
+      setState((prev) => {
+        const winnerName = prev.playerNames[winnerPlay.seat];
+        const cleanTeam = getCleanTeamShortName(prev.teamNames[winningTeam]);
+        const winVerb = winnerName.trim() === 'আপনি' ? 'জিতেছেন' : 'জিতেছে';
+        return {
+          ...prev,
+          phase: 'TRICK_RESOLVING',
+          hands: {
+            ...prev.hands,
+            [seat]: nextHand,
+          },
+          leadSuit: nextLeadSuit,
+          currentTrickPlays: nextPlays,
+          tableCards: nextTableCards,
+          trickResolution: {
+            winnerSeat: winnerPlay.seat,
+            winningTeam,
+            winningCardId: winnerPlay.card.id,
+            sweeping: false,
+          },
+          lastCompletedTrick: {
+            trickNumber: prev.trickNumber,
+            plays: nextPlays,
+            winnerSeat: winnerPlay.seat,
+            winningCardId: winnerPlay.card.id,
+          },
+          activeTurnSeat: null,
+          isAiThinking: false,
+          selectedCardId: null,
+          statusBannerBn: `${winnerName} এই হাত ${winVerb}! (+১ ${cleanTeam})`,
+        };
+      });
+
+      // Occasional smart bot reaction in Offline mode when a bot wins a trick
+      if (curr.matchMode === 'OFFLINE' && winnerPlay.seat !== 'south' && Math.random() < 0.24) {
+        const botLines = ['🔥', '😎', 'Nice! 👏'];
+        const pick = botLines[(curr.trickNumber + curr.roundNumber) % botLines.length];
+        schedule(
+          () => {
+            triggerSeatReaction(winnerPlay.seat, pick);
+          },
+          420,
+          session
+        );
+      }
+
+      // After exact 600ms hold -> collapse & sweep cards toward winning avatar + pulse team pill!
+      schedule(
+        () => {
+          sfx.playTrickWin(winningTeam === 'X');
+          pulseCounterRef.current += 1;
+          const pulseId = pulseCounterRef.current;
+
+          setState((prev) => ({
+            ...prev,
+            roundTricksWon: {
+              ...prev.roundTricksWon,
+              [winningTeam]: prev.roundTricksWon[winningTeam] + 1,
+            },
+            lastScoredTeam: { team: winningTeam, pulseId },
+            trickResolution: prev.trickResolution
+              ? { ...prev.trickResolution, sweeping: true }
+              : null,
+          }));
+        },
+        600,
+        session
+      );
+
+      // After sweep completes (~420ms) -> advance to next trick OR open Round Summary after Trick 13
+      schedule(
+        () => {
+          const snapshot = stateRef.current;
+          const updatedTricksWon = snapshot.roundTricksWon;
+
+          if (snapshot.trickNumber < 13) {
+            const nextTrick = snapshot.trickNumber + 1;
+            setState((prev) => ({
+              ...prev,
+              phase: 'TRICK_PLAY',
+              trickNumber: nextTrick,
+              trickLeader: winnerPlay.seat,
+              leadSuit: null,
+              currentTrickPlays: [],
+              tableCards: createEmptyTable(),
+              trickResolution: null,
+              activeTurnSeat: winnerPlay.seat,
+              statusBannerBn: `চাল ${nextTrick}/১৩ · ${prev.playerNames[winnerPlay.seat]} চাল দেবে`,
+            }));
+            return;
+          }
+
+          // All 13 tricks completed -> Exact Bid-vs-5 team scoring & persistence
+          const callingSeat = snapshot.highestBidder ?? snapshot.dealerSeat;
+          const callingTeam = PLAYERS[callingSeat].team;
+          const finalBid = snapshot.highestBid ?? 7;
+
+          const scoreResult = calculateRoundScore({
+            callingTeam,
+            bid: finalBid,
+            roundTricksWon: updatedTricksWon,
+            teamNames: snapshot.teamNames,
+          });
+
+          const nextCumulative = {
+            X: snapshot.cumulativePoints.X + scoreResult.teamXDelta,
+            Y: snapshot.cumulativePoints.Y + scoreResult.teamYDelta,
+          };
+
+          const historyEntry: RoundHistoryEntry = {
+            roundNumber: snapshot.roundNumber,
+            dealerSeat: snapshot.dealerSeat,
+            callingTeam,
+            bid: finalBid,
+            trumpSuit: snapshot.trump.suit,
+            teamXTricks: updatedTricksWon.X,
+            teamYTricks: updatedTricksWon.Y,
+            teamXDelta: scoreResult.teamXDelta,
+            teamYDelta: scoreResult.teamYDelta,
+            teamXTotal: nextCumulative.X,
+            teamYTotal: nextCumulative.Y,
+            outcomeCase: scoreResult.outcomeCase,
+          };
+
+          const nextHistory = [...snapshot.roundHistory, historyEntry];
+
+          if (snapshot.matchMode === 'OFFLINE') {
+            savePersistedMatch({
+              cumulativePoints: nextCumulative,
+              roundHistory: nextHistory,
+              nextRoundNumber: snapshot.roundNumber + 1,
+              nextDealerSeat: getNextClockwiseSeat(snapshot.dealerSeat),
+            });
+          }
+
+          sfx.playRoundEnd(scoreResult.teamXDelta >= 0);
+
+          setState((prev) => ({
+            ...prev,
+            phase: 'ROUND_SUMMARY',
+            cumulativePoints: nextCumulative,
+            lastRoundScore: scoreResult,
+            roundHistory: nextHistory,
+            tableCards: createEmptyTable(),
+            currentTrickPlays: [],
+            leadSuit: null,
+            trickResolution: null,
+            activeTurnSeat: null,
+            statusBannerBn: `রাউন্ড ${prev.roundNumber} সমাপ্ত · ${scoreResult.headlineBn}`,
+          }));
+        },
+        1040,
+        session
+      );
+    },
+    [schedule, triggerSeatReaction]
+  );
+
+  /**
+   * Edge Case Auto-Reveal on Trick 13 if trump was never revealed.
+   */
+  useEffect(() => {
+    if (state.phase !== 'TRICK_PLAY') return;
+    if (state.trump.isRevealed || state.trump.isAnimatingReveal) return;
+    if (!state.trump.hiddenCard || !state.trump.hiddenBy) return;
+
+    const bidderSeat = state.trump.hiddenBy;
+    const bidderHasNoHandCards = state.hands[bidderSeat].length === 0;
+    const reachedFinalTrick = state.trickNumber === 13;
+
+    if (reachedFinalTrick || (state.activeTurnSeat === bidderSeat && bidderHasNoHandCards)) {
+      const session = sessionIdRef.current;
+      const timerId = schedule(
+        () => {
+          triggerShowTrump(bidderSeat, true);
+        },
+        360,
+        session
+      );
+      return () => window.clearTimeout(timerId);
+    }
+  }, [
+    state.phase,
+    state.trickNumber,
+    state.activeTurnSeat,
+    state.trump.isRevealed,
+    state.trump.isAnimatingReveal,
+    state.trump.hiddenCard,
+    state.trump.hiddenBy,
+    state.hands,
+    schedule,
+    triggerShowTrump,
+  ]);
+
+  const pendingTrick13AutoReveal =
+    state.phase === 'TRICK_PLAY' &&
+    state.trickNumber === 13 &&
+    !state.trump.isRevealed &&
+    state.trump.hiddenCard !== null;
+
+  /**
+   * Drives AI card play & strategic Show Trump during TRICK_PLAY.
+   */
+  useEffect(() => {
+    if (state.phase !== 'TRICK_PLAY') return;
+    if (state.trump.isAnimatingReveal || pendingTrick13AutoReveal) return;
+    const turnSeat = state.activeTurnSeat;
+    if (!turnSeat || PLAYERS[turnSeat].isHuman) return;
+
+    const hand = state.hands[turnSeat];
+    if (hand.length === 0) return;
+
+    const session = sessionIdRef.current;
+    setState((prev) => (prev.isAiThinking ? prev : { ...prev, isAiThinking: true }));
+
+    const callingTeam =
+      state.highestBidder !== null ? PLAYERS[state.highestBidder].team : null;
+
+    const aiTimer = schedule(
+      () => {
+        const decision = computeAiTrickDecision({
+          seat: turnSeat,
+          hand,
+          currentTrickPlays: state.currentTrickPlays,
+          leadSuit: state.leadSuit,
+          trump: state.trump,
+          callingTeam,
+        });
+
+        if (decision.action === 'show_trump') {
+          triggerShowTrump(turnSeat, false);
+        } else if (decision.card) {
+          playCard(turnSeat, decision.card.id);
+        }
+      },
+      640,
+      session
+    );
+
+    return () => window.clearTimeout(aiTimer);
+  }, [
+    state.phase,
+    state.activeTurnSeat,
+    state.trump,
+    state.hands,
+    state.currentTrickPlays,
+    state.leadSuit,
+    state.highestBidder,
+    pendingTrick13AutoReveal,
+    schedule,
+    triggerShowTrump,
+    playCard,
+  ]);
+
+  /**
+   * Universal 20s Turn Timer Ring (active in BOTH Offline and Private modes)
+   * + Auto-Play / Auto-Pass fallback when a human player's timer expires so matches never stall.
+   */
+  const isTimedTurnPhase =
+    state.phase !== 'TITLE' &&
+    state.activeTurnSeat !== null &&
+    !state.trump.isAnimatingReveal &&
+    !pendingTrick13AutoReveal &&
+    (state.phase === 'BIDDING' || state.phase === 'HIDE_TRUMP' || state.phase === 'TRICK_PLAY');
+
+  const activeTurnSeatForTimer = isTimedTurnPhase ? state.activeTurnSeat : null;
+  const turnTimerKey = isTimedTurnPhase
+    ? `${state.matchMode}-${state.phase}-${state.roundNumber}-${state.trickNumber}-${state.currentBidderIndex}-${state.currentTrickPlays.length}-${activeTurnSeatForTimer}`
+    : null;
+
+  useEffect(() => {
+    if (!turnTimerKey || !activeTurnSeatForTimer) {
+      setTurnTimer(null);
+      return;
+    }
+
+    const startedAt = Date.now();
+    let remaining = TURN_TIMER_SECONDS;
+    setTurnTimer({
+      seat: activeTurnSeatForTimer,
+      secondsLeft: remaining,
+      totalSeconds: TURN_TIMER_SECONDS,
+      startedAt,
+      turnKey: turnTimerKey,
+    });
+
+    const intervalId = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining > 0) {
+        setTurnTimer({
+          seat: activeTurnSeatForTimer,
+          secondsLeft: remaining,
+          totalSeconds: TURN_TIMER_SECONDS,
+          startedAt,
+          turnKey: turnTimerKey,
+        });
+        return;
+      }
+
+      window.clearInterval(intervalId);
+      setTurnTimer(null);
+
+      // Auto-play a valid legal action when the 20s timer expires (in both Offline & Private modes)
+      const curr = stateRef.current;
+      const seat = curr.activeTurnSeat;
+      if (!seat || seat !== activeTurnSeatForTimer) return;
+
+      if (curr.phase === 'BIDDING') {
+        const mustAutoSeven = curr.currentBidderIndex === 3 && curr.highestBid === null;
+        if (mustAutoSeven) {
+          submitBidAction(seat, 'bid', 7);
+        } else {
+          submitBidAction(seat, 'pass');
+        }
+        return;
+      }
+
+      if (curr.phase === 'HIDE_TRUMP' && curr.highestBidder === seat && !curr.trump.hiddenCard) {
+        const chosen = chooseAiHiddenTrumpCard(curr.hands[seat]) ?? curr.hands[seat][0];
+        if (chosen) {
+          commitHiddenTrump(seat, chosen.id);
+        }
+        return;
+      }
+
+      if (curr.phase === 'TRICK_PLAY') {
+        const legal = getLegalCards(curr.hands[seat], curr.leadSuit);
+        if (legal.length > 0) {
+          playCard(seat, legal[0].id);
+        }
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [turnTimerKey, activeTurnSeatForTimer, submitBidAction, commitHiddenTrump, playCard]);
+
+  /**
+   * Host-Authoritative sanitized game-state & 25s Turn Timer broadcast to `rooms/{roomCode}`.
+   */
+  useEffect(() => {
+    if (state.matchMode !== 'PRIVATE' || state.phase === 'TITLE') return;
+    if (!networkManager.isLocalHost()) return;
+    networkManager.broadcastHostGameState(state);
+  }, [state]);
+
+  useEffect(() => {
+    if (state.matchMode !== 'PRIVATE' || state.phase === 'TITLE') return;
+    if (networkManager.isLocalHost()) {
+      networkManager.broadcastTurnTimer(turnTimer);
+      return;
+    }
+    return networkManager.subscribeTurnTimer((remoteTimer) => {
+      setTurnTimer(remoteTimer);
+    });
+  }, [state.matchMode, state.phase, turnTimer]);
+
+  const selectCardInHand = useCallback((cardId: string | null) => {
+    sfx.unlock();
+    if (cardId !== null) {
+      sfx.playCardTap();
+    }
+    setState((prev) => ({
+      ...prev,
+      selectedCardId: prev.selectedCardId === cardId ? null : cardId,
+    }));
+  }, []);
+
+  const roundTargets: RoundTargets = useMemo(() => {
+    if (state.highestBid === null || state.highestBidder === null) {
+      return {
+        callingTeam: null,
+        oppositeTeam: null,
+        callingTarget: null,
+        oppositeTarget: null,
+      };
+    }
+    const callingTeam = PLAYERS[state.highestBidder].team;
+    const oppositeTeam = getOppositeTeam(callingTeam);
+    return {
+      callingTeam,
+      oppositeTeam,
+      callingTarget: state.highestBid,
+      oppositeTarget: OPPOSITE_TEAM_FIXED_TARGET,
+    };
+  }, [state.highestBid, state.highestBidder]);
+
+  const isHumanBiddingTurn =
+    state.phase === 'BIDDING' &&
+    state.currentBidderIndex < 4 &&
+    state.biddingOrder[state.currentBidderIndex] === 'south';
+
+  const isHumanAutoSevenMandatory =
+    isHumanBiddingTurn &&
+    state.currentBidderIndex === 3 &&
+    state.highestBid === null;
+
+  const isHumanHideTrumpTurn =
+    state.phase === 'HIDE_TRUMP' &&
+    state.highestBidder === 'south' &&
+    state.trump.hiddenCard === null;
+
+  const isHumanTrickTurn =
+    state.phase === 'TRICK_PLAY' &&
+    state.activeTurnSeat === 'south' &&
+    !state.trump.isAnimatingReveal &&
+    !pendingTrick13AutoReveal;
+
+  const humanLegalCardIds = useMemo(() => {
+    if (!isHumanTrickTurn) {
+      return new Set(state.hands.south.map((c) => c.id));
+    }
+    const legal = getLegalCards(state.hands.south, state.leadSuit);
+    return new Set(legal.map((c) => c.id));
+  }, [isHumanTrickTurn, state.hands.south, state.leadSuit]);
+
+  const canHumanShowTrump = useMemo(() => {
+    if (!isHumanTrickTurn) return false;
+    return canTriggerShowTrump({
+      hand: state.hands.south,
+      leadSuit: state.leadSuit,
+      trump: state.trump,
+    });
+  }, [isHumanTrickTurn, state.hands.south, state.leadSuit, state.trump]);
+
+  const hasSavedProgress = state.roundHistory.length > 0;
+
+  return {
+    state,
+    roundTargets,
+    isMuted,
+    hasSavedProgress,
+    isHumanBiddingTurn,
+    isHumanAutoSevenMandatory,
+    isHumanHideTrumpTurn,
+    isHumanTrickTurn,
+    humanLegalCardIds,
+    canHumanShowTrump,
+    seatReactions,
+    turnTimer,
+    peerConnectionStatus,
+    sendReaction,
+    toggleMute,
+    syncOfflineIdentity,
+    startOrContinueMatch,
+    startPrivateMatch,
+    resetMatch,
+    resetSavedProgressOnly,
+    startNextRound,
+    returnToTitle,
+    submitBidAction,
+    selectCardInHand,
+    commitHiddenTrump,
+    playCard,
+    triggerShowTrump,
+  };
+}

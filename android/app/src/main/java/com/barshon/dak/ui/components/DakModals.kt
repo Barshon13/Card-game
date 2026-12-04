@@ -1,0 +1,2237 @@
+package com.barshon.dak.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.core.content.ContextCompat
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import kotlin.math.ceil
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.barshon.dak.engine.NearbyDiscoveredHost
+import com.barshon.dak.engine.PrivateChannel
+import com.barshon.dak.engine.PrivateFormat
+import com.barshon.dak.engine.PrivateRoomState
+import com.barshon.dak.engine.RoundHistoryEntry
+import com.barshon.dak.engine.SeatId
+import com.barshon.dak.engine.TeamId
+import com.barshon.dak.network.NearbyBluetoothManager
+import com.barshon.dak.network.RemoteSponsorAd
+import com.barshon.dak.ui.theme.DakColors
+import com.barshon.dak.ui.theme.DakTabularStyle
+import com.barshon.dak.ui.theme.dakPressScale
+
+/**
+ * Clean Royal-Blue `SCORE` / Round Summary Modal:
+ * - Centered `SCORE` header
+ * - Left vertical `TARGET: 50` (or `TARGET: ∞`) strip
+ * - Clean table: `Rnd | Bid | Team X | Team Y` + `TOTAL` row + `Next Round →` CTA
+ */
+@Composable
+fun ScoreboardModal(
+    teamNames: Map<TeamId, String>,
+    matchTargetScore: Int,
+    cumulativePoints: Map<TeamId, Int>,
+    roundHistory: List<RoundHistoryEntry>,
+    isRoundEndSummary: Boolean,
+    isMultiplayer: Boolean = false,
+    isHost: Boolean = true,
+    roundSummaryDeadlineMs: Long = 0L,
+    onNextRound: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var remainingSec by remember(roundSummaryDeadlineMs, isRoundEndSummary) { mutableIntStateOf(8) }
+    LaunchedEffect(roundSummaryDeadlineMs, isMultiplayer, isRoundEndSummary) {
+        if (isRoundEndSummary && isMultiplayer && roundSummaryDeadlineMs > 0L) {
+            while (true) {
+                val remMs = (roundSummaryDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+                remainingSec = ceil(remMs / 1000.0).toInt().coerceAtLeast(0)
+                if (remMs <= 0L) break
+                delay(250L)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = if (isRoundEndSummary) ({}) else onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 460.dp)
+                .height(if (isRoundEndSummary && isMultiplayer) 326.dp else 304.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(
+                    Brush.verticalGradient(listOf(DakColors.ScoreBlueSurface, DakColors.ScoreBlueDeep))
+                )
+                .border(2.dp, Color(0xFF60A5FA).copy(alpha = 0.7f), RoundedCornerShape(20.dp)),
+        ) {
+            Row(modifier = Modifier.fillMaxWidth().fillMaxHeight()) {
+                // Left Vertical Target Strip
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .width(36.dp)
+                        .fillMaxHeight()
+                        .background(Color(0xFF071336)),
+                ) {
+                    val targetLabel = if (matchTargetScore <= 0) "TARGET: ∞" else "TARGET: $matchTargetScore"
+                    Text(
+                        text = targetLabel,
+                        color = DakColors.GoldSoft,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 1.4.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .requiredWidth(140.dp)
+                            .rotate(-90f),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(14.dp),
+                ) {
+                    // Header
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "SCORE",
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 2.sp,
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                        if (!isRoundEndSummary) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close",
+                                tint = Color.White.copy(alpha = 0.8f),
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .size(20.dp)
+                                    .clickable(onClick = onDismiss),
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Table Header
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(DakColors.ScoreBlueHeader.copy(alpha = 0.65f))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        TableCell("Rnd", 0.7f, Color(0xFFDBEAFE), FontWeight.Black, TextAlign.Start)
+                        TableCell("Bid", 0.9f, Color(0xFFDBEAFE), FontWeight.Black, TextAlign.Center)
+                        TableCell(teamNames[TeamId.X] ?: "Team X", 1.2f, DakColors.GoldSoft, FontWeight.Black, TextAlign.End)
+                        TableCell(teamNames[TeamId.Y] ?: "Team Y", 1.2f, Color.White, FontWeight.Black, TextAlign.End)
+                    }
+
+                    // Scrollable Rounds
+                    if (roundHistory.isEmpty()) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        ) {
+                            Text(
+                                text = "No rounds yet.",
+                                color = Color.White.copy(alpha = 0.6f),
+                                fontSize = 12.sp,
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            items(roundHistory) { entry ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color.White.copy(alpha = 0.06f))
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    TableCell("#${entry.roundNumber}", 0.7f, Color.White.copy(alpha = 0.8f), FontWeight.Bold, TextAlign.Start)
+                                    val suitSym = entry.trumpSuit?.symbol ?: ""
+                                    TableCell("${entry.bid} $suitSym".trim(), 0.9f, DakColors.GoldSoft, FontWeight.ExtraBold, TextAlign.Center)
+                                    TableCell(
+                                        text = if (entry.deltaX >= 0) "+${entry.deltaX}" else "${entry.deltaX}",
+                                        weight = 1.2f,
+                                        color = if (entry.deltaX >= 0) DakColors.PositiveGreen else DakColors.NegativeRed,
+                                        weightStyle = FontWeight.Black,
+                                        align = TextAlign.End,
+                                    )
+                                    TableCell(
+                                        text = if (entry.deltaY >= 0) "+${entry.deltaY}" else "${entry.deltaY}",
+                                        weight = 1.2f,
+                                        color = if (entry.deltaY >= 0) DakColors.PositiveGreen else DakColors.NegativeRed,
+                                        weightStyle = FontWeight.Black,
+                                        align = TextAlign.End,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // TOTAL Row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF06153C))
+                            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        TableCell("TOTAL", 1.6f, DakColors.GoldSoft, FontWeight.Black, TextAlign.Start)
+                        TableCell("${cumulativePoints[TeamId.X] ?: 0}", 1.2f, DakColors.GoldBright, FontWeight.Black, TextAlign.End)
+                        TableCell("${cumulativePoints[TeamId.Y] ?: 0}", 1.2f, Color.White, FontWeight.Black, TextAlign.End)
+                    }
+
+                    if (isRoundEndSummary) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        if (isMultiplayer) {
+                            if (roundSummaryDeadlineMs > 0L) {
+                                Text(
+                                    text = "Next round in ${remainingSec}s...",
+                                    color = DakColors.GoldSoft,
+                                    style = DakTabularStyle,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                                )
+                            }
+                            if (isHost) {
+                                val nextInteraction = remember { MutableInteractionSource() }
+                                Button(
+                                    onClick = onNextRound,
+                                    interactionSource = nextInteraction,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = DakColors.GoldBright,
+                                        contentColor = Color(0xFF261403),
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .dakPressScale(nextInteraction)
+                                        .height(38.dp),
+                                ) {
+                                    Text(
+                                        text = "Next Round →",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Black,
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(36.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0xFF0A1E4D))
+                                        .border(1.dp, Color(0xFF60A5FA).copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                                ) {
+                                    Text(
+                                        text = "Waiting for Host...",
+                                        color = Color(0xFFDBEAFE),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                    )
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = onNextRound,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = DakColors.GoldBright,
+                                    contentColor = Color(0xFF261403),
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(38.dp),
+                            ) {
+                                Text(
+                                    text = "Next Round →",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Black,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.TableCell(
+    text: String,
+    weight: Float,
+    color: Color,
+    weightStyle: FontWeight,
+    align: TextAlign,
+) {
+    Text(
+        text = text,
+        color = color,
+        style = DakTabularStyle,
+        fontSize = 11.5.sp,
+        fontWeight = weightStyle,
+        textAlign = align,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.weight(weight),
+    )
+}
+
+private val ENGLISH_USERNAME_REGEX = Regex("^[a-zA-Z0-9 _-]*$")
+private const val MAX_USERNAME_LENGTH = 32
+
+@Composable
+fun ProfileModal(
+    currentName: String,
+    currentAvatarIndex: Int,
+    savedScore: Int,
+    matchesPlayed: Int = 0,
+    matchesWon: Int = 0,
+    winRate: Int = 0,
+    totalPoints: Int = 0,
+    isMandatorySetup: Boolean = false,
+    onSave: (String, Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var nameDraft by remember(currentName) {
+        mutableStateOf(
+            if (currentName.isNotEmpty() && ENGLISH_USERNAME_REGEX.matches(currentName)) {
+                currentName.take(MAX_USERNAME_LENGTH)
+            } else {
+                ""
+            }
+        )
+    }
+    var avatarDraft by remember(currentAvatarIndex) { mutableIntStateOf(currentAvatarIndex) }
+    var rejectedNonEnglish by remember { mutableStateOf(false) }
+
+    val trimmedName = nameDraft.trim()
+    val isSaveEnabled = trimmedName.isNotEmpty() &&
+        nameDraft.length <= MAX_USERNAME_LENGTH &&
+        ENGLISH_USERNAME_REGEX.matches(nameDraft)
+
+    Dialog(
+        onDismissRequest = if (isMandatorySetup) ({}) else onDismiss,
+        properties = DialogProperties(
+            dismissOnBackPress = !isMandatorySetup,
+            dismissOnClickOutside = !isMandatorySetup,
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 380.dp)
+                .heightIn(max = 332.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.7f), RoundedCornerShape(20.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (isMandatorySetup) "Set Your Player Profile" else "Player Profile",
+                    color = DakColors.GoldSoft,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Black,
+                )
+                Text(
+                    text = if (totalPoints != 0) "Lifetime: $totalPoints pts" else "Score: $savedScore",
+                    color = Color(0xFF9ED0B6),
+                    style = DakTabularStyle,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            if (!isMandatorySetup) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ProfileStatBox(label = "Played", value = "$matchesPlayed", modifier = Modifier.weight(1f))
+                    ProfileStatBox(label = "Won", value = "$matchesWon", valueColor = DakColors.PositiveGreen, modifier = Modifier.weight(1f))
+                    ProfileStatBox(label = "Win %", value = "$winRate%", valueColor = DakColors.GoldBright, modifier = Modifier.weight(1f))
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                for (i in 0..5) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .border(
+                                width = if (avatarDraft == i) 2.dp else 0.dp,
+                                color = if (avatarDraft == i) DakColors.GoldBright else Color.Transparent,
+                                shape = CircleShape,
+                            )
+                            .clickable { avatarDraft = i }
+                            .padding(2.dp),
+                    ) {
+                        AvatarPortrait(seat = SeatId.SOUTH, avatarIndex = i, size = 34.dp)
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                OutlinedTextField(
+                    value = nameDraft,
+                    onValueChange = { incoming ->
+                        if (incoming.length <= MAX_USERNAME_LENGTH && ENGLISH_USERNAME_REGEX.matches(incoming)) {
+                            nameDraft = incoming
+                            rejectedNonEnglish = false
+                        } else if (!ENGLISH_USERNAME_REGEX.matches(incoming)) {
+                            rejectedNonEnglish = true
+                        }
+                    },
+                    singleLine = true,
+                    label = { Text("Display Name (English only)", fontSize = 11.sp) },
+                    placeholder = { Text("Enter your name", color = Color.White.copy(alpha = 0.4f), fontSize = 12.sp) },
+                    isError = rejectedNonEnglish,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DakColors.GoldBright,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                        errorBorderColor = Color(0xFFEF4444),
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                ) {
+                    Text(
+                        text = if (rejectedNonEnglish) {
+                            "English letters, numbers, spaces, _ or - only"
+                        } else if (isMandatorySetup && trimmedName.isEmpty()) {
+                            "Required to enter the game"
+                        } else {
+                            ""
+                        },
+                        color = if (rejectedNonEnglish) Color(0xFFFCA5A5) else Color(0xFF9ED0B6),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "${nameDraft.length}/$MAX_USERNAME_LENGTH",
+                        color = if (nameDraft.length >= MAX_USERNAME_LENGTH) DakColors.GoldBright else Color(0xFF9ED0B6),
+                        style = DakTabularStyle,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                if (!isMandatorySetup) {
+                    Button(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF153426), contentColor = Color.White),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Cancel", fontWeight = FontWeight.Bold)
+                    }
+                }
+                Button(
+                    onClick = {
+                        if (isSaveEnabled) {
+                            onSave(trimmedName, avatarDraft)
+                            if (!isMandatorySetup) onDismiss()
+                        }
+                    },
+                    enabled = isSaveEnabled,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DakColors.GoldBright,
+                        contentColor = Color(0xFF261403),
+                        disabledContainerColor = Color(0xFF1A3A2A),
+                        disabledContentColor = Color(0xFF6B8E7B),
+                    ),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Save", fontWeight = FontWeight.Black)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileStatBox(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color = Color.White,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF061B12))
+            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+            .padding(vertical = 6.dp, horizontal = 6.dp),
+    ) {
+        Text(
+            text = value,
+            color = valueColor,
+            style = DakTabularStyle,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+        )
+        Text(
+            text = label.uppercase(),
+            color = Color(0xFF9ED0B6),
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+fun SettingsModal(
+    soundEnabled: Boolean,
+    vibrationEnabled: Boolean,
+    matchTargetScore: Int,
+    teamXName: String,
+    teamYName: String,
+    onAudioToggle: (Boolean, Boolean) -> Unit = { _, _ -> },
+    onSave: (Boolean, Boolean, Int, String, String) -> Unit,
+    onResetMatch: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var sound by remember(soundEnabled) { mutableStateOf(soundEnabled) }
+    var vib by remember(vibrationEnabled) { mutableStateOf(vibrationEnabled) }
+    var target by remember(matchTargetScore) { mutableIntStateOf(matchTargetScore) }
+    var teamX by remember(teamXName) { mutableStateOf(teamXName) }
+    var teamY by remember(teamYName) { mutableStateOf(teamYName) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 420.dp)
+                .heightIn(max = 330.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.7f), RoundedCornerShape(20.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Settings", color = DakColors.GoldSoft, fontSize = 15.sp, fontWeight = FontWeight.Black)
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Sound Effects", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Switch(
+                    checked = sound,
+                    onCheckedChange = { enabled ->
+                        sound = enabled
+                        onAudioToggle(sound, vib)
+                    },
+                    colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF16A34A)),
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Vibration", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Switch(
+                    checked = vib,
+                    onCheckedChange = { enabled ->
+                        vib = enabled
+                        onAudioToggle(sound, vib)
+                    },
+                    colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF16A34A)),
+                )
+            }
+
+            Text("Match Target Score", color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(30 to "30", 50 to "50", 100 to "100", 0 to "∞").forEach { (value, label) ->
+                    val active = target == value
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (active) DakColors.GoldBright else Color(0xFF051B11))
+                            .clickable { target = value },
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (active) Color(0xFF261403) else Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    }
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = teamX,
+                    onValueChange = { teamX = it.take(14) },
+                    singleLine = true,
+                    label = { Text("Your Team", fontSize = 10.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DakColors.GoldBright,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = teamY,
+                    onValueChange = { teamY = it.take(14) },
+                    singleLine = true,
+                    label = { Text("Opponent Team", fontSize = 10.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DakColors.GoldBright,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        onResetMatch()
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7F1D1D), contentColor = Color.White),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Reset Match", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = {
+                        onSave(sound, vib, target, teamX, teamY)
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Save", fontSize = 12.sp, fontWeight = FontWeight.Black)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RulesModal(onDismiss: () -> Unit) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 420.dp)
+                .heightIn(max = 330.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.7f), RoundedCornerShape(20.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("DAK — Rules", color = DakColors.GoldSoft, fontSize = 16.sp, fontWeight = FontWeight.Black)
+            Text(
+                text = "• 52-card 2v2 partnership game (You + Partner vs Bot 1 + Bot 2).\n" +
+                    "• Deal 5 cards each -> Bidding starts from Dealer's right (7–13 or Pass; Auto-7 if first 3 pass).\n" +
+                    "• Highest bidder hides 1 card face-down as Hidden Trump -> Deal remaining 4 + 4 cards.\n" +
+                    "• Trick 1 starts from the highest bidder's right. Must follow lead suit if held.\n" +
+                    "• Void in lead suit while trump is hidden? Tap Show to flip the exact trump card and return it to the bidder.\n" +
+                    "• Bid-vs-5 Scoring: Calling team targets their Bid; opposing team targets 5 tricks.",
+                color = Color(0xFFE5F2EB),
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+            )
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
+                modifier = Modifier.align(Alignment.End),
+            ) {
+                Text("Got It", fontWeight = FontWeight.Black)
+            }
+        }
+    }
+}
+
+@Composable
+fun PrivateLobbyModal(
+    room: PrivateRoomState,
+    localPlayerName: String,
+    onUpdateRoom: ((PrivateRoomState) -> PrivateRoomState) -> Unit,
+    onCreateOnlineRoom: () -> Unit,
+    onJoinOnlineRoom: (String) -> Unit,
+    onStartNearbyHost: () -> Unit,
+    onStartNearbyDiscovery: () -> Unit,
+    onConnectNearbyHost: (NearbyDiscoveredHost) -> Unit,
+    onNearbyPermissionDenied: () -> Unit,
+    onDisconnectRoom: () -> Unit,
+    onRegenerateCode: () -> Unit,
+    onAddDemoPeer: () -> Unit,
+    onStartMatch: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var copiedFeedback by remember(room.roomCode) { mutableStateOf(false) }
+    var pendingNearbyAction by remember { mutableStateOf<String?>(null) }
+
+    val nearbyPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val allGranted = grants.values.all { it }
+        if (allGranted) {
+            when (pendingNearbyAction) {
+                "HOST" -> onStartNearbyHost()
+                "DISCOVER" -> onStartNearbyDiscovery()
+            }
+        } else {
+            onNearbyPermissionDenied()
+        }
+        pendingNearbyAction = null
+    }
+
+    fun requestNearbyAndRun(action: String) {
+        val perms = NearbyBluetoothManager.requiredPermissions()
+        val missing = perms.any {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (!missing) {
+            if (action == "HOST") onStartNearbyHost() else onStartNearbyDiscovery()
+        } else {
+            pendingNearbyAction = action
+            nearbyPermissionsLauncher.launch(perms)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 528.dp)
+                .heightIn(max = 342.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, Color(0xFF60A5FA).copy(alpha = 0.78f), RoundedCornerShape(20.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            // Header
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("PRIVATE LOBBY", color = Color(0xFF93C5FD), fontSize = 14.sp, fontWeight = FontWeight.Black)
+                    if (room.isConnected) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0xFF14532D))
+                                .border(1.dp, Color(0xFF22C55E), RoundedCornerShape(50))
+                                .padding(horizontal = 7.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = if (room.isHost) "HOST LIVE" else "CONNECTED",
+                                color = Color(0xFF86EFAC),
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Black,
+                            )
+                        }
+                    }
+                }
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
+                )
+            }
+
+            // 2 Equal-Width Segmented Connection Tabs (Online Room & Bluetooth)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                val tabs = listOf(
+                    Triple(PrivateChannel.ONLINE_ROOM, "Online Room", Icons.Rounded.Public),
+                    Triple(PrivateChannel.BLUETOOTH_NEARBY, "Bluetooth", Icons.Rounded.Bluetooth),
+                )
+                tabs.forEach { (ch, label, icon) ->
+                    val active = room.channel == ch
+                    val tabInteraction = remember(ch) { MutableInteractionSource() }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .dakPressScale(tabInteraction)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) Color(0xFF1D4ED8) else Color(0xFF061B12))
+                            .border(1.dp, if (active) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                            .clickable(interactionSource = tabInteraction, indication = null) {
+                                if (room.channel != ch) {
+                                    onDisconnectRoom()
+                                    onUpdateRoom { it.copy(channel = ch, isHost = true, errorMessage = null, statusMessage = null) }
+                                }
+                            }
+                            .padding(vertical = 7.dp),
+                    ) {
+                        Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+            }
+
+            // Host / Join Role Toggle (Online Room & Bluetooth)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                val roles = listOf(
+                    true to when (room.channel) {
+                        PrivateChannel.ONLINE_ROOM -> "Create Room (Host)"
+                        PrivateChannel.BLUETOOTH_NEARBY -> "Host (Nearby Radar)"
+                    },
+                    false to when (room.channel) {
+                        PrivateChannel.ONLINE_ROOM -> "Join by 4-Digit Code"
+                        PrivateChannel.BLUETOOTH_NEARBY -> "Join (Scan Nearby)"
+                    },
+                )
+                roles.forEach { (hostFlag, title) ->
+                    val selected = room.isHost == hostFlag
+                    val roleInteraction = remember(hostFlag, room.channel) { MutableInteractionSource() }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .dakPressScale(roleInteraction)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (selected) Color(0xFF0F3B27) else Color(0xFF051810))
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) DakColors.GoldBright else Color.White.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(9.dp),
+                            )
+                            .clickable(interactionSource = roleInteraction, indication = null) {
+                                if (room.isHost != hostFlag) {
+                                    onDisconnectRoom()
+                                    onUpdateRoom { it.copy(isHost = hostFlag, errorMessage = null, statusMessage = null) }
+                                }
+                            }
+                            .padding(vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = title,
+                            color = if (selected) DakColors.GoldSoft else Color(0xFF9FB8AA),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            // Host Settings: Format (`4 Humans` / `2 Humans + 2 Bots`) & Custom Team Names
+            if (room.isHost) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    listOf(
+                        PrivateFormat.TWO_FRIENDS_TWO_BOTS to "2 Humans + 2 Bots",
+                        PrivateFormat.FOUR_FRIENDS to "4 Humans",
+                    ).forEach { (fmt, label) ->
+                        val active = room.format == fmt
+                        val fmtInteraction = remember(fmt) { MutableInteractionSource() }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .dakPressScale(fmtInteraction)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) DakColors.GoldBright else Color(0xFF0E2B1E))
+                                .clickable(interactionSource = fmtInteraction, indication = null) {
+                                    onUpdateRoom { it.copy(format = fmt) }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) Color(0xFF261403) else Color.White,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = room.teamXName,
+                        onValueChange = { v -> onUpdateRoom { it.copy(teamXName = v.take(14)) } },
+                        singleLine = true,
+                        label = { Text("Team X Name", fontSize = 9.5.sp) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = DakColors.GoldBright,
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = room.teamYName,
+                        onValueChange = { v -> onUpdateRoom { it.copy(teamYName = v.take(14)) } },
+                        singleLine = true,
+                        label = { Text("Team Y Name", fontSize = 9.5.sp) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color(0xFF60A5FA),
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Channel-Specific Connection Control Panel
+            when (room.channel) {
+                PrivateChannel.ONLINE_ROOM -> {
+                    if (room.isHost) {
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF051810))
+                                .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            if (room.isConnected && room.roomCode.length == 4) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "Code: ${room.roomCode}",
+                                        color = DakColors.GoldSoft,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Black,
+                                        letterSpacing = 1.6.sp,
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "New Code",
+                                        tint = Color(0xFF93C5FD),
+                                        modifier = Modifier.size(16.dp).clickable(onClick = onRegenerateCode),
+                                    )
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    // 1-tap Copy Code
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFF153426))
+                                            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                clipboard?.setPrimaryClip(ClipData.newPlainText("DAK Room Code", room.roomCode))
+                                                copiedFeedback = true
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy Code", tint = DakColors.GoldSoft, modifier = Modifier.size(13.dp))
+                                        Text(
+                                            text = if (copiedFeedback) "Copied!" else "Copy Code",
+                                            color = DakColors.GoldSoft,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Black,
+                                        )
+                                    }
+
+                                    // Native Android Intent.ACTION_SEND Share button
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFF1D4ED8))
+                                            .clickable {
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, "Play DAK with me! Room Code: ${room.roomCode}")
+                                                }
+                                                context.startActivity(Intent.createChooser(shareIntent, "Share DAK Room Code"))
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Share, contentDescription = "Share Code", tint = Color.White, modifier = Modifier.size(13.dp))
+                                        Text("Share", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "Generate a 4-digit Room Code for friends",
+                                    color = Color(0xFFB7D3C5),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Button(
+                                    onClick = onCreateOnlineRoom,
+                                    enabled = !room.isBusy,
+                                    colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text(if (room.isBusy) "Creating..." else "Create Room", fontSize = 11.sp, fontWeight = FontWeight.Black)
+                                }
+                            }
+                        }
+                    } else {
+                        // Online Room Client Join Box
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                OutlinedTextField(
+                                    value = room.joinCodeInput,
+                                    onValueChange = { raw ->
+                                        val digits = raw.filter { it.isDigit() }.take(4)
+                                        onUpdateRoom { it.copy(joinCodeInput = digits, errorMessage = null) }
+                                    },
+                                    singleLine = true,
+                                    label = { Text("Enter 4-Digit Room Code", fontSize = 10.sp) },
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = Color(0xFF60A5FA),
+                                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                                        focusedTextColor = Color.White,
+                                        unfocusedTextColor = Color.White,
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(
+                                    onClick = { onJoinOnlineRoom(room.joinCodeInput) },
+                                    enabled = !room.isBusy && room.joinCodeInput.length == 4,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB), contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text(if (room.isBusy) "Joining..." else "Join Room", fontSize = 11.5.sp, fontWeight = FontWeight.Black)
+                                }
+                            }
+                            if (!room.isConnected && room.lastOnlineRoomCode.length == 4) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF0E2B1E))
+                                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                        .clickable { onJoinOnlineRoom(room.lastOnlineRoomCode) }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = "Rejoin Last Room #${room.lastOnlineRoomCode}",
+                                        color = DakColors.GoldSoft,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                PrivateChannel.BLUETOOTH_NEARBY -> {
+                    if (room.isHost) {
+                        // Host Nearby Radar Panel (`startAdvertising()` + animated emerald radar)
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF051810))
+                                .border(
+                                    width = 1.dp,
+                                    color = if (room.isNearbyHosting) Color(0xFF22C55E).copy(alpha = 0.7f) else Color(0xFF60A5FA).copy(alpha = 0.35f),
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                EmeraldNearbyRadar(
+                                    active = room.isNearbyHosting,
+                                    modifier = Modifier.size(44.dp),
+                                )
+                                Column {
+                                    Text(
+                                        text = if (room.isNearbyHosting) "Nearby Radar Active" else "1-Tap Offline Nearby",
+                                        color = if (room.isNearbyHosting) Color(0xFF86EFAC) else DakColors.GoldSoft,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Black,
+                                    )
+                                    Text(
+                                        text = if (room.isNearbyHosting) {
+                                            "Auto-accepting peers • ${room.connectedPeerCount}/3 joined"
+                                        } else {
+                                            "No internet or Wi-Fi needed (P2P_STAR)"
+                                        },
+                                        color = Color(0xFF9ED0B6),
+                                        fontSize = 9.5.sp,
+                                    )
+                                }
+                            }
+                            Button(
+                                onClick = { requestNearbyAndRun("HOST") },
+                                enabled = !room.isBusy,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (room.isNearbyHosting) Color(0xFF15803D) else DakColors.GoldBright,
+                                    contentColor = if (room.isNearbyHosting) Color.White else Color(0xFF261403),
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = if (room.isNearbyHosting) "Re-Host" else "Host",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Black,
+                                )
+                            }
+                        }
+                    } else {
+                        // Client Discovery Panel (`startDiscovery()` + live list of discovered Hosts)
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF051810))
+                                .border(1.dp, Color(0xFF60A5FA).copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    EmeraldNearbyRadar(
+                                        active = room.isNearbyScanning,
+                                        modifier = Modifier.size(34.dp),
+                                    )
+                                    Column {
+                                        Text(
+                                            text = if (room.isNearbyScanning) "Scanning Nearby..." else "Find Nearby Host",
+                                            color = DakColors.GoldSoft,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Black,
+                                        )
+                                        Text(
+                                            text = "${room.discoveredNearbyHosts.size} host(s) found",
+                                            color = Color(0xFF9ED0B6),
+                                            fontSize = 9.5.sp,
+                                        )
+                                    }
+                                }
+                                Button(
+                                    onClick = { requestNearbyAndRun("DISCOVER") },
+                                    enabled = !room.isBusy,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB), contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text(
+                                        text = if (room.isNearbyScanning) "Rescan" else "Join",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Black,
+                                    )
+                                }
+                            }
+
+                            if (room.discoveredNearbyHosts.isNotEmpty() && !room.isConnected) {
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    room.discoveredNearbyHosts.forEach { host ->
+                                        Row(
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .background(Color(0xFF0B2A1C))
+                                                .border(1.dp, Color(0xFF22C55E).copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                                                .clickable { onConnectNearbyHost(host) }
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(0xFF22C55E)),
+                                                )
+                                                Text(
+                                                    text = host.hostName,
+                                                    color = Color.White,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .background(DakColors.GoldBright)
+                                                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                                            ) {
+                                                Text(
+                                                    text = "Connect",
+                                                    color = Color(0xFF261403),
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Black,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Live Status or Error Banner
+            val bannerError = room.errorMessage
+            val bannerStatus = room.statusMessage
+            if (!bannerError.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color(0xFF450A0A))
+                        .border(1.dp, Color(0xFFEF4444), RoundedCornerShape(9.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text(bannerError, color = Color(0xFFFCA5A5), fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                }
+            } else if (!bannerStatus.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color(0xFF06291A))
+                        .border(1.dp, Color(0xFF22C55E).copy(alpha = 0.6f), RoundedCornerShape(9.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text(bannerStatus, color = Color(0xFF86EFAC), fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            // 4 Seat Summary Pills with Real Usernames, Bot / Friend Labels & Green/Red Presence Indicator
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(SeatId.SOUTH, SeatId.NORTH, SeatId.WEST, SeatId.EAST).forEach { seat ->
+                    val isLockedBot = room.format == PrivateFormat.TWO_FRIENDS_TWO_BOTS &&
+                        (seat == SeatId.NORTH || seat == SeatId.EAST)
+
+                    val rawSeatName = room.joinedSeats[seat]?.trim().orEmpty()
+                    val joinedFriendName = rawSeatName.takeIf {
+                        it.isNotBlank() && it != "You" && it != "Bot" && it != "Partner" && it != "Bot 1" && it != "Bot 2"
+                    }
+
+                    val displayLabel: String
+                    val isOccupiedOrBot: Boolean
+                    when {
+                        seat == SeatId.SOUTH -> {
+                            displayLabel = joinedFriendName ?: localPlayerName
+                            isOccupiedOrBot = displayLabel.isNotBlank()
+                        }
+                        isLockedBot -> {
+                            displayLabel = "Bot"
+                            isOccupiedOrBot = true
+                        }
+                        else -> {
+                            displayLabel = joinedFriendName ?: "Friend"
+                            isOccupiedOrBot = joinedFriendName != null
+                        }
+                    }
+
+                    val online = room.peerPresence[seat]
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF0B2A1C))
+                            .border(
+                                width = 1.dp,
+                                color = if (seat == room.localSeat && room.isConnected) DakColors.GoldBright else Color.White.copy(alpha = 0.1f),
+                                shape = RoundedCornerShape(10.dp),
+                            )
+                            .padding(vertical = 6.dp, horizontal = 4.dp),
+                    ) {
+                        Text(
+                            text = if (seat.team == TeamId.X) room.teamXName.ifBlank { "Team X" } else room.teamYName.ifBlank { "Team Y" },
+                            color = if (seat.team == TeamId.X) DakColors.GoldSoft else Color(0xFF93C5FD),
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (isOccupiedOrBot) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (online != false) Color(0xFF22C55E) else Color(0xFFEF4444)),
+                                )
+                            }
+                            Text(
+                                text = displayLabel,
+                                color = if (isOccupiedOrBot) Color.White else Color(0xFF7FA392),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Footer CTA Row
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                if (room.isConnected || room.isNearbyScanning) {
+                    Button(
+                        onClick = onDisconnectRoom,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7F1D1D), contentColor = Color.White),
+                        modifier = Modifier.weight(0.9f),
+                    ) {
+                        Text(
+                            text = when {
+                                room.isNearbyScanning && !room.isConnected -> "Stop Scan"
+                                room.isHost -> "Close Room"
+                                else -> "Leave Room"
+                            },
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else if (room.isHost) {
+                    Button(
+                        onClick = onAddDemoPeer,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF153426), contentColor = Color.White),
+                        modifier = Modifier.weight(0.9f),
+                    ) {
+                        Text("Add Demo", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                if (room.isHost) {
+                    val startInteraction = remember { MutableInteractionSource() }
+                    Button(
+                        onClick = {
+                            onStartMatch()
+                            onDismiss()
+                        },
+                        interactionSource = startInteraction,
+                        colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
+                        modifier = Modifier.weight(1.3f).dakPressScale(startInteraction),
+                    ) {
+                        Text("Start Game", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                } else if (room.isConnected) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF0E2B1E)),
+                    ) {
+                        Text(
+                            text = "Waiting for Host...",
+                            color = DakColors.GoldSoft,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Animated Emerald Radar widget for Nearby Bluetooth Host advertising & Client discovery.
+ */
+@Composable
+private fun EmeraldNearbyRadar(
+    active: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "nearby_radar")
+    val wave1 by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1500, easing = LinearEasing), RepeatMode.Restart),
+        label = "radar_wave_1",
+    )
+    val wave2 by transition.animateFloat(
+        initialValue = 0.5f,
+        targetValue = 1.5f,
+        animationSpec = infiniteRepeatable(tween(1500, easing = LinearEasing), RepeatMode.Restart),
+        label = "radar_wave_2",
+    )
+    val sweepAngle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart),
+        label = "radar_sweep",
+    )
+
+    Box(contentAlignment = Alignment.Center, modifier = modifier) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val maxR = size.minDimension / 2f
+
+            // Subtle dark emerald radar dish
+            drawCircle(color = Color(0xFF07291A), radius = maxR, center = center)
+            drawCircle(
+                color = Color(0xFF10B981).copy(alpha = if (active) 0.45f else 0.2f),
+                radius = maxR - 1.dp.toPx(),
+                center = center,
+                style = Stroke(width = 1.dp.toPx()),
+            )
+
+            if (active) {
+                val p1 = wave1
+                val p2 = wave2 % 1f
+                drawCircle(
+                    color = Color(0xFF22C55E).copy(alpha = (1f - p1) * 0.7f),
+                    radius = maxR * (0.22f + 0.78f * p1),
+                    center = center,
+                    style = Stroke(width = 1.8.dp.toPx()),
+                )
+                drawCircle(
+                    color = Color(0xFF34D399).copy(alpha = (1f - p2) * 0.65f),
+                    radius = maxR * (0.22f + 0.78f * p2),
+                    center = center,
+                    style = Stroke(width = 1.6.dp.toPx()),
+                )
+                // Rotating emerald radar sweep sector
+                drawArc(
+                    color = Color(0xFF22C55E).copy(alpha = 0.30f),
+                    startAngle = sweepAngle,
+                    sweepAngle = 56f,
+                    useCenter = true,
+                )
+            }
+            // Center beacon dot
+            drawCircle(
+                color = if (active) Color(0xFF4ADE80) else Color(0xFF60A5FA),
+                radius = 4.dp.toPx(),
+                center = center,
+            )
+        }
+    }
+}
+
+@Composable
+fun OfflinePauseModal(
+    onResume: () -> Unit,
+    onSaveAndExit: () -> Unit,
+    onRestartMatch: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onResume,
+        properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .width(310.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.75f), RoundedCornerShape(20.dp))
+                .padding(18.dp),
+        ) {
+            Text(
+                text = "Match Paused",
+                color = DakColors.GoldSoft,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Black,
+            )
+            Text(
+                text = "Timers and bots are frozen.",
+                color = Color(0xFF9ED0B6),
+                fontSize = 11.5.sp,
+            )
+            Button(
+                onClick = onResume,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = DakColors.GoldBright,
+                    contentColor = Color(0xFF261403),
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+            ) {
+                Text("Resume", fontSize = 13.sp, fontWeight = FontWeight.Black)
+            }
+            Button(
+                onClick = onSaveAndExit,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF153426),
+                    contentColor = Color.White,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+            ) {
+                Text("Save & Exit", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+            Button(
+                onClick = onRestartMatch,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF7F1D1D),
+                    contentColor = Color.White,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+            ) {
+                Text("Restart Match", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+fun OfflineResumeChoiceModal(
+    onResumeSaved: () -> Unit,
+    onStartNew: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .width(340.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.75f), RoundedCornerShape(20.dp))
+                .padding(18.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Saved Offline Match",
+                    color = DakColors.GoldSoft,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Black,
+                )
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
+                )
+            }
+            Text(
+                text = "You have an unfinished offline match saved on this device.",
+                color = Color(0xFFE5F2EB),
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+            )
+            Button(
+                onClick = onResumeSaved,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = DakColors.GoldBright,
+                    contentColor = Color(0xFF261403),
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+            ) {
+                Text("Resume Saved Match", fontSize = 13.sp, fontWeight = FontWeight.Black)
+            }
+            Button(
+                onClick = onStartNew,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF153426),
+                    contentColor = Color.White,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+            ) {
+                Text("Start New Match", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+fun OnlineRejoinModal(
+    roomCode: String,
+    onRejoin: () -> Unit,
+    onLeaveMatch: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .width(350.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, Color(0xFF60A5FA).copy(alpha = 0.8f), RoundedCornerShape(20.dp))
+                .padding(18.dp),
+        ) {
+            Text(
+                text = "Rejoin Active Match (Code: $roomCode)",
+                color = DakColors.GoldSoft,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Black,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = "Your online seat in Room #$roomCode is reserved. Rejoin now or leave the match.",
+                color = Color(0xFFE5F2EB),
+                fontSize = 11.5.sp,
+                textAlign = TextAlign.Center,
+            )
+            Button(
+                onClick = onRejoin,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = DakColors.GoldBright,
+                    contentColor = Color(0xFF261403),
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+            ) {
+                Text("Rejoin Match", fontSize = 13.sp, fontWeight = FontWeight.Black)
+            }
+            Button(
+                onClick = onLeaveMatch,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF7F1D1D),
+                    contentColor = Color.White,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(38.dp),
+            ) {
+                Text("Leave Match", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+fun LeaveMatchConfirmModal(
+    onConfirmLeave: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Dialog(onDismissRequest = onCancel) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .width(340.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, Color(0xFFEF4444).copy(alpha = 0.75f), RoundedCornerShape(20.dp))
+                .padding(18.dp),
+        ) {
+            Text(
+                text = "Leave Match?",
+                color = Color(0xFFFCA5A5),
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Black,
+            )
+            Text(
+                text = "Leaving will immediately end and dismiss this match for all players.",
+                color = Color(0xFFE5F2EB),
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = onCancel,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF153426),
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Stay", fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = onConfirmLeave,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF7F1D1D),
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Leave Match", fontWeight = FontWeight.Black)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MatchDismissedModal(
+    reason: String,
+    onOk: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onOk,
+        properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .width(330.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, Color(0xFFEF4444).copy(alpha = 0.75f), RoundedCornerShape(20.dp))
+                .padding(18.dp),
+        ) {
+            Text(
+                text = "Match Dismissed",
+                color = Color(0xFFFCA5A5),
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Black,
+            )
+            Text(
+                text = reason,
+                color = Color(0xFFE5F2EB),
+                fontSize = 12.5.sp,
+                textAlign = TextAlign.Center,
+            )
+            Button(
+                onClick = onOk,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = DakColors.GoldBright,
+                    contentColor = Color(0xFF261403),
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth().height(38.dp),
+            ) {
+                Text("OK", fontWeight = FontWeight.Black)
+            }
+        }
+    }
+}
+
+@Composable
+fun MatchResultModal(
+    localDidWin: Boolean,
+    winningTeamName: String,
+    teamNames: Map<TeamId, String>,
+    cumulativePoints: Map<TeamId, Int>,
+    roundsPlayed: Int,
+    isMultiplayer: Boolean,
+    isHost: Boolean,
+    hasRequestedRematch: Boolean,
+    rematchVoteCount: Int,
+    remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
+    remoteAdBitmap: Bitmap? = null,
+    onRematch: () -> Unit,
+    onBackToHome: () -> Unit,
+) {
+    val borderAccent = if (localDidWin) DakColors.GoldBright else Color(0xFFEF4444)
+    val scoreX = cumulativePoints[TeamId.X] ?: 0
+    val scoreY = cumulativePoints[TeamId.Y] ?: 0
+    val teamX = teamNames[TeamId.X] ?: "Team X"
+    val teamY = teamNames[TeamId.Y] ?: "Team Y"
+
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 420.dp)
+                .heightIn(max = 342.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(
+                    Brush.verticalGradient(
+                        if (localDidWin) {
+                            listOf(Color(0xFF0E3E29), Color(0xFF04180F))
+                        } else {
+                            listOf(Color(0xFF2D1418), Color(0xFF0A1412))
+                        }
+                    )
+                )
+                .border(2.dp, borderAccent.copy(alpha = 0.85f), RoundedCornerShape(22.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(18.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(CircleShape)
+                        .background(borderAccent.copy(alpha = 0.16f))
+                        .border(1.5.dp, borderAccent.copy(alpha = 0.7f), CircleShape),
+                ) {
+                    Canvas(modifier = Modifier.size(30.dp)) {
+                        val w = size.width
+                        val h = size.height
+                        if (localDidWin) {
+                            val cupPath = Path().apply {
+                                moveTo(w * 0.24f, h * 0.16f)
+                                lineTo(w * 0.76f, h * 0.16f)
+                                lineTo(w * 0.68f, h * 0.56f)
+                                lineTo(w * 0.32f, h * 0.56f)
+                                close()
+                            }
+                            drawPath(
+                                path = cupPath,
+                                brush = Brush.verticalGradient(listOf(Color(0xFFFDE047), Color(0xFFD97706))),
+                            )
+                            drawLine(
+                                color = Color(0xFFFACC15),
+                                start = Offset(w * 0.5f, h * 0.56f),
+                                end = Offset(w * 0.5f, h * 0.78f),
+                                strokeWidth = w * 0.12f,
+                                cap = StrokeCap.Round,
+                            )
+                            drawRoundRect(
+                                color = Color(0xFFD97706),
+                                topLeft = Offset(w * 0.26f, h * 0.78f),
+                                size = Size(w * 0.48f, h * 0.12f),
+                                cornerRadius = CornerRadius(4f, 4f),
+                            )
+                            drawArc(
+                                color = Color(0xFFFACC15),
+                                startAngle = 90f,
+                                sweepAngle = 180f,
+                                useCenter = false,
+                                topLeft = Offset(w * 0.08f, h * 0.20f),
+                                size = Size(w * 0.22f, h * 0.28f),
+                                style = Stroke(width = w * 0.08f, cap = StrokeCap.Round),
+                            )
+                            drawArc(
+                                color = Color(0xFFFACC15),
+                                startAngle = -90f,
+                                sweepAngle = 180f,
+                                useCenter = false,
+                                topLeft = Offset(w * 0.70f, h * 0.20f),
+                                size = Size(w * 0.22f, h * 0.28f),
+                                style = Stroke(width = w * 0.08f, cap = StrokeCap.Round),
+                            )
+                        } else {
+                            val shieldPath = Path().apply {
+                                moveTo(w * 0.5f, h * 0.12f)
+                                lineTo(w * 0.84f, h * 0.26f)
+                                lineTo(w * 0.76f, h * 0.68f)
+                                lineTo(w * 0.5f, h * 0.88f)
+                                lineTo(w * 0.24f, h * 0.68f)
+                                lineTo(w * 0.16f, h * 0.26f)
+                                close()
+                            }
+                            drawPath(
+                                path = shieldPath,
+                                color = Color(0xFF991B1B),
+                            )
+                            drawPath(
+                                path = shieldPath,
+                                color = Color(0xFFFCA5A5),
+                                style = Stroke(width = w * 0.07f, join = StrokeJoin.Round),
+                            )
+                            drawLine(
+                                color = Color(0xFFFEE2E2),
+                                start = Offset(w * 0.36f, h * 0.38f),
+                                end = Offset(w * 0.64f, h * 0.62f),
+                                strokeWidth = w * 0.09f,
+                                cap = StrokeCap.Round,
+                            )
+                            drawLine(
+                                color = Color(0xFFFEE2E2),
+                                start = Offset(w * 0.64f, h * 0.38f),
+                                end = Offset(w * 0.36f, h * 0.62f),
+                                strokeWidth = w * 0.09f,
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (localDidWin) "VICTORY" else "DEFEAT",
+                        color = if (localDidWin) DakColors.GoldBright else Color(0xFFFCA5A5),
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 2.sp,
+                    )
+                    Text(
+                        text = "$winningTeamName Wins!",
+                        color = Color.White,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .border(1.dp, borderAccent.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "$roundsPlayed Rounds",
+                        color = Color(0xFFD7EBE0),
+                        style = DakTabularStyle,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black.copy(alpha = 0.32f))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = teamX,
+                        color = DakColors.GoldSoft,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "$scoreX",
+                        color = DakColors.GoldBright,
+                        style = DakTabularStyle,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                ) {
+                    Text(
+                        text = "VS",
+                        color = Color.White.copy(alpha = 0.45f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = teamY,
+                        color = Color(0xFFDBEAFE),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "$scoreY",
+                        color = Color.White,
+                        style = DakTabularStyle,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+            }
+
+            if (isMultiplayer && !isHost) {
+                Text(
+                    text = if (hasRequestedRematch) {
+                        "Rematch requested — waiting for Host to deal..."
+                    } else {
+                        "Tap Request Rematch or wait for Host to start."
+                    },
+                    color = Color(0xFFA8CCB9),
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                )
+            } else if (isMultiplayer && isHost && rematchVoteCount > 0) {
+                Text(
+                    text = "$rematchVoteCount player${if (rematchVoteCount == 1) "" else "s"} ready for Rematch",
+                    color = DakColors.GoldSoft,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+            }
+
+            if (remoteAd.isDisplayable && remoteAd.showAfterMatch) {
+                SponsorAdBanner(
+                    ad = remoteAd,
+                    adBitmap = remoteAdBitmap,
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = onBackToHome,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF153426),
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).height(40.dp),
+                ) {
+                    Text(
+                        text = "Back to Home",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                val rematchInteraction = remember { MutableInteractionSource() }
+                val rematchLabel = when {
+                    !isMultiplayer || isHost -> "Rematch"
+                    hasRequestedRematch -> "Requested ✓"
+                    else -> "Request Rematch"
+                }
+                val rematchEnabled = !isMultiplayer || isHost || !hasRequestedRematch
+                Button(
+                    onClick = onRematch,
+                    enabled = rematchEnabled,
+                    interactionSource = rematchInteraction,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DakColors.GoldBright,
+                        contentColor = Color(0xFF261403),
+                        disabledContainerColor = Color(0xFF1A4331),
+                        disabledContentColor = Color(0xFF9ED0B6),
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1.15f)
+                        .dakPressScale(rematchInteraction)
+                        .height(40.dp),
+                ) {
+                    Text(
+                        text = rematchLabel,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+

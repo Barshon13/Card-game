@@ -1,0 +1,9 @@
+{
+  "enabled": false,
+  "title": "Sponsored",
+  "subtitle": "Tap to learn more",
+  "imageUrl": "",
+  "clickUrl": "",
+  "showOnHome": true,
+  "showAfterMatch": true
+}
