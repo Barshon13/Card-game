@@ -16,7 +16,7 @@ android {
         applicationId = "com.barshon.dak"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
+        versionCode = 9
         versionName = "1.0.0"
 
         vectorDrawables {
@@ -109,6 +109,9 @@ dependencies {
 
     // Google Nearby Connections for 1-Tap Offline Bluetooth / Nearby (P2P_STAR) multiplayer
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
+
+    // Google Mobile Ads SDK for Banner & Post-Match Interstitial Ads
+    implementation("com.google.android.gms:play-services-ads:23.6.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

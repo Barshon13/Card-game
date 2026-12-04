@@ -58,6 +58,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private val disconnectGraceJobs = mutableMapOf<SeatId, Job>()
 
     private var deckQueue: MutableList<Card> = mutableListOf()
+    private var previousRoundHands: Map<SeatId, Set<String>> = emptyMap()
     private var matchJob: Job? = null
     private var aiJob: Job? = null
     private var turnTimeoutJob: Job? = null
@@ -1170,15 +1171,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         GamePhase.DEALING_WAVE_2, GamePhase.DEALING_WAVE_3 -> {
                             matchJob?.cancel()
                             matchJob = viewModelScope.launch {
-                                val targetCount = 13
+                                val targetCounts = listOf(9, 13)
                                 val dealOrder = DakRulesAndAi.getOrderStartingRightOf(restoredState.dealerSeat)
-                                while (deckQueue.isNotEmpty() && _uiState.value.hands.values.any { it.size < targetCount }) {
+                                for (targetCount in targetCounts) {
                                     for (seat in dealOrder) {
                                         val curHand = _uiState.value.hands[seat].orEmpty()
-                                        if (curHand.size < targetCount && deckQueue.isNotEmpty()) {
-                                            val card = deckQueue.removeAt(0)
+                                        val need = (targetCount - curHand.size).coerceAtMost(deckQueue.size)
+                                        if (need > 0) {
+                                            val packet = ArrayList<Card>(need)
+                                            repeat(need) { packet.add(deckQueue.removeAt(0)) }
                                             _uiState.update { s ->
-                                                val nextHand = s.hands[seat].orEmpty() + card
+                                                val nextHand = s.hands[seat].orEmpty() + packet
                                                 s.copy(
                                                     hands = s.hands + (seat to if (seat == SeatId.SOUTH) DakRulesAndAi.sortHand(nextHand) else nextHand),
                                                     remainingDeckCount = deckQueue.size,
@@ -2214,6 +2217,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         roundCardMemory.reset()
         humanObserver.resetForNewRound()
         if (!keepHistory) {
+            previousRoundHands = emptyMap()
             hasRecordedCurrentMatchStats = false
             val analyticsMode = when (mode) {
                 MatchMode.OFFLINE -> "offline"
@@ -2230,7 +2234,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 },
             )
         }
-        deckQueue = DakRulesAndAi.createShuffledDeck().toMutableList()
+        val freshDeck = DakRulesAndAi.createShuffledDeck(
+            previousHands = previousRoundHands,
+            dealerSeat = dealerSeat,
+        )
+        deckQueue = freshDeck.toMutableList()
+        previousRoundHands = DakRulesAndAi.previewPacketDealtHands(freshDeck, dealerSeat)
+            .mapValues { (_, cards) -> cards.map { it.id }.toSet() }
         val biddingOrder = DakRulesAndAi.getOrderStartingRightOf(dealerSeat)
 
         _uiState.update { curr ->
@@ -2307,30 +2317,31 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun dealCardsWave(dealerSeat: SeatId, cardsPerPlayer: Int, stepMs: Long) {
         val dealOrder = DakRulesAndAi.getOrderStartingRightOf(dealerSeat)
-        for (c in 0 until cardsPerPlayer) {
-            for (seat in dealOrder) {
-                if (deckQueue.isEmpty()) break
-                val nextCard = deckQueue.removeAt(0)
-                val flight = DealFlight(
-                    id = "deal-${System.nanoTime()}-${seat.name}-$c",
-                    toSeat = seat,
-                    spinDeg = if (c % 2 == 0) 20f else -20f,
-                )
-                sfx.playCardDeal()
-                _uiState.update { curr ->
-                    val updatedSeatHand = (curr.hands[seat].orEmpty() + nextCard).let { list ->
-                        if (seat == SeatId.SOUTH) DakRulesAndAi.sortHand(list) else list
-                    }
-                    curr.copy(
-                        hands = curr.hands + (seat to updatedSeatHand),
-                        remainingDeckCount = deckQueue.size,
-                        dealFlights = (curr.dealFlights + flight).takeLast(8),
-                    )
+        // Deal in contiguous whole packets clockwise: 5 together, then 4 together, then 4 together
+        dealOrder.forEachIndexed { seatIdx, seat ->
+            val takeCount = cardsPerPlayer.coerceAtMost(deckQueue.size)
+            if (takeCount <= 0) return@forEachIndexed
+            val packet = ArrayList<Card>(takeCount)
+            repeat(takeCount) { packet.add(deckQueue.removeAt(0)) }
+            val flight = DealFlight(
+                id = "deal-${System.nanoTime()}-${seat.name}-$cardsPerPlayer",
+                toSeat = seat,
+                spinDeg = if (seatIdx % 2 == 0) 18f else -18f,
+            )
+            sfx.playCardDeal()
+            _uiState.update { curr ->
+                val updatedSeatHand = (curr.hands[seat].orEmpty() + packet).let { list ->
+                    if (seat == SeatId.SOUTH) DakRulesAndAi.sortHand(list) else list
                 }
-                delay(stepMs)
+                curr.copy(
+                    hands = curr.hands + (seat to updatedSeatHand),
+                    remainingDeckCount = deckQueue.size,
+                    dealFlights = (curr.dealFlights + flight).takeLast(6),
+                )
             }
+            delay((stepMs * 2.5f).toLong().coerceAtLeast(95L))
         }
-        delay(240L)
+        delay(220L)
         _uiState.update { it.copy(dealFlights = emptyList()) }
     }
 

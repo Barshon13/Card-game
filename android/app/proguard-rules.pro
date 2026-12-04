@@ -44,8 +44,10 @@
 -keepclassmembers class com.google.firebase.** { *; }
 -dontwarn com.google.firebase.**
 
-# Keep Google Play Services Nearby Connections & GMS Base
+# Keep Google Play Services Nearby Connections, Ads & GMS Base
 -keep class com.google.android.gms.nearby.** { *; }
 -keepclassmembers class com.google.android.gms.nearby.** { *; }
+-keep class com.google.android.gms.ads.** { *; }
+-keepclassmembers class com.google.android.gms.ads.** { *; }
 -keep class com.google.android.gms.common.** { *; }
 -dontwarn com.google.android.gms.**

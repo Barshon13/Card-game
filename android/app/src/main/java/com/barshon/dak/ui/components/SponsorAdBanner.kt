@@ -1,6 +1,7 @@
 package com.barshon.dak.ui.components
 
 import android.graphics.Bitmap
+import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,9 +12,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -21,6 +24,8 @@ import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,14 +40,76 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.dakPressScale
+import com.google.android.gms.ads.AdListener
+import com.google.android.gms.ads.AdRequest
+import com.google.android.gms.ads.AdSize
+import com.google.android.gms.ads.AdView
+import com.google.android.gms.ads.LoadAdError
+
+/**
+ * Stable Home Screen Google AdMob Banner (`AdSize.BANNER`, `320x50.dp` container).
+ * Remembers the `AdView` instance across recompositions, loads once per `adUnitId`,
+ * logs load/failure error codes, and destroys cleanly on disposal.
+ */
+@Composable
+fun AdMobBannerBar(
+    adUnitId: String,
+    modifier: Modifier = Modifier,
+) {
+    if (adUnitId.isBlank()) return
+    val context = LocalContext.current
+    val adView = remember(adUnitId) {
+        AdView(context).apply {
+            setAdSize(AdSize.BANNER)
+            this.adUnitId = adUnitId
+            adListener = object : AdListener() {
+                override fun onAdLoaded() {
+                    Log.d("DakAdMob", "Banner ad loaded ($adUnitId)")
+                }
+
+                override fun onAdFailedToLoad(adError: LoadAdError) {
+                    Log.w(
+                        "DakAdMob",
+                        "Banner failed to load ($adUnitId): code=${adError.code}, msg=${adError.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(adView) {
+        adView.loadAd(AdRequest.Builder().build())
+    }
+
+    DisposableEffect(adView) {
+        onDispose {
+            runCatching { adView.destroy() }
+        }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .width(320.dp)
+            .height(50.dp),
+    ) {
+        AndroidView(
+            factory = { adView },
+            modifier = Modifier
+                .width(320.dp)
+                .height(50.dp),
+        )
+    }
+}
 
 /**
  * Compact luxury emerald-and-gold remote sponsor banner driven by GitHub `remote-ads.json`.
- * Never renders when `ad.enabled == false` or content is empty.
+ * Never renders when `ad.enabled == false` or AdMob is handling the slot.
  */
 @Composable
 fun SponsorAdBanner(

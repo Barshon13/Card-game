@@ -7,29 +7,39 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
 @Immutable
-data class RemoteSponsorAd(
-    val enabled: Boolean = false,
-    val admobEnabled: Boolean = false,
-    val title: String = "Sponsored",
-    val subtitle: String = "Tap to learn more",
+data class RemoteAdConfig(
+    val enabled: Boolean = true,
+    val admobEnabled: Boolean = true,
+    val showBannerOnHome: Boolean = true,
+    val showInterstitialAfterMatch: Boolean = true,
+    val bannerAdUnitId: String = DEFAULT_TEST_BANNER_ID,
+    val interstitialAdUnitId: String = DEFAULT_TEST_INTERSTITIAL_ID,
+    val title: String = "DAK 2v2 Card Game",
+    val subtitle: String = "Play Solo, Online Room & Offline Bluetooth",
     val imageUrl: String = "",
     val clickUrl: String = "",
     val showOnHome: Boolean = true,
     val showAfterMatch: Boolean = true,
 ) {
     val isDisplayable: Boolean
-        get() = enabled && (title.isNotBlank() || subtitle.isNotBlank() || imageUrl.isNotBlank())
+        get() = enabled && !admobEnabled && (title.isNotBlank() || subtitle.isNotBlank() || imageUrl.isNotBlank())
 
     val hasValidClickUrl: Boolean
         get() = isSafeHttpUrl(clickUrl)
 
     companion object {
+        const val DEFAULT_TEST_BANNER_ID = "ca-app-pub-3940256099942544/6300978111"
+        const val DEFAULT_TEST_INTERSTITIAL_ID = "ca-app-pub-3940256099942544/1033173712"
+
         fun isSafeHttpUrl(raw: String?): Boolean {
             val trimmed = raw?.trim().orEmpty()
             if (trimmed.isEmpty()) return false
@@ -40,9 +50,12 @@ data class RemoteSponsorAd(
     }
 }
 
+typealias RemoteSponsorAd = RemoteAdConfig
+
 /**
- * Lightweight zero-dependency Remote Sponsor Ads fetcher backed by GitHub `remote-ads.json`.
- * Fails silently offline so gameplay and startup are never blocked.
+ * Reactive remote ads & AdMob config fetcher backed by GitHub `remote-ads.json`.
+ * Pre-populated with Google Test Ad defaults so AdMob loads immediately before network fetch completes,
+ * and updates `config: StateFlow<RemoteAdConfig>` seamlessly when GitHub config is fetched.
  */
 object RemoteAdsManager {
 
@@ -52,8 +65,11 @@ object RemoteAdsManager {
     private const val READ_TIMEOUT_MS = 5_000
     private const val MAX_IMAGE_BYTES = 1_500_000
 
-    suspend fun fetchSponsorAd(): RemoteSponsorAd = withContext(Dispatchers.IO) {
-        runCatching {
+    private val _config = MutableStateFlow(RemoteAdConfig())
+    val config: StateFlow<RemoteAdConfig> = _config.asStateFlow()
+
+    suspend fun fetchSponsorAd(): RemoteAdConfig = withContext(Dispatchers.IO) {
+        val fetched = runCatching {
             val conn = (URL(REMOTE_ADS_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
@@ -64,18 +80,20 @@ object RemoteAdsManager {
             }
             try {
                 if (conn.responseCode !in 200..299) {
-                    return@runCatching RemoteSponsorAd()
+                    return@runCatching _config.value
                 }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 parseJson(body)
             } finally {
                 conn.disconnect()
             }
-        }.getOrDefault(RemoteSponsorAd())
+        }.getOrDefault(_config.value)
+        _config.value = fetched
+        fetched
     }
 
     suspend fun fetchAdImageBitmap(imageUrl: String): Bitmap? = withContext(Dispatchers.IO) {
-        if (!RemoteSponsorAd.isSafeHttpUrl(imageUrl)) return@withContext null
+        if (!RemoteAdConfig.isSafeHttpUrl(imageUrl)) return@withContext null
         runCatching {
             val conn = (URL(imageUrl.trim()).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -108,7 +126,7 @@ object RemoteAdsManager {
     }
 
     fun openSponsorLink(context: Context, clickUrl: String) {
-        if (!RemoteSponsorAd.isSafeHttpUrl(clickUrl)) return
+        if (!RemoteAdConfig.isSafeHttpUrl(clickUrl)) return
         runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clickUrl.trim())).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -117,11 +135,22 @@ object RemoteAdsManager {
         }
     }
 
-    private fun parseJson(raw: String): RemoteSponsorAd {
+    private fun parseJson(raw: String): RemoteAdConfig {
         val obj = JSONObject(raw)
-        return RemoteSponsorAd(
-            enabled = obj.optBoolean("enabled", false),
-            admobEnabled = obj.optBoolean("admobEnabled", false),
+        val bannerId = obj.optString("bannerAdUnitId", RemoteAdConfig.DEFAULT_TEST_BANNER_ID)
+            .trim()
+            .ifBlank { RemoteAdConfig.DEFAULT_TEST_BANNER_ID }
+        val interstitialId = obj.optString("interstitialAdUnitId", RemoteAdConfig.DEFAULT_TEST_INTERSTITIAL_ID)
+            .trim()
+            .ifBlank { RemoteAdConfig.DEFAULT_TEST_INTERSTITIAL_ID }
+
+        return RemoteAdConfig(
+            enabled = obj.optBoolean("enabled", true),
+            admobEnabled = obj.optBoolean("admobEnabled", true),
+            showBannerOnHome = obj.optBoolean("showBannerOnHome", true),
+            showInterstitialAfterMatch = obj.optBoolean("showInterstitialAfterMatch", true),
+            bannerAdUnitId = bannerId,
+            interstitialAdUnitId = interstitialId,
             title = obj.optString("title", "Sponsored").trim().take(60),
             subtitle = obj.optString("subtitle", "Tap to learn more").trim().take(90),
             imageUrl = obj.optString("imageUrl", "").trim(),

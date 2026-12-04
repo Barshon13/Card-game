@@ -5,7 +5,6 @@ import java.security.SecureRandom
 object DakRulesAndAi {
 
     const val OPPOSITE_TEAM_FIXED_TARGET = 5
-    private val secureRandom = SecureRandom()
 
     val QUICK_CHAT_REACTIONS = listOf(
         "🔥 Nice move!",
@@ -21,90 +20,150 @@ object DakRulesAndAi {
     )
 
     /**
-     * Cryptographically unbiased Fisher-Yates shuffle using `java.security.SecureRandom`
-     * followed by a uniform random deck cut before dealing 5-4-4.
-     * Guarantees mathematically equal probability (`1 / 52!`) across all 4 seats.
+     * Brand-new 52-card deck + Deep Multi-Stage Casino Shuffle using a fresh `java.security.SecureRandom`:
+     * - 7 full passes of unbiased Fisher-Yates shuffle interleaved with simulated uneven Riffle Shuffles (24..28 split, 1..3 card interleaving)
+     * - Random Cut (10..42)
+     * - Validated inside up to 100 attempts against 5+4+4 packet distribution, Fair-Deal checks, no 4-Aces, and Anti-Repeat (< 7 shared cards).
      */
-    fun createShuffledDeck(): List<Card> {
-        val deck = ArrayList<Card>(52)
-        for (suit in Suit.entries) {
-            for (rank in 2..14) {
-                deck.add(Card(id = "${suit.name.lowercase()}-$rank", suit = suit, rank = rank))
-            }
-        }
-        for (attempt in 0 until 50) {
-            for (i in deck.lastIndex downTo 1) {
-                val j = secureRandom.nextInt(i + 1)
-                if (i != j) {
-                    val tmp = deck[i]
-                    deck[i] = deck[j]
-                    deck[j] = tmp
+    fun createShuffledDeck(
+        previousHands: Map<SeatId, Set<String>> = emptyMap(),
+        dealerSeat: SeatId = SeatId.SOUTH,
+    ): List<Card> {
+        val rng = SecureRandom()
+        var lastCandidate: List<Card> = emptyList()
+
+        for (attempt in 0 until 100) {
+            // Always construct a brand-new 52-card deck list (never mutate/reuse an old deck)
+            val deck = ArrayList<Card>(52)
+            for (suit in Suit.entries) {
+                for (rank in 2..14) {
+                    deck.add(Card(id = "${suit.name.lowercase()}-$rank", suit = suit, rank = rank))
                 }
             }
-            val cutIndex = 1 + secureRandom.nextInt(deck.size - 1)
-            val cutDeck = ArrayList<Card>(deck.size)
-            for (i in cutIndex until deck.size) cutDeck.add(deck[i])
-            for (i in 0 until cutIndex) cutDeck.add(deck[i])
 
-            if (validateFairDeal(cutDeck)) {
+            // 7 full passes of Fisher-Yates interleaved with simulated Riffle Shuffles
+            var working = deck
+            repeat(7) {
+                for (i in working.lastIndex downTo 1) {
+                    val j = rng.nextInt(i + 1)
+                    if (i != j) {
+                        val tmp = working[i]
+                        working[i] = working[j]
+                        working[j] = tmp
+                    }
+                }
+                working = simulateRiffleShuffle(working, rng)
+            }
+
+            // Random Cut in [10..42]
+            val cutIndex = 10 + rng.nextInt(33) // 10..42
+            val cutDeck = ArrayList<Card>(52)
+            for (i in cutIndex until working.size) cutDeck.add(working[i])
+            for (i in 0 until cutIndex) cutDeck.add(working[i])
+            lastCandidate = cutDeck
+
+            if (validateFairDeal(cutDeck, previousHands, dealerSeat)) {
                 return cutDeck
             }
         }
-        // Fallback return if 50 attempts are exhausted (extremely rare)
-        return deck
+        return lastCandidate.ifEmpty {
+            buildList(52) {
+                for (suit in Suit.entries) {
+                    for (rank in 2..14) add(Card("${suit.name.lowercase()}-$rank", suit, rank))
+                }
+            }
+        }
     }
 
     /**
-     * Fair-Deal Validator (No Dead Hands):
-     * Validates that for all 4 seats when dealt (5 initial cards + subsequent waves):
-     * 1. Initial 5-Card Check (Bidding Phase): Every player's first 5 cards MUST contain
-     *    at least 1 Honor/High card (J, Q, K, A) AND at least 2 cards of rank 8 or higher.
-     * 2. Full 13-Card Check: Every player's full 13-card hand MUST contain
-     *    at least 3 Honor cards (J, Q, K, A), including at least 1 Q, K, or A.
+     * Simulates an authentic physical Riffle Shuffle:
+     * uneven split around midpoint (24..28 cards) and random 1..3 card interleaving.
      */
-    private fun validateFairDeal(deck: List<Card>): Boolean {
-        // Simulate dealing to 4 seats in Dak deal order (5 cards each, then 4 + 4)
-        val hands = Array(4) { mutableListOf<Card>() }
-        var cardIdx = 0
-        // Wave 1: 5 cards per seat
-        for (c in 0 until 5) {
-            for (s in 0 until 4) {
-                if (cardIdx < deck.size) {
-                    hands[s].add(deck[cardIdx++])
-                }
-            }
-        }
+    private fun simulateRiffleShuffle(deck: ArrayList<Card>, rng: SecureRandom): ArrayList<Card> {
+        val split = 24 + rng.nextInt(5) // 24..28
+        var leftIdx = 0
+        var rightIdx = split
+        val result = ArrayList<Card>(deck.size)
+        var takeFromLeft = rng.nextBoolean()
 
-        // Check Initial 5-Card condition for all 4 seats
-        for (seatHand in hands) {
-            val honors5 = seatHand.count { it.rank >= 11 } // J=11, Q=12, K=13, A=14
-            val highCards5 = seatHand.count { it.rank >= 8 }
+        while (leftIdx < split || rightIdx < deck.size) {
+            if (takeFromLeft && leftIdx < split) {
+                val burst = (1 + rng.nextInt(3)).coerceAtMost(split - leftIdx)
+                repeat(burst) { result.add(deck[leftIdx++]) }
+            } else if (!takeFromLeft && rightIdx < deck.size) {
+                val burst = (1 + rng.nextInt(3)).coerceAtMost(deck.size - rightIdx)
+                repeat(burst) { result.add(deck[rightIdx++]) }
+            } else if (leftIdx < split) {
+                val burst = (1 + rng.nextInt(3)).coerceAtMost(split - leftIdx)
+                repeat(burst) { result.add(deck[leftIdx++]) }
+            } else {
+                val burst = (1 + rng.nextInt(3)).coerceAtMost(deck.size - rightIdx)
+                repeat(burst) { result.add(deck[rightIdx++]) }
+            }
+            takeFromLeft = !takeFromLeft
+        }
+        return result
+    }
+
+    /**
+     * Extracts exact 13-card hands dealt in contiguous `5 + 4 + 4` whole packets starting from `(dealer + 1) % 4`:
+     * Packet 1 (5): [0..4], [5..9], [10..14], [15..19]
+     * Packet 2 (4): [20..23], [24..27], [28..31], [32..35]
+     * Packet 3 (4): [36..39], [40..43], [44..47], [48..51]
+     */
+    fun previewPacketDealtHands(deck: List<Card>, dealerSeat: SeatId): Map<SeatId, List<Card>> {
+        if (deck.size < 52) return emptyMap()
+        val dealOrder = getOrderStartingRightOf(dealerSeat)
+        val hands = Array(4) { ArrayList<Card>(13) }
+        var idx = 0
+        for (p in 0 until 4) {
+            repeat(5) { hands[p].add(deck[idx++]) }
+        }
+        for (p in 0 until 4) {
+            repeat(4) { hands[p].add(deck[idx++]) }
+        }
+        for (p in 0 until 4) {
+            repeat(4) { hands[p].add(deck[idx++]) }
+        }
+        return dealOrder.mapIndexed { i, seat -> seat to hands[i] }.toMap()
+    }
+
+    /**
+     * Fair-Deal Validator & Anti-Repeat Guard (No Dead Hands):
+     * Evaluates contiguous 5+4+4 packets for all 4 seats identically:
+     * 1. Initial 5-card Packet 1: >= 1 Honor (J, Q, K, A) AND >= 2 cards >= 8.
+     * 2. Full 13-card hand: >= 3 Honors (J, Q, K, A), >= 1 Royalty (Q, K, A), and < 4 Aces (no single seat gets all 4 Aces).
+     * 3. Anti-Repeat: no seat shares >= 7 cards with its previous round's 13-card hand.
+     */
+    private fun validateFairDeal(
+        deck: List<Card>,
+        previousHands: Map<SeatId, Set<String>>,
+        dealerSeat: SeatId,
+    ): Boolean {
+        if (deck.size < 52) return false
+        val handsBySeat = previewPacketDealtHands(deck, dealerSeat)
+        if (handsBySeat.size != 4) return false
+
+        for ((seat, fullHand) in handsBySeat) {
+            // Check Initial 5-card Packet 1
+            val wave1 = fullHand.subList(0, 5)
+            val honors5 = wave1.count { it.rank >= 11 }
+            val highCards5 = wave1.count { it.rank >= 8 }
             if (honors5 < 1 || highCards5 < 2) return false
-        }
 
-        // Simulate Wave 2 (4 cards) and Wave 3 (4 cards) to form full 13-card hands
-        for (c in 0 until 4) {
-            for (s in 0 until 4) {
-                if (cardIdx < deck.size) {
-                    hands[s].add(deck[cardIdx++])
-                }
+            // Check Full 13-card Hand
+            val totalHonors13 = fullHand.count { it.rank >= 11 }
+            val royalty13 = fullHand.count { it.rank >= 12 }
+            val aces13 = fullHand.count { it.rank == 14 }
+            if (totalHonors13 < 3 || royalty13 < 1 || aces13 >= 4) return false
+
+            // Anti-Repeat Guard against previous round's 13 cards
+            val prevSet = previousHands[seat]
+            if (!prevSet.isNullOrEmpty()) {
+                val sharedCount = fullHand.count { it.id in prevSet }
+                if (sharedCount >= 7) return false
             }
         }
-        for (c in 0 until 4) {
-            for (s in 0 until 4) {
-                if (cardIdx < deck.size) {
-                    hands[s].add(deck[cardIdx++])
-                }
-            }
-        }
-
-        // Check Full 13-Card condition for all 4 seats
-        for (seatHand in hands) {
-            val totalHonors13 = seatHand.count { it.rank >= 11 }
-            val highRoyalty13 = seatHand.count { it.rank >= 12 } // Q=12, K=13, A=14
-            if (totalHonors13 < 3 || highRoyalty13 < 1) return false
-        }
-
         return true
     }
 

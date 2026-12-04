@@ -52,6 +52,8 @@ import com.barshon.dak.engine.GamePhase
 import com.barshon.dak.engine.MatchMode
 import com.barshon.dak.engine.Suit
 import com.barshon.dak.engine.TeamId
+import com.barshon.dak.network.AdMobManager
+import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.ui.components.LeaveMatchConfirmModal
 import com.barshon.dak.ui.components.MatchDismissedModal
 import com.barshon.dak.ui.components.MatchResultModal
@@ -80,6 +82,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         gameViewModel = ViewModelProvider(this)[DakGameViewModel::class.java]
+        AdMobManager.initialize(this)
 
         // 1. Force Landscape & Keep Screen Awake
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -182,8 +185,14 @@ fun DakGameRoot(
 ) {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val remoteAd by viewModel.remoteSponsorAd.collectAsStateWithLifecycle()
+    val remoteAd by RemoteAdsManager.config.collectAsStateWithLifecycle()
     val remoteAdBitmap by viewModel.remoteSponsorAdBitmap.collectAsStateWithLifecycle()
+
+    LaunchedEffect(remoteAd.admobEnabled, remoteAd.showInterstitialAfterMatch, remoteAd.interstitialAdUnitId) {
+        if (remoteAd.admobEnabled && remoteAd.showInterstitialAfterMatch) {
+            AdMobManager.preloadInterstitial(context, remoteAd.interstitialAdUnitId)
+        }
+    }
 
     LaunchedEffect(state.isOnlinePrivacyProtected) {
         onPrivacyProtectionChanged(state.isOnlinePrivacyProtected)
@@ -407,6 +416,7 @@ fun DakGameRoot(
             val winnerTeam = state.matchWinnerTeam ?: TeamId.X
             val localDidWin = winnerTeam == state.localSeat.team
             val winningTeamName = state.teamNames[winnerTeam] ?: if (winnerTeam == TeamId.X) "Team X" else "Team Y"
+            val hostActivity = context as? Activity
             MatchResultModal(
                 localDidWin = localDidWin,
                 winningTeamName = winningTeamName,
@@ -419,8 +429,16 @@ fun DakGameRoot(
                 rematchVoteCount = state.rematchRequestedBySeats.size,
                 remoteAd = remoteAd,
                 remoteAdBitmap = remoteAdBitmap,
-                onRematch = { viewModel.rematchCurrentMatch() },
-                onBackToHome = { viewModel.onTableBackPressed() },
+                onRematch = {
+                    AdMobManager.showInterstitialIfReady(hostActivity) {
+                        viewModel.rematchCurrentMatch()
+                    }
+                },
+                onBackToHome = {
+                    AdMobManager.showInterstitialIfReady(hostActivity) {
+                        viewModel.onTableBackPressed()
+                    }
+                },
             )
         }
     }

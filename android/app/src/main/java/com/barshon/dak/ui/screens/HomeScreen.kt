@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.Suit
 import com.barshon.dak.network.RemoteSponsorAd
+import com.barshon.dak.ui.components.AdMobBannerBar
 import com.barshon.dak.ui.components.AvatarPortrait
 import com.barshon.dak.ui.components.SponsorAdBanner
 import com.barshon.dak.ui.components.drawSuitPath
@@ -93,7 +94,11 @@ fun HomeScreen(
     onSelectOffline: () -> Unit,
 ) {
     val profileInteraction = remember { MutableInteractionSource() }
-    val showHomeAd = remoteAd.isDisplayable && remoteAd.showOnHome
+    val showAdMobBanner = remoteAd.admobEnabled &&
+        remoteAd.showBannerOnHome &&
+        remoteAd.bannerAdUnitId.isNotBlank()
+    val showSponsorFallback = !showAdMobBanner && remoteAd.isDisplayable && remoteAd.showOnHome
+    val showHomeAd = showAdMobBanner || showSponsorFallback
 
     // Staggered spring entrance animations for greeting banner and mode cards
     val bannerAnim = remember { Animatable(0f) }
@@ -243,7 +248,7 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(bottom = if (showHomeAd) 44.dp else 0.dp),
+                    .padding(bottom = if (showHomeAd) 56.dp else 0.dp),
             ) {
                 if (playerName.isNotBlank()) {
                     Row(
@@ -397,7 +402,14 @@ fun HomeScreen(
                 }
             }
 
-            if (showHomeAd) {
+            if (showAdMobBanner) {
+                AdMobBannerBar(
+                    adUnitId = remoteAd.bannerAdUnitId,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 4.dp),
+                )
+            } else if (showSponsorFallback) {
                 SponsorAdBanner(
                     ad = remoteAd,
                     adBitmap = remoteAdBitmap,
