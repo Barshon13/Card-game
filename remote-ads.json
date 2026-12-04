@@ -1,8 +1,8 @@
 {
-  "enabled": true,
-  "admobEnabled": true,
-  "showBannerOnHome": true,
-  "showInterstitialAfterMatch": true,
+  "enabled": false,
+  "admobEnabled": false,
+  "showBannerOnHome": false,
+  "showInterstitialAfterMatch": false,
   "bannerAdUnitId": "ca-app-pub-3940256099942544/6300978111",
   "interstitialAdUnitId": "ca-app-pub-3940256099942544/1033173712",
   "title": "DAK 2v2 Card Game",
