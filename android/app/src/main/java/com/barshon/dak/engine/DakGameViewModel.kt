@@ -3052,12 +3052,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 when (snap.phase) {
                     GamePhase.BIDDING -> {
                         val mustAutoSeven = snap.currentBidderIndex == 3 && snap.highestBid == null
-                        val decision = DakRulesAndAi.computeAiBidDecision(
-                            hand = snap.hands[activeSeat].orEmpty(),
-                            highestBid = snap.highestBid,
-                            mustAutoSeven = mustAutoSeven,
-                            profile = aiLearningProfile,
-                        )
+                        val hand = snap.hands[activeSeat].orEmpty()
+                        val highestBid = snap.highestBid
+                        val profile = aiLearningProfile
+                        val decision = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            DakRulesAndAi.computeAiBidDecision(
+                                hand = hand,
+                                highestBid = highestBid,
+                                mustAutoSeven = mustAutoSeven,
+                                profile = profile,
+                            )
+                        }
                         submitBidAction(activeSeat, decision.action, decision.amount)
                     }
                     GamePhase.HIDE_TRUMP -> {
@@ -3066,17 +3071,33 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         if (chosen != null) commitHiddenTrump(activeSeat, chosen.id)
                     }
                     GamePhase.TRICK_PLAY -> {
-                        val decision = DakRulesAndAi.computeAiTrickDecision(
-                            seat = activeSeat,
-                            hand = snap.hands[activeSeat].orEmpty(),
-                            currentTrickPlays = snap.currentTrickPlays,
-                            leadSuit = snap.leadSuit,
-                            trump = snap.trump,
-                            callingTeam = snap.highestBidder?.team,
-                            trickNumber = snap.trickNumber.coerceAtLeast(1),
-                            memory = roundCardMemory.snapshot(),
-                            profile = aiLearningProfile,
-                        )
+                        val hand = snap.hands[activeSeat].orEmpty()
+                        val trickPlays = snap.currentTrickPlays
+                        val leadSuit = snap.leadSuit
+                        val trump = snap.trump
+                        val callingTeam = snap.highestBidder?.team
+                        val trickNo = snap.trickNumber.coerceAtLeast(1)
+                        val memSnap = roundCardMemory.snapshot()
+                        val profile = aiLearningProfile
+                        val bidAmt = snap.highestBid
+                        val bidder = snap.highestBidder
+                        val tricksWon = snap.roundTricksWon
+                        val decision = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            DakRulesAndAi.computeAiTrickDecision(
+                                seat = activeSeat,
+                                hand = hand,
+                                currentTrickPlays = trickPlays,
+                                leadSuit = leadSuit,
+                                trump = trump,
+                                callingTeam = callingTeam,
+                                trickNumber = trickNo,
+                                memory = memSnap,
+                                profile = profile,
+                                bidAmount = bidAmt,
+                                bidderSeat = bidder,
+                                roundTricksWon = tricksWon,
+                            )
+                        }
                         when (decision) {
                             DakRulesAndAi.AiTrickDecision.ShowTrump -> triggerShowTrump(activeSeat)
                             is DakRulesAndAi.AiTrickDecision.PlayCard -> playCard(activeSeat, decision.card.id)

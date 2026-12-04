@@ -230,6 +230,9 @@ object DakRulesAndAi {
         trickNumber: Int = 1,
         memory: CardMemorySnapshot = CardMemorySnapshot(),
         profile: AiLearningProfile = AiLearningProfile(),
+        bidAmount: Int? = null,
+        bidderSeat: SeatId? = null,
+        roundTricksWon: Map<TeamId, Int> = emptyMap(),
     ): AiTrickDecision = DakBotAi.computeTrickDecision(
         seat = seat,
         hand = hand,
@@ -240,6 +243,9 @@ object DakRulesAndAi {
         trickNumber = trickNumber,
         memory = memory,
         profile = profile,
+        bidAmount = bidAmount,
+        bidderSeat = bidderSeat,
+        roundTricksWon = roundTricksWon,
     )
 
     /**
