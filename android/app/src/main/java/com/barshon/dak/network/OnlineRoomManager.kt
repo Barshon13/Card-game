@@ -24,7 +24,7 @@ import kotlin.random.Random
  * Low-latency Firebase Realtime Database Online Room Manager (`rooms/{code}`):
  * - Explicit regional `DATABASE_URL` (`asia-southeast1`) + 10s connect timeout
  * - Child-level listeners (`gameState`, `privateHands/{seat}`, `players`, `lastAction`, `status`, `quickChat`, `alerts`)
- *   so gameplay turns NEVER re-download `players/*/avatarBase64` or rewrite the entire `rooms/{code}` node!
+ *   so gameplay turns NEVER re-download `players/{id}/avatarBase64` or rewrite the entire `rooms/{code}` node!
  * - Background `Dispatchers.Default` snapshot & JSON processing (`onDataChange` never blocks `Dispatchers.Main`)
  * - Proper `.info/connected` + `onDisconnect()` presence tracking & 45s rejoin support
  */
@@ -555,7 +555,7 @@ class OnlineRoomManager(
 
     /**
      * Host writes ONLY the changed child nodes (`gameState` + only seats whose hand changed under `privateHands`),
-     * never rewriting the entire `rooms/{code}` tree or touching `players/*/avatarBase64`.
+     * never rewriting the entire `rooms/{code}` tree or touching `players/{id}/avatarBase64`.
      */
     fun broadcastSanitizedState(
         code: String,
