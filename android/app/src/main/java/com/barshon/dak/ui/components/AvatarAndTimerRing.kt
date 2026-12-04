@@ -1,5 +1,6 @@
 package com.barshon.dak.ui.components
 
+import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -13,6 +14,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -45,13 +47,16 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.engine.ActiveTurnTimer
 import com.barshon.dak.engine.BidActionType
 import com.barshon.dak.engine.BidEntry
@@ -146,6 +151,8 @@ fun IsolatedTurnTimerRing(
 fun AvatarPortrait(
     seat: SeatId,
     avatarIndex: Int = 0,
+    avatarBase64: String? = null,
+    customBitmap: Bitmap? = null,
     isActiveTurn: Boolean = false,
     size: Dp = 32.dp,
     turnTimer: ActiveTurnTimer? = null,
@@ -155,6 +162,11 @@ fun AvatarPortrait(
     pingMs: Int? = null,
     modifier: Modifier = Modifier,
 ) {
+    val resolvedBitmap = remember(customBitmap, avatarBase64) {
+        (customBitmap ?: AvatarStorage.decodeAvatarBase64(avatarBase64))
+            ?.takeIf { !it.isRecycled }
+            ?.asImageBitmap()
+    }
     val palette = remember(seat, avatarIndex) {
         if (seat == SeatId.SOUTH) {
             when (avatarIndex % 6) {
@@ -192,40 +204,49 @@ fun AvatarPortrait(
                 .clip(CircleShape)
                 .border(
                     width = 1.6.dp,
-                    color = if (isActiveTurn) DakColors.GoldBright else Color.White.copy(alpha = 0.90f),
+                    color = if (isActiveTurn) DakColors.GoldBright else DakColors.GoldWarm.copy(alpha = 0.85f),
                     shape = CircleShape,
                 ),
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(palette.first, palette.second),
-                        center = Offset(this.size.width * 0.35f, this.size.height * 0.28f),
+            if (resolvedBitmap != null) {
+                Image(
+                    bitmap = resolvedBitmap,
+                    contentDescription = "Player Avatar",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(palette.first, palette.second),
+                            center = Offset(this.size.width * 0.35f, this.size.height * 0.28f),
+                        )
                     )
-                )
-                val cx = this.size.width / 2f
-                val h = this.size.height
-                // Shoulders
-                drawCircle(
-                    color = palette.third,
-                    radius = this.size.width * 0.38f,
-                    center = Offset(cx, h * 0.95f),
-                )
-                // Head
-                drawCircle(
-                    color = Color(0xFFD8A076),
-                    radius = this.size.width * 0.22f,
-                    center = Offset(cx, h * 0.42f),
-                )
-                // Hair cap
-                drawArc(
-                    color = Color(0xFF1E1916),
-                    startAngle = 180f,
-                    sweepAngle = 180f,
-                    useCenter = true,
-                    topLeft = Offset(cx - this.size.width * 0.23f, h * 0.17f),
-                    size = Size(this.size.width * 0.46f, this.size.width * 0.32f),
-                )
+                    val cx = this.size.width / 2f
+                    val h = this.size.height
+                    // Shoulders
+                    drawCircle(
+                        color = palette.third,
+                        radius = this.size.width * 0.38f,
+                        center = Offset(cx, h * 0.95f),
+                    )
+                    // Head
+                    drawCircle(
+                        color = Color(0xFFD8A076),
+                        radius = this.size.width * 0.22f,
+                        center = Offset(cx, h * 0.42f),
+                    )
+                    // Hair cap
+                    drawArc(
+                        color = Color(0xFF1E1916),
+                        startAngle = 180f,
+                        sweepAngle = 180f,
+                        useCenter = true,
+                        topLeft = Offset(cx - this.size.width * 0.23f, h * 0.17f),
+                        size = Size(this.size.width * 0.46f, this.size.width * 0.32f),
+                    )
+                }
             }
         }
 
@@ -326,6 +347,7 @@ fun DealerBadge(modifier: Modifier = Modifier) {
 fun OpponentSeatBadge(
     seat: SeatId,
     playerName: String,
+    avatarBase64: String? = null,
     isDealer: Boolean,
     isActiveTurn: Boolean,
     teamTricksWon: Int,
@@ -367,6 +389,7 @@ fun OpponentSeatBadge(
                 ) {
                     AvatarPortrait(
                         seat = seat,
+                        avatarBase64 = avatarBase64,
                         isActiveTurn = isActiveTurn,
                         size = 28.dp,
                         turnTimer = turnTimer,
@@ -426,6 +449,7 @@ fun OpponentSeatBadge(
                 ) {
                     AvatarPortrait(
                         seat = seat,
+                        avatarBase64 = avatarBase64,
                         isActiveTurn = isActiveTurn,
                         size = 30.dp,
                         turnTimer = turnTimer,
@@ -617,25 +641,26 @@ fun BidStatusPill(bidEntry: BidEntry) {
 fun ChatReactionPill(reaction: SeatReaction?) {
     AnimatedVisibility(
         visible = reaction != null,
-        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.7f),
-        exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.8f),
+        enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.72f),
+        exit = fadeOut(tween(200)) + scaleOut(targetScale = 0.80f),
     ) {
         if (reaction != null) {
             Box(
                 modifier = Modifier
                     .padding(bottom = 2.dp)
-                    .widthIn(max = 156.dp)
+                    .widthIn(max = 176.dp)
+                    .shadow(6.dp, RoundedCornerShape(14.dp))
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color(0xF7FFFFFF))
                     .border(1.dp, DakColors.GoldWarm, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
                 Text(
                     text = reaction.text,
                     color = Color(0xFF062114),
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

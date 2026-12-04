@@ -8,12 +8,16 @@ object DakRulesAndAi {
     private val secureRandom = SecureRandom()
 
     val QUICK_CHAT_REACTIONS = listOf(
-        "Nice!",
-        "Good luck!",
-        "Hurry up",
-        "Haha",
-        "Well played!",
-        "GG",
+        "🔥 Nice move!",
+        "😎 Too easy!",
+        "👏 Well played!",
+        "🍀 Good luck!",
+        "⚡ Hurry up!",
+        "😂 Haha!",
+        "😱 What a play!",
+        "🤝 Good partner!",
+        "💪 Let's go!",
+        "🏆 GG!",
     )
 
     /**

@@ -36,6 +36,7 @@ class OnlineRoomManager(
     private val onLobbyPlayersChanged: (
         players: Map<SeatId, String>,
         presence: Map<SeatId, Boolean>,
+        avatars: Map<SeatId, String>,
         teamXName: String,
         teamYName: String,
         format: PrivateFormat,
@@ -87,6 +88,7 @@ class OnlineRoomManager(
     fun createRoom(
         hostId: String,
         hostName: String,
+        avatarBase64: String? = null,
         format: PrivateFormat,
         teamXName: String,
         teamYName: String,
@@ -106,13 +108,15 @@ class OnlineRoomManager(
         mainHandler.postDelayed(timeoutRunnable, CONNECTION_TIMEOUT_MS)
 
         val initialPlayers = mutableMapOf<String, Any>(
-            hostId to mapOf(
+            hostId to mutableMapOf<String, Any>(
                 "name" to cleanHostName,
                 "seat" to 0, // SeatId.SOUTH
                 "seatName" to SeatId.SOUTH.name,
                 "online" to true,
                 "isBot" to false,
-            )
+            ).apply {
+                if (!avatarBase64.isNullOrBlank()) put("avatarBase64", avatarBase64)
+            }
         )
         if (mode == "2_HUMANS_2_BOTS") {
             initialPlayers["bot_north"] = mapOf(
@@ -172,6 +176,7 @@ class OnlineRoomManager(
         code: String,
         playerId: String,
         playerName: String,
+        avatarBase64: String? = null,
         onJoined: (assignedSeat: SeatId) -> Unit,
     ) {
         val cleanCode = code.trim()
@@ -219,13 +224,13 @@ class OnlineRoomManager(
                     val seatName = existingSelf.child("seatName").getValue(String::class.java) ?: SeatId.WEST.name
                     val assignedSeat = runCatching { SeatId.valueOf(seatName) }.getOrDefault(SeatId.WEST)
                     val playerRef = ref.child("players").child(playerId)
-                    playerRef.updateChildren(
-                        mapOf(
-                            "name" to cleanPlayerName,
-                            "online" to true,
-                            "disconnectedAt" to null,
-                        )
-                    ).addOnSuccessListener {
+                    val rejoinUpdates = mutableMapOf<String, Any?>(
+                        "name" to cleanPlayerName,
+                        "online" to true,
+                        "disconnectedAt" to null,
+                        "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
+                    )
+                    playerRef.updateChildren(rejoinUpdates).addOnSuccessListener {
                         if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
                         mainHandler.removeCallbacks(timeoutRunnable)
                         onJoined(assignedSeat)
@@ -284,15 +289,17 @@ class OnlineRoomManager(
                 }
 
                 val playerRef = ref.child("players").child(playerId)
-                playerRef.setValue(
-                    mapOf(
-                        "name" to cleanPlayerName,
-                        "seat" to seatIndex,
-                        "seatName" to openSeat.name,
-                        "online" to true,
-                        "isBot" to false,
-                    )
-                ).addOnSuccessListener {
+                val playerData = mutableMapOf<String, Any>(
+                    "name" to cleanPlayerName,
+                    "seat" to seatIndex,
+                    "seatName" to openSeat.name,
+                    "online" to true,
+                    "isBot" to false,
+                )
+                if (!avatarBase64.isNullOrBlank()) {
+                    playerData["avatarBase64"] = avatarBase64
+                }
+                playerRef.setValue(playerData).addOnSuccessListener {
                     if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
                     mainHandler.removeCallbacks(timeoutRunnable)
                     onJoined(openSeat)
@@ -381,6 +388,7 @@ class OnlineRoomManager(
         code: String,
         hostId: String,
         hostName: String,
+        avatarBase64: String? = null,
         onRejoined: (
             stateJson: String?,
             handsBySeatJson: Map<SeatId, String>,
@@ -389,6 +397,7 @@ class OnlineRoomManager(
             teamY: String,
             players: Map<SeatId, String>,
             presence: Map<SeatId, Boolean>,
+            avatars: Map<SeatId, String>,
         ) -> Unit,
     ) {
         val cleanCode = code.trim()
@@ -422,6 +431,7 @@ class OnlineRoomManager(
                     "name" to cleanHostName,
                     "online" to true,
                     "disconnectedAt" to null,
+                    "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
                 )
             )
             runCatching { ref.onDisconnect().cancel() }
@@ -438,10 +448,10 @@ class OnlineRoomManager(
                     handsMap[seat] = it
                 }
             }
-            val (players, presence) = extractPlayersAndPresence(snap)
+            val extracted = extractPlayersAndPresence(snap)
 
             listenToRoom(cleanCode, isHost = true, localSeat = SeatId.SOUTH, playerId = hostId)
-            onRejoined(stateJson, handsMap, format, teamX, teamY, players, presence)
+            onRejoined(stateJson, handsMap, format, teamX, teamY, extracted.players, extracted.presence, extracted.avatars)
         }.addOnFailureListener { err ->
             if (!completed.compareAndSet(false, true)) return@addOnFailureListener
             mainHandler.removeCallbacks(timeoutRunnable)
@@ -461,10 +471,14 @@ class OnlineRoomManager(
         )
     }
 
-    fun updatePlayerName(code: String, playerId: String, playerName: String) {
+    fun updatePlayerProfile(code: String, playerId: String, playerName: String, avatarBase64: String?) {
         if (code.length != 4) return
-        db.child(code).child("players").child(playerId).child("name")
-            .setValue(playerName.trim().ifBlank { "Player" })
+        db.child(code).child("players").child(playerId).updateChildren(
+            mapOf(
+                "name" to playerName.trim().ifBlank { "Player" },
+                "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
+            )
+        )
     }
 
     fun updateRoomSettings(
@@ -569,9 +583,16 @@ class OnlineRoomManager(
         db.child(code).child("alerts").push().setValue(payload)
     }
 
-    private fun extractPlayersAndPresence(snapshot: DataSnapshot): Pair<Map<SeatId, String>, Map<SeatId, Boolean>> {
+    private data class ExtractedPlayers(
+        val players: Map<SeatId, String>,
+        val presence: Map<SeatId, Boolean>,
+        val avatars: Map<SeatId, String>,
+    )
+
+    private fun extractPlayersAndPresence(snapshot: DataSnapshot): ExtractedPlayers {
         val players = mutableMapOf<SeatId, String>()
         val presence = mutableMapOf<SeatId, Boolean>()
+        val avatars = mutableMapOf<SeatId, String>()
         for (child in snapshot.child("players").children) {
             val sName = child.child("seatName").getValue(String::class.java)
             val sIdx = child.child("seat").getValue(Int::class.java)
@@ -585,10 +606,14 @@ class OnlineRoomManager(
                 } ?: continue
             val name = child.child("name").getValue(String::class.java)?.takeIf { it.isNotBlank() } ?: seat.name
             val online = child.child("online").getValue(Boolean::class.java) ?: true
+            val avatarB64 = child.child("avatarBase64").getValue(String::class.java)?.takeIf { it.isNotBlank() }
             players[seat] = name
             presence[seat] = online
+            if (avatarB64 != null) {
+                avatars[seat] = avatarB64
+            }
         }
-        return players to presence
+        return ExtractedPlayers(players, presence, avatars)
     }
 
     private fun listenToRoom(
@@ -658,7 +683,7 @@ class OnlineRoomManager(
                 val format = if (mode == "4_HUMANS") PrivateFormat.FOUR_FRIENDS else PrivateFormat.TWO_FRIENDS_TWO_BOTS
                 val teamX = snapshot.child("teamXName").getValue(String::class.java) ?: "Team X"
                 val teamY = snapshot.child("teamYName").getValue(String::class.java) ?: "Team Y"
-                val (players, presence) = extractPlayersAndPresence(snapshot)
+                val extracted = extractPlayersAndPresence(snapshot)
                 val stateJson = if (!isHost) snapshot.child("stateJson").getValue(String::class.java) else null
                 val chatSnap = snapshot.child("quickChat")
                 val chatId = chatSnap.child("id").getValue(String::class.java)
@@ -669,7 +694,7 @@ class OnlineRoomManager(
                 val chatText = chatSnap.child("text").getValue(String::class.java)
 
                 bgScope.launch {
-                    onLobbyPlayersChanged(players, presence, teamX, teamY, format)
+                    onLobbyPlayersChanged(extracted.players, extracted.presence, extracted.avatars, teamX, teamY, format)
 
                     if (!isHost && !stateJson.isNullOrBlank() && stateJson != lastDispatchedStateJson) {
                         lastDispatchedStateJson = stateJson

@@ -446,6 +446,7 @@ fun GameTableScreen(
                     OpponentSeatBadge(
                         seat = topSeat,
                         playerName = state.playerNames[topSeat]?.takeIf { it.isNotBlank() } ?: "Bot",
+                        avatarBase64 = state.seatAvatarBase64[topSeat],
                         isDealer = state.dealerSeat == topSeat,
                         isActiveTurn = state.activeTurnSeat == topSeat,
                         teamTricksWon = state.roundTricksWon[topSeat.team] ?: 0,
@@ -471,6 +472,7 @@ fun GameTableScreen(
                     OpponentSeatBadge(
                         seat = leftSeat,
                         playerName = state.playerNames[leftSeat]?.takeIf { it.isNotBlank() } ?: "Bot",
+                        avatarBase64 = state.seatAvatarBase64[leftSeat],
                         isDealer = state.dealerSeat == leftSeat,
                         isActiveTurn = state.activeTurnSeat == leftSeat,
                         teamTricksWon = state.roundTricksWon[leftSeat.team] ?: 0,
@@ -496,6 +498,7 @@ fun GameTableScreen(
                     OpponentSeatBadge(
                         seat = rightSeat,
                         playerName = state.playerNames[rightSeat]?.takeIf { it.isNotBlank() } ?: "Bot",
+                        avatarBase64 = state.seatAvatarBase64[rightSeat],
                         isDealer = state.dealerSeat == rightSeat,
                         isActiveTurn = state.activeTurnSeat == rightSeat,
                         teamTricksWon = state.roundTricksWon[rightSeat.team] ?: 0,
@@ -663,6 +666,7 @@ fun GameTableScreen(
                     AvatarPortrait(
                         seat = bottomSeat,
                         avatarIndex = state.avatarIndex,
+                        avatarBase64 = state.seatAvatarBase64[bottomSeat] ?: state.localAvatarBase64,
                         isActiveTurn = state.activeTurnSeat == bottomSeat,
                         size = 30.dp,
                         turnTimer = state.turnTimer?.takeIf { it.seat == bottomSeat },
@@ -765,7 +769,7 @@ private fun QuickChatPopup(
 ) {
     Column(
         modifier = Modifier
-            .width(256.dp)
+            .width(286.dp)
             .shadow(16.dp, RoundedCornerShape(16.dp))
             .clip(RoundedCornerShape(16.dp))
             .background(Color(0xEB051B12))
@@ -797,7 +801,7 @@ private fun QuickChatPopup(
         Spacer(modifier = Modifier.height(8.dp))
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            DakRulesAndAi.QUICK_CHAT_REACTIONS.chunked(3).forEach { rowPhrases ->
+            DakRulesAndAi.QUICK_CHAT_REACTIONS.chunked(2).forEach { rowPhrases ->
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -807,7 +811,7 @@ private fun QuickChatPopup(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .dakPressScale(interaction)
+                                .dakPressScale(interaction, pressedScale = 0.96f)
                                 .weight(1f)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(Color.White.copy(alpha = 0.12f))
@@ -816,12 +820,12 @@ private fun QuickChatPopup(
                                     interactionSource = interaction,
                                     indication = null,
                                 ) { onSelectPhrase(phrase) }
-                                .padding(horizontal = 6.dp, vertical = 7.dp),
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
                         ) {
                             Text(
                                 text = phrase,
                                 color = Color.White,
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 textAlign = TextAlign.Center,
                                 maxLines = 1,

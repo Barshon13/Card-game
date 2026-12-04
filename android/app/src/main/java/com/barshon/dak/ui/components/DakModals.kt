@@ -35,19 +35,25 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -59,6 +65,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.core.content.ContextCompat
@@ -76,8 +83,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.ceil
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,6 +102,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.engine.NearbyDiscoveredHost
 import com.barshon.dak.engine.PrivateChannel
 import com.barshon.dak.engine.PrivateFormat
@@ -393,15 +405,18 @@ private const val MAX_USERNAME_LENGTH = 32
 fun ProfileModal(
     currentName: String,
     currentAvatarIndex: Int,
+    localAvatarBase64: String? = null,
     savedScore: Int,
     matchesPlayed: Int = 0,
     matchesWon: Int = 0,
     winRate: Int = 0,
     totalPoints: Int = 0,
     isMandatorySetup: Boolean = false,
-    onSave: (String, Int) -> Unit,
+    onSave: (String, Int, Bitmap?, Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var nameDraft by remember(currentName) {
         mutableStateOf(
             if (currentName.isNotEmpty() && ENGLISH_USERNAME_REGEX.matches(currentName)) {
@@ -414,10 +429,60 @@ fun ProfileModal(
     var avatarDraft by remember(currentAvatarIndex) { mutableIntStateOf(currentAvatarIndex) }
     var rejectedNonEnglish by remember { mutableStateOf(false) }
 
+    var customBitmapDraft by remember(localAvatarBase64) {
+        mutableStateOf(AvatarStorage.decodeAvatarBase64(localAvatarBase64))
+    }
+    var newPickedBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var pendingRemoveCustom by remember { mutableStateOf(false) }
+    var isProcessingPhoto by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val diskBmp = withContext(Dispatchers.IO) { AvatarStorage.loadLocalCustomAvatarBitmap(context) }
+        if (diskBmp != null && newPickedBitmap == null && !pendingRemoveCustom) {
+            customBitmapDraft = diskBmp
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            isProcessingPhoto = true
+            scope.launch {
+                val processed = withContext(Dispatchers.IO) {
+                    AvatarStorage.processGalleryUriToPreview(context, uri)
+                }
+                isProcessingPhoto = false
+                if (processed != null) {
+                    newPickedBitmap = processed.first
+                    customBitmapDraft = processed.first
+                    pendingRemoveCustom = false
+                }
+            }
+        }
+    }
+
+    // Smooth tactile entrance animation (especially noticeable during first-time onboarding)
+    val enterAnim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        enterAnim.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioLowBouncy,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+        )
+    }
+
     val trimmedName = nameDraft.trim()
     val isSaveEnabled = trimmedName.isNotEmpty() &&
         nameDraft.length <= MAX_USERNAME_LENGTH &&
         ENGLISH_USERNAME_REGEX.matches(nameDraft)
+    val hasCustomPhotoActive = customBitmapDraft != null && !pendingRemoveCustom
+    val avatarPickerInteraction = remember { MutableInteractionSource() }
+    val removePhotoInteraction = remember { MutableInteractionSource() }
+    val saveInteraction = remember { MutableInteractionSource() }
+    val cancelInteraction = remember { MutableInteractionSource() }
 
     Dialog(
         onDismissRequest = if (isMandatorySetup) ({}) else onDismiss,
@@ -431,11 +496,19 @@ fun ProfileModal(
             modifier = Modifier
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .fillMaxWidth(0.92f)
-                .widthIn(max = 380.dp)
-                .heightIn(max = 332.dp)
+                .widthIn(max = 396.dp)
+                .heightIn(max = 348.dp)
+                .graphicsLayer {
+                    val p = enterAnim.value
+                    alpha = p.coerceIn(0f, 1f)
+                    translationY = (1f - p) * 28.dp.toPx()
+                    val s = 0.93f + 0.07f * p
+                    scaleX = s
+                    scaleY = s
+                }
                 .clip(RoundedCornerShape(20.dp))
                 .background(DakColors.PanelDark)
-                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.7f), RoundedCornerShape(20.dp))
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.72f), RoundedCornerShape(20.dp))
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -446,13 +519,19 @@ fun ProfileModal(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = if (isMandatorySetup) "Set Your Player Profile" else "Player Profile",
+                    text = if (isMandatorySetup) "Welcome to DAK!" else "Player Profile",
                     color = DakColors.GoldSoft,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Black,
                 )
                 Text(
-                    text = if (totalPoints != 0) "Lifetime: $totalPoints pts" else "Score: $savedScore",
+                    text = if (isMandatorySetup) {
+                        "Choose name & photo"
+                    } else if (totalPoints != 0) {
+                        "Lifetime: $totalPoints pts"
+                    } else {
+                        "Score: $savedScore"
+                    },
                     color = Color(0xFF9ED0B6),
                     style = DakTabularStyle,
                     fontSize = 11.sp,
@@ -471,23 +550,133 @@ fun ProfileModal(
                 }
             }
 
+            // Custom Photo Hero Avatar (tap to pick from Gallery) + Remove Photo button
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF061B12))
+                    .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .dakPressScale(avatarPickerInteraction, pressedScale = 0.96f)
+                        .clickable(
+                            interactionSource = avatarPickerInteraction,
+                            indication = null,
+                        ) {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                ) {
+                    AvatarPortrait(
+                        seat = SeatId.SOUTH,
+                        avatarIndex = avatarDraft,
+                        customBitmap = if (hasCustomPhotoActive) customBitmapDraft else null,
+                        isActiveTurn = true,
+                        size = 54.dp,
+                    )
+                    // Golden Camera Badge at bottom-right
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(DakColors.GoldBright)
+                            .border(1.5.dp, Color(0xFF061B12), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoCamera,
+                            contentDescription = "Upload Profile Photo",
+                            tint = Color(0xFF261403),
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = if (isProcessingPhoto) "Processing photo..." else if (hasCustomPhotoActive) "Custom Photo Active" else "Profile Photo",
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Tap avatar to pick from Gallery",
+                        color = Color(0xFF9ED0B6),
+                        fontSize = 10.sp,
+                    )
+                    if (hasCustomPhotoActive) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .dakPressScale(removePhotoInteraction, pressedScale = 0.96f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF450A0A))
+                                .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                                .clickable(
+                                    interactionSource = removePhotoInteraction,
+                                    indication = null,
+                                ) {
+                                    pendingRemoveCustom = true
+                                    newPickedBitmap = null
+                                    customBitmapDraft = null
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Remove Photo",
+                                tint = Color(0xFFFCA5A5),
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                text = "Remove Photo",
+                                color = Color(0xFFFCA5A5),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Preset avatar quick choices
             Row(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 for (i in 0..5) {
+                    val isPresetSelected = !hasCustomPhotoActive && avatarDraft == i
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
                             .border(
-                                width = if (avatarDraft == i) 2.dp else 0.dp,
-                                color = if (avatarDraft == i) DakColors.GoldBright else Color.Transparent,
+                                width = if (isPresetSelected) 2.dp else 0.dp,
+                                color = if (isPresetSelected) DakColors.GoldBright else Color.Transparent,
                                 shape = CircleShape,
                             )
-                            .clickable { avatarDraft = i }
+                            .clickable {
+                                avatarDraft = i
+                                if (hasCustomPhotoActive) {
+                                    pendingRemoveCustom = true
+                                    newPickedBitmap = null
+                                    customBitmapDraft = null
+                                }
+                            }
                             .padding(2.dp),
                     ) {
-                        AvatarPortrait(seat = SeatId.SOUTH, avatarIndex = i, size = 34.dp)
+                        AvatarPortrait(seat = SeatId.SOUTH, avatarIndex = i, size = 32.dp)
                     }
                 }
             }
@@ -547,8 +736,9 @@ fun ProfileModal(
                 if (!isMandatorySetup) {
                     Button(
                         onClick = onDismiss,
+                        interactionSource = cancelInteraction,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF153426), contentColor = Color.White),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).dakPressScale(cancelInteraction, pressedScale = 0.96f),
                     ) {
                         Text("Cancel", fontWeight = FontWeight.Bold)
                     }
@@ -556,20 +746,21 @@ fun ProfileModal(
                 Button(
                     onClick = {
                         if (isSaveEnabled) {
-                            onSave(trimmedName, avatarDraft)
+                            onSave(trimmedName, avatarDraft, newPickedBitmap, pendingRemoveCustom)
                             if (!isMandatorySetup) onDismiss()
                         }
                     },
                     enabled = isSaveEnabled,
+                    interactionSource = saveInteraction,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = DakColors.GoldBright,
                         contentColor = Color(0xFF261403),
                         disabledContainerColor = Color(0xFF1A3A2A),
                         disabledContentColor = Color(0xFF6B8E7B),
                     ),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).dakPressScale(saveInteraction, enabled = isSaveEnabled, pressedScale = 0.96f),
                 ) {
-                    Text("Save", fontWeight = FontWeight.Black)
+                    Text(if (isMandatorySetup) "Enter Table" else "Save", fontWeight = FontWeight.Black)
                 }
             }
         }
@@ -873,6 +1064,8 @@ fun RulesModal(onDismiss: () -> Unit) {
 fun PrivateLobbyModal(
     room: PrivateRoomState,
     localPlayerName: String,
+    localAvatarIndex: Int = 0,
+    localAvatarBase64: String? = null,
     onUpdateRoom: ((PrivateRoomState) -> PrivateRoomState) -> Unit,
     onCreateOnlineRoom: () -> Unit,
     onJoinOnlineRoom: (String) -> Unit,
@@ -1489,6 +1682,11 @@ fun PrivateLobbyModal(
                     }
 
                     val online = room.peerPresence[seat]
+                    val seatAvatarB64 = if (seat == room.localSeat) {
+                        room.joinedAvatarBase64[seat] ?: localAvatarBase64
+                    } else {
+                        room.joinedAvatarBase64[seat]
+                    }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
@@ -1500,7 +1698,7 @@ fun PrivateLobbyModal(
                                 color = if (seat == room.localSeat && room.isConnected) DakColors.GoldBright else Color.White.copy(alpha = 0.1f),
                                 shape = RoundedCornerShape(10.dp),
                             )
-                            .padding(vertical = 6.dp, horizontal = 4.dp),
+                            .padding(vertical = 5.dp, horizontal = 4.dp),
                     ) {
                         Text(
                             text = if (seat.team == TeamId.X) room.teamXName.ifBlank { "Team X" } else room.teamYName.ifBlank { "Team Y" },
@@ -1510,6 +1708,15 @@ fun PrivateLobbyModal(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (isOccupiedOrBot) {
+                            AvatarPortrait(
+                                seat = seat,
+                                avatarIndex = if (seat == room.localSeat) localAvatarIndex else 0,
+                                avatarBase64 = seatAvatarB64,
+                                isActiveTurn = seat == room.localSeat && room.isConnected,
+                                size = 22.dp,
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),

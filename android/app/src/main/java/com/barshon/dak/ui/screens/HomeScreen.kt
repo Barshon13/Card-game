@@ -1,6 +1,15 @@
 package com.barshon.dak.ui.screens
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +40,8 @@ import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +50,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -55,18 +67,22 @@ import com.barshon.dak.ui.components.drawSuitPath
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
 import com.barshon.dak.ui.theme.dakPressScale
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Luxury Home Screen with:
  * - Top-left Profile Avatar + DataStore saved score pill (`tnum`)
  * - Top-right `i` (Rules) & `⚙` (Settings) circular buttons
- * - Crisp vector 4-suit crest + Golden DAK emblem + strictly 2 mode cards (`PRIVATE` & `OFFLINE`)
+ * - Warm animated Returning Player Greeting Banner (`Welcome back, [Username]!`) with circular photo + golden shimmer
+ * - Crisp vector 4-suit crest + Golden DAK emblem + staggered spring entrance on 2 mode cards (`PRIVATE` & `OFFLINE`)
  * - Safe display-cutout insets & optional remote sponsor banner
  */
 @Composable
 fun HomeScreen(
     playerName: String,
     avatarIndex: Int,
+    localAvatarBase64: String? = null,
     savedScore: Int,
     remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
     remoteAdBitmap: Bitmap? = null,
@@ -78,6 +94,45 @@ fun HomeScreen(
 ) {
     val profileInteraction = remember { MutableInteractionSource() }
     val showHomeAd = remoteAd.isDisplayable && remoteAd.showOnHome
+
+    // Staggered spring entrance animations for greeting banner and mode cards
+    val bannerAnim = remember { Animatable(0f) }
+    val card1Anim = remember { Animatable(0f) }
+    val card2Anim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        launch {
+            delay(30L)
+            bannerAnim.animateTo(
+                1f,
+                spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+            )
+        }
+        launch {
+            delay(100L)
+            card1Anim.animateTo(
+                1f,
+                spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+            )
+        }
+        launch {
+            delay(175L)
+            card2Anim.animateTo(
+                1f,
+                spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+            )
+        }
+    }
+
+    val shimmerTransition = rememberInfiniteTransition(label = "welcome_shimmer")
+    val shimmerOffset by shimmerTransition.animateFloat(
+        initialValue = -0.4f,
+        targetValue = 1.4f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "welcome_shimmer_x",
+    )
 
     Box(
         modifier = Modifier
@@ -108,11 +163,11 @@ fun HomeScreen(
             val isCompactHeight = maxHeight < 340.dp
             val cardWidth = ((maxWidth - 72.dp) / 2f).coerceIn(148.dp, 202.dp)
             val cardHeight = if (showHomeAd || isCompactHeight) {
-                (maxHeight * 0.31f).coerceIn(96.dp, 118.dp)
+                (maxHeight * 0.29f).coerceIn(92.dp, 114.dp)
             } else {
-                (maxHeight * 0.36f).coerceIn(106.dp, 128.dp)
+                (maxHeight * 0.34f).coerceIn(104.dp, 124.dp)
             }
-            val titleFontSize = if (isCompactHeight || showHomeAd) 36.sp else 44.sp
+            val titleFontSize = if (isCompactHeight || showHomeAd) 34.sp else 42.sp
 
             // Top-Left: Profile Avatar + Score (persisted via DataStore)
             Row(
@@ -121,7 +176,7 @@ fun HomeScreen(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(start = 16.dp, top = 10.dp)
-                    .dakPressScale(profileInteraction)
+                    .dakPressScale(profileInteraction, pressedScale = 0.96f)
                     .clip(RoundedCornerShape(50))
                     .background(DakColors.PanelDarkAlpha)
                     .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.65f), RoundedCornerShape(50))
@@ -135,6 +190,7 @@ fun HomeScreen(
                 AvatarPortrait(
                     seat = SeatId.SOUTH,
                     avatarIndex = avatarIndex,
+                    avatarBase64 = localAvatarBase64,
                     size = 32.dp,
                 )
                 Column {
@@ -181,19 +237,74 @@ fun HomeScreen(
                 )
             }
 
-            // Center Content: Vector 4-Suit Crest + Golden DAK Wordmark + Strictly 2 Mode Cards
+            // Center Content: Animated Welcome Back Banner + Vector 4-Suit Crest + Golden DAK Wordmark + Staggered Mode Cards
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(bottom = if (showHomeAd) 48.dp else 0.dp),
+                    .padding(bottom = if (showHomeAd) 44.dp else 0.dp),
             ) {
+                if (playerName.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .graphicsLayer {
+                                val p = bannerAnim.value
+                                alpha = p.coerceIn(0f, 1f)
+                                translationY = (1f - p) * -14.dp.toPx()
+                            }
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                Brush.horizontalGradient(
+                                    colorStops = arrayOf(
+                                        0f to Color(0xCC062114),
+                                        shimmerOffset.coerceIn(0.05f, 0.90f) to Color(0xCC13472B),
+                                        (shimmerOffset + 0.14f).coerceIn(0.10f, 0.98f) to Color(0xCC062114),
+                                        1f to Color(0xCC062114),
+                                    )
+                                )
+                            )
+                            .border(
+                                width = 1.dp,
+                                brush = Brush.horizontalGradient(
+                                    colorStops = arrayOf(
+                                        0f to DakColors.GoldWarm.copy(alpha = 0.45f),
+                                        shimmerOffset.coerceIn(0.05f, 0.90f) to DakColors.GoldBright.copy(alpha = 0.95f),
+                                        (shimmerOffset + 0.18f).coerceIn(0.12f, 0.98f) to DakColors.GoldWarm.copy(alpha = 0.45f),
+                                        1f to DakColors.GoldWarm.copy(alpha = 0.45f),
+                                    )
+                                ),
+                                shape = RoundedCornerShape(50),
+                            )
+                            .padding(start = 4.dp, end = 12.dp, top = 2.dp, bottom = 2.dp),
+                    ) {
+                        AvatarPortrait(
+                            seat = SeatId.SOUTH,
+                            avatarIndex = avatarIndex,
+                            avatarBase64 = localAvatarBase64,
+                            isActiveTurn = true,
+                            size = 20.dp,
+                        )
+                        Text(
+                            text = "Welcome back, $playerName!",
+                            color = DakColors.GoldSoft,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 220.dp),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(if (isCompactHeight || showHomeAd) 4.dp else 7.dp))
+                }
+
                 // Crisp Compose Vector 4-Suit Crest (Spade, Heart, Club, Diamond)
                 Canvas(
                     modifier = Modifier
                         .width(96.dp)
-                        .height(18.dp),
+                        .height(16.dp),
                 ) {
                     val suits = listOf(Suit.SPADES, Suit.HEARTS, Suit.CLUBS, Suit.DIAMONDS)
                     val step = size.width / 4f
@@ -202,7 +313,7 @@ fun HomeScreen(
                         drawSuitPath(
                             suit = suit,
                             center = Offset(step * i + step / 2f, size.height / 2f),
-                            radius = 6.5.dp.toPx(),
+                            radius = 6.dp.toPx(),
                             color = tint,
                         )
                     }
@@ -217,50 +328,72 @@ fun HomeScreen(
                     letterSpacing = 8.sp,
                     maxLines = 1,
                 )
-                Spacer(modifier = Modifier.height(if (showHomeAd || isCompactHeight) 12.dp else 18.dp))
+                Spacer(modifier = Modifier.height(if (showHomeAd || isCompactHeight) 10.dp else 14.dp))
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ModeSelectCard(
-                        title = "PRIVATE",
-                        subtitle = "Play with Friends",
-                        icon = Icons.Rounded.Groups,
-                        cardWidth = cardWidth,
-                        cardHeight = cardHeight,
-                        accentBrush = Brush.verticalGradient(
-                            listOf(Color(0xFF1E3A8A), Color(0xFF0E1E4F))
-                        ),
-                        sheenBrush = Brush.linearGradient(
-                            listOf(
-                                Color(0xFF93C5FD).copy(alpha = 0.85f),
-                                Color(0xFF3B82F6).copy(alpha = 0.45f),
-                                Color(0xFF93C5FD).copy(alpha = 0.75f),
-                            )
-                        ),
-                        iconRingColor = Color(0xFF93C5FD),
-                        onClick = onSelectPrivate,
-                    )
-                    ModeSelectCard(
-                        title = "OFFLINE",
-                        subtitle = "Solo vs Smart Bots",
-                        icon = Icons.Rounded.SmartToy,
-                        cardWidth = cardWidth,
-                        cardHeight = cardHeight,
-                        accentBrush = Brush.verticalGradient(
-                            listOf(Color(0xFF146B43), Color(0xFF07311D))
-                        ),
-                        sheenBrush = Brush.linearGradient(
-                            listOf(
-                                DakColors.GoldSoft.copy(alpha = 0.90f),
-                                DakColors.GoldWarm.copy(alpha = 0.48f),
-                                DakColors.GoldBright.copy(alpha = 0.85f),
-                            )
-                        ),
-                        iconRingColor = DakColors.GoldBright,
-                        onClick = onSelectOffline,
-                    )
+                    Box(
+                        modifier = Modifier.graphicsLayer {
+                            val p = card1Anim.value
+                            alpha = p.coerceIn(0f, 1f)
+                            translationY = (1f - p) * 22.dp.toPx()
+                            val s = 0.92f + 0.08f * p
+                            scaleX = s
+                            scaleY = s
+                        }
+                    ) {
+                        ModeSelectCard(
+                            title = "PRIVATE",
+                            subtitle = "Play with Friends",
+                            icon = Icons.Rounded.Groups,
+                            cardWidth = cardWidth,
+                            cardHeight = cardHeight,
+                            accentBrush = Brush.verticalGradient(
+                                listOf(Color(0xFF1E3A8A), Color(0xFF0E1E4F))
+                            ),
+                            sheenBrush = Brush.linearGradient(
+                                listOf(
+                                    Color(0xFF93C5FD).copy(alpha = 0.85f),
+                                    Color(0xFF3B82F6).copy(alpha = 0.45f),
+                                    Color(0xFF93C5FD).copy(alpha = 0.75f),
+                                )
+                            ),
+                            iconRingColor = Color(0xFF93C5FD),
+                            onClick = onSelectPrivate,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier.graphicsLayer {
+                            val p = card2Anim.value
+                            alpha = p.coerceIn(0f, 1f)
+                            translationY = (1f - p) * 22.dp.toPx()
+                            val s = 0.92f + 0.08f * p
+                            scaleX = s
+                            scaleY = s
+                        }
+                    ) {
+                        ModeSelectCard(
+                            title = "OFFLINE",
+                            subtitle = "Solo vs Smart Bots",
+                            icon = Icons.Rounded.SmartToy,
+                            cardWidth = cardWidth,
+                            cardHeight = cardHeight,
+                            accentBrush = Brush.verticalGradient(
+                                listOf(Color(0xFF146B43), Color(0xFF07311D))
+                            ),
+                            sheenBrush = Brush.linearGradient(
+                                listOf(
+                                    DakColors.GoldSoft.copy(alpha = 0.90f),
+                                    DakColors.GoldWarm.copy(alpha = 0.48f),
+                                    DakColors.GoldBright.copy(alpha = 0.85f),
+                                )
+                            ),
+                            iconRingColor = DakColors.GoldBright,
+                            onClick = onSelectOffline,
+                        )
+                    }
                 }
             }
 
@@ -288,7 +421,7 @@ fun HudCircleButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .dakPressScale(interactionSource)
+            .dakPressScale(interactionSource, pressedScale = 0.96f)
             .size(36.dp)
             .shadow(6.dp, CircleShape)
             .clip(CircleShape)
@@ -326,7 +459,7 @@ private fun ModeSelectCard(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .dakPressScale(interactionSource)
+            .dakPressScale(interactionSource, pressedScale = 0.96f)
             .width(cardWidth)
             .height(cardHeight)
             .shadow(14.dp, RoundedCornerShape(22.dp))

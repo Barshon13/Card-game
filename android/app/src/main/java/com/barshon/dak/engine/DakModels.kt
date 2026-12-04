@@ -252,6 +252,7 @@ data class PrivateRoomState(
         SeatId.NORTH to true,
         SeatId.EAST to true,
     ),
+    val joinedAvatarBase64: Map<SeatId, String> = emptyMap(),
 )
 
 @Immutable
@@ -274,6 +275,8 @@ data class DakUiState(
         TeamId.Y to "Team Y",
     ),
     val avatarIndex: Int = 0,
+    val localAvatarBase64: String? = null,
+    val seatAvatarBase64: Map<SeatId, String> = emptyMap(),
     val matchTargetScore: Int = 50,
     val soundEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,

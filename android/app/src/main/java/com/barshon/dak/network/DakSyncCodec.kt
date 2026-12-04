@@ -28,7 +28,11 @@ import org.json.JSONObject
 object DakSyncCodec {
 
     sealed class ClientPacket {
-        data class JoinHello(val playerId: String, val playerName: String) : ClientPacket()
+        data class JoinHello(
+            val playerId: String,
+            val playerName: String,
+            val avatarBase64: String? = null,
+        ) : ClientPacket()
         data class Bid(val seat: SeatId, val amount: Int) : ClientPacket()
         data class Pass(val seat: SeatId) : ClientPacket()
         data class HideTrump(val seat: SeatId, val cardId: String) : ClientPacket()
@@ -49,6 +53,9 @@ object DakSyncCodec {
                 obj.put("playerId", packet.playerId)
                 obj.put("playerName", packet.playerName)
                 obj.put("username", packet.playerName)
+                if (!packet.avatarBase64.isNullOrBlank()) {
+                    obj.put("avatarBase64", packet.avatarBase64)
+                }
             }
             is ClientPacket.Bid -> {
                 obj.put("type", "BID")
@@ -100,6 +107,7 @@ object DakSyncCodec {
             "JOIN_HELLO", "JOIN" -> ClientPacket.JoinHello(
                 playerId = obj.optString("playerId").ifBlank { "peer_${obj.optString("username", "friend")}" },
                 playerName = obj.optString("playerName").ifBlank { obj.optString("username", "Friend") },
+                avatarBase64 = obj.optString("avatarBase64").takeIf { it.isNotBlank() && it != "null" },
             )
             "BID" -> ClientPacket.Bid(
                 seat = SeatId.valueOf(obj.getString("seat")),
@@ -131,6 +139,7 @@ object DakSyncCodec {
         val joinedSeats: Map<SeatId, String>,
         val presence: Map<SeatId, Boolean>,
         val assignedSeatsByPlayerId: Map<String, SeatId>,
+        val seatAvatars: Map<SeatId, String> = emptyMap(),
     )
 
     fun encodeLobbySync(payload: LobbySyncPayload): String {
@@ -148,6 +157,13 @@ object DakSyncCodec {
         val assignedObj = JSONObject()
         payload.assignedSeatsByPlayerId.forEach { (pid, seat) -> assignedObj.put(pid, seat.name) }
         obj.put("assignedSeats", assignedObj)
+        if (payload.seatAvatars.isNotEmpty()) {
+            val avatarsObj = JSONObject()
+            payload.seatAvatars.forEach { (seat, b64) ->
+                if (b64.isNotBlank()) avatarsObj.put(seat.name, b64)
+            }
+            obj.put("seatAvatars", avatarsObj)
+        }
         return obj.toString()
     }
 
@@ -177,7 +193,15 @@ object DakSyncCodec {
                 runCatching { SeatId.valueOf(aObj.getString(pid)) }.getOrNull()?.let { assigned[pid] = it }
             }
         }
-        LobbySyncPayload(format, teamX, teamY, joined, presence, assigned)
+        val avatars = mutableMapOf<SeatId, String>()
+        obj.optJSONObject("seatAvatars")?.let { avObj ->
+            for (seat in SeatId.entries) {
+                avObj.optString(seat.name).takeIf { it.isNotBlank() && it != "null" }?.let {
+                    avatars[seat] = it
+                }
+            }
+        }
+        LobbySyncPayload(format, teamX, teamY, joined, presence, assigned, avatars)
     }.getOrNull()
 
     fun encodeDeckList(cards: List<Card>): String = JSONArray().apply {
@@ -262,6 +286,14 @@ object DakSyncCodec {
             val teamsObj = JSONObject()
             state.teamNames.forEach { (team, name) -> teamsObj.put(team.name, name) }
             obj.put("teamNames", teamsObj)
+
+            if (state.seatAvatarBase64.isNotEmpty()) {
+                val avatarsObj = JSONObject()
+                state.seatAvatarBase64.forEach { (seat, b64) ->
+                    if (b64.isNotBlank()) avatarsObj.put(seat.name, b64)
+                }
+                obj.put("seatAvatarBase64", avatarsObj)
+            }
         }
 
         val countsObj = JSONObject()
@@ -443,6 +475,19 @@ object DakSyncCodec {
             )
         } else {
             current.teamNames
+        }
+        val avatarsObj = obj.optJSONObject("seatAvatarBase64")
+        val syncedAvatars = if (avatarsObj != null) {
+            mutableMapOf<SeatId, String>().apply {
+                for (seat in SeatId.entries) {
+                    avatarsObj.optString(seat.name).takeIf { it.isNotBlank() && it != "null" }?.let {
+                        put(seat, it)
+                    }
+                }
+                current.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { put(localSeat, it) }
+            }
+        } else {
+            current.seatAvatarBase64
         }
 
         val orderArr = obj.optJSONArray("biddingOrder")
@@ -642,6 +687,7 @@ object DakSyncCodec {
             dealerSeat = SeatId.valueOf(obj.getString("dealerSeat")),
             playerNames = names,
             teamNames = teams,
+            seatAvatarBase64 = syncedAvatars,
             biddingOrder = order,
             currentBidderIndex = obj.optInt("currentBidderIndex", 0),
             bids = bidsMap,

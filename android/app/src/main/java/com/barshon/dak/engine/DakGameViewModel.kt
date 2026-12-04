@@ -8,6 +8,7 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.barshon.dak.audio.SoundHapticsManager
+import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.data.DakPreferencesRepository
 import com.barshon.dak.network.DakSyncCodec
 import com.barshon.dak.network.NearbyBluetoothManager
@@ -83,8 +84,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             onStateReceived = { publicJson -> handleRemotePublicState(publicJson) },
             onPrivateHandReceived = { handJson -> handleRemotePrivateHand(handJson) },
             onPacketReceived = { packetJson -> handleIncomingPacket(packetJson) },
-            onLobbyPlayersChanged = { players, presence, teamX, teamY, format ->
-                handleOnlineLobbySync(players, presence, teamX, teamY, format)
+            onLobbyPlayersChanged = { players, presence, avatars, teamX, teamY, format ->
+                handleOnlineLobbySync(players, presence, avatars, teamX, teamY, format)
             },
             onQuickChatReceived = { chatId, seat, text ->
                 if (!ignoredQuickChatIds.remove(chatId)) {
@@ -152,8 +153,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     }
                     broadcastPeerLobbySync()
                 } else {
-                    // Client connected to Host -> announce our playerId & real saved username
                     val myName = _uiState.value.localPlayerName.ifBlank { "Friend" }
+                    val myAvatarB64 = _uiState.value.localAvatarBase64
                     _uiState.update { curr ->
                         curr.copy(
                             matchMode = MatchMode.PRIVATE,
@@ -168,7 +169,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                     val helloJson = DakSyncCodec.encodeClientPacket(
-                        DakSyncCodec.ClientPacket.JoinHello(localPlayerId, myName)
+                        DakSyncCodec.ClientPacket.JoinHello(localPlayerId, myName, myAvatarB64)
                     )
                     nearbyBluetoothManager.broadcastJson(helloJson)
                 }
@@ -242,6 +243,27 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             _remoteSponsorAd.value = ad
             if (ad.isDisplayable && ad.imageUrl.isNotBlank()) {
                 _remoteSponsorAdBitmap.value = RemoteAdsManager.fetchAdImageBitmap(ad.imageUrl)
+            }
+        }
+
+        // Load local custom profile photo thumbnail on IO if present
+        viewModelScope.launch(Dispatchers.IO) {
+            val loadedB64 = AvatarStorage.loadLocalAvatarBase64(application)
+            if (!loadedB64.isNullOrBlank()) {
+                _uiState.update { curr ->
+                    val mySeat = if (curr.matchMode == MatchMode.PRIVATE && curr.privateRoom.isConnected && !curr.privateRoom.isHost) {
+                        curr.localSeat
+                    } else {
+                        SeatId.SOUTH
+                    }
+                    curr.copy(
+                        localAvatarBase64 = loadedB64,
+                        seatAvatarBase64 = curr.seatAvatarBase64 + (mySeat to loadedB64),
+                        privateRoom = curr.privateRoom.copy(
+                            joinedAvatarBase64 = curr.privateRoom.joinedAvatarBase64 + (mySeat to loadedB64),
+                        ),
+                    )
+                }
             }
         }
 
@@ -386,47 +408,76 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun updateProfile(name: String, avatarIndex: Int) {
+    fun updateProfile(
+        name: String,
+        avatarIndex: Int,
+        customAvatarBitmap: Bitmap? = null,
+        removeCustomPhoto: Boolean = false,
+    ) {
         val cleanName = name.trim().take(32)
         if (cleanName.isEmpty()) return
         sfx.haptic(12)
-        _uiState.update { curr ->
-            val mySeat = if (curr.matchMode == MatchMode.PRIVATE && curr.privateRoom.isConnected && !curr.privateRoom.isHost) {
-                curr.localSeat
-            } else {
-                SeatId.SOUTH
-            }
-            val updatedNames = curr.playerNames.toMutableMap().apply {
-                this[mySeat] = cleanName
-            }
-            val updatedJoined = curr.privateRoom.joinedSeats.toMutableMap().apply {
-                this[mySeat] = cleanName
-            }
-            curr.copy(
-                localPlayerName = cleanName,
-                avatarIndex = avatarIndex.coerceIn(0, 5),
-                playerNames = updatedNames,
-                privateRoom = curr.privateRoom.copy(joinedSeats = updatedJoined),
-            )
-        }
         viewModelScope.launch {
-            prefsRepo.saveProfile(cleanName, avatarIndex)
-        }
-
-        // Propagate updated username live if connected to a room
-        val room = _uiState.value.privateRoom
-        if (room.isConnected) {
-            when (room.channel) {
-                PrivateChannel.ONLINE_ROOM -> {
-                    if (room.roomCode.length == 4) {
-                        onlineRoomManager.updatePlayerName(room.roomCode, localPlayerId, cleanName)
+            val app = getApplication<Application>()
+            val newAvatarBase64: String? = withContext(Dispatchers.IO) {
+                when {
+                    customAvatarBitmap != null -> AvatarStorage.saveCustomAvatarBitmap(app, customAvatarBitmap)
+                    removeCustomPhoto -> {
+                        AvatarStorage.deleteCustomAvatar(app)
+                        null
                     }
+                    else -> _uiState.value.localAvatarBase64
                 }
-                PrivateChannel.BLUETOOTH_NEARBY -> {
-                    if (room.isHost) {
-                        broadcastPeerLobbySync()
-                    } else {
-                        sendClientPacket(DakSyncCodec.ClientPacket.JoinHello(localPlayerId, cleanName))
+            }
+
+            _uiState.update { curr ->
+                val mySeat = if (curr.matchMode == MatchMode.PRIVATE && curr.privateRoom.isConnected && !curr.privateRoom.isHost) {
+                    curr.localSeat
+                } else {
+                    SeatId.SOUTH
+                }
+                val updatedNames = curr.playerNames.toMutableMap().apply {
+                    this[mySeat] = cleanName
+                }
+                val updatedJoined = curr.privateRoom.joinedSeats.toMutableMap().apply {
+                    this[mySeat] = cleanName
+                }
+                val updatedSeatAvatars = curr.seatAvatarBase64.toMutableMap().apply {
+                    if (newAvatarBase64 != null) put(mySeat, newAvatarBase64) else remove(mySeat)
+                }
+                val updatedJoinedAvatars = curr.privateRoom.joinedAvatarBase64.toMutableMap().apply {
+                    if (newAvatarBase64 != null) put(mySeat, newAvatarBase64) else remove(mySeat)
+                }
+                curr.copy(
+                    localPlayerName = cleanName,
+                    avatarIndex = avatarIndex.coerceIn(0, 5),
+                    localAvatarBase64 = newAvatarBase64,
+                    seatAvatarBase64 = updatedSeatAvatars,
+                    playerNames = updatedNames,
+                    privateRoom = curr.privateRoom.copy(
+                        joinedSeats = updatedJoined,
+                        joinedAvatarBase64 = updatedJoinedAvatars,
+                    ),
+                )
+            }
+
+            prefsRepo.saveProfile(cleanName, avatarIndex)
+
+            // Propagate updated username & custom photo live if connected to a room
+            val room = _uiState.value.privateRoom
+            if (room.isConnected) {
+                when (room.channel) {
+                    PrivateChannel.ONLINE_ROOM -> {
+                        if (room.roomCode.length == 4) {
+                            onlineRoomManager.updatePlayerProfile(room.roomCode, localPlayerId, cleanName, newAvatarBase64)
+                        }
+                    }
+                    PrivateChannel.BLUETOOTH_NEARBY -> {
+                        if (room.isHost) {
+                            broadcastPeerLobbySync()
+                        } else {
+                            sendClientPacket(DakSyncCodec.ClientPacket.JoinHello(localPlayerId, cleanName, newAvatarBase64))
+                        }
                     }
                 }
             }
@@ -565,6 +616,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         onlineRoomManager.createRoom(
             hostId = localPlayerId,
             hostName = hostName,
+            avatarBase64 = curr.localAvatarBase64,
             format = room.format,
             teamXName = room.teamXName,
             teamYName = room.teamYName,
@@ -588,11 +640,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val seats = buildInitialHostSeats(hostName, room.format, emptyMap())
                 val presence = seats.keys.associateWith { true }
                 _uiState.update { state ->
+                    val hostAvatars = state.localAvatarBase64?.takeIf { it.isNotBlank() }
+                        ?.let { mapOf(SeatId.SOUTH to it) } ?: emptyMap()
                     state.copy(
                         localSeat = SeatId.SOUTH,
                         playerNames = state.playerNames.toMutableMap().apply {
                             putAll(seats)
                         },
+                        seatAvatarBase64 = hostAvatars,
                         peerOnlineStatus = presence,
                         privateRoom = state.privateRoom.copy(
                             isHost = true,
@@ -602,6 +657,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             localSeat = SeatId.SOUTH,
                             joinedSeats = seats,
                             peerPresence = presence,
+                            joinedAvatarBase64 = hostAvatars,
                             statusMessage = "Room #$code live — share with friends!",
                             errorMessage = null,
                         )
@@ -618,7 +674,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         sfx.haptic(14)
         disconnectPrivateRoom(keepInputs = true)
         val cleanCode = codeInput.trim()
-        val playerName = _uiState.value.localPlayerName.ifBlank { "Friend" }
+        val currSnapshot = _uiState.value
+        val playerName = currSnapshot.localPlayerName.ifBlank { "Friend" }
+        val localAvatarB64 = currSnapshot.localAvatarBase64
 
         _uiState.update {
             it.copy(
@@ -638,6 +696,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             code = cleanCode,
             playerId = localPlayerId,
             playerName = playerName,
+            avatarBase64 = localAvatarB64,
             onJoined = { assignedSeat ->
                 prefsRepo.saveActiveOnlineSessionSync(
                     roomCode = cleanCode,
@@ -658,10 +717,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { state ->
                     val updatedJoined = state.privateRoom.joinedSeats + (assignedSeat to playerName)
                     val updatedNames = state.playerNames + (assignedSeat to playerName)
+                    val myAvatarMap = state.localAvatarBase64?.takeIf { it.isNotBlank() }
+                        ?.let { state.privateRoom.joinedAvatarBase64 + (assignedSeat to it) }
+                        ?: state.privateRoom.joinedAvatarBase64
                     state.copy(
                         matchMode = MatchMode.PRIVATE,
                         localSeat = assignedSeat,
                         playerNames = updatedNames,
+                        seatAvatarBase64 = state.localAvatarBase64?.takeIf { it.isNotBlank() }
+                            ?.let { state.seatAvatarBase64 + (assignedSeat to it) } ?: state.seatAvatarBase64,
                         privateRoom = state.privateRoom.copy(
                             isHost = false,
                             isConnected = true,
@@ -669,6 +733,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             roomCode = cleanCode,
                             localSeat = assignedSeat,
                             joinedSeats = updatedJoined,
+                            joinedAvatarBase64 = myAvatarMap,
                             statusMessage = "Joined Room #$cleanCode as $playerName (Seat: ${assignedSeat.name})...",
                             errorMessage = null,
                         )
@@ -714,11 +779,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val seats = buildInitialHostSeats(hostName, format, emptyMap())
             val presence = seats.keys.associateWith { true }
             _uiState.update { state ->
+                val hostAvatars = state.localAvatarBase64?.takeIf { it.isNotBlank() }
+                    ?.let { mapOf(SeatId.SOUTH to it) } ?: emptyMap()
                 state.copy(
                     localSeat = SeatId.SOUTH,
                     playerNames = state.playerNames.toMutableMap().apply {
                         putAll(seats)
                     },
+                    seatAvatarBase64 = hostAvatars,
                     peerOnlineStatus = presence,
                     privateRoom = state.privateRoom.copy(
                         isHost = true,
@@ -729,6 +797,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         localSeat = SeatId.SOUTH,
                         joinedSeats = seats,
                         peerPresence = presence,
+                        joinedAvatarBase64 = hostAvatars,
                         statusMessage = "Nearby Radar active • Waiting for friends (0/3)",
                         errorMessage = null,
                     )
@@ -820,6 +889,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { curr ->
             val hostName = curr.localPlayerName.trim()
             val room = curr.privateRoom
+            val localAvatarOnly = curr.localAvatarBase64?.takeIf { it.isNotBlank() }
+                ?.let { mapOf(SeatId.SOUTH to it) } ?: emptyMap()
             curr.copy(
                 localSeat = SeatId.SOUTH,
                 isWaitingForHostAck = false,
@@ -829,6 +900,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     SeatId.NORTH to "Bot",
                     SeatId.EAST to "Bot",
                 ),
+                seatAvatarBase64 = localAvatarOnly,
                 peerOnlineStatus = emptyMap(),
                 peerDisconnectDeadlinesMs = emptyMap(),
                 peerPingMs = emptyMap(),
@@ -847,6 +919,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     errorMessage = null,
                     joinedSeats = buildInitialHostSeats(hostName, room.format, emptyMap()),
                     peerPresence = mapOf(SeatId.SOUTH to true, SeatId.NORTH to true, SeatId.EAST to true),
+                    joinedAvatarBase64 = localAvatarOnly,
                 )
             )
         }
@@ -913,6 +986,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { curr ->
                 val hostName = curr.localPlayerName.trim()
                 val room = curr.privateRoom
+                val localAvatarOnly = curr.localAvatarBase64?.takeIf { it.isNotBlank() }
+                    ?.let { mapOf(SeatId.SOUTH to it) } ?: emptyMap()
                 curr.copy(
                     phase = GamePhase.TITLE,
                     matchMode = MatchMode.OFFLINE,
@@ -934,6 +1009,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     currentTrickPlays = emptyList(),
                     dealFlights = emptyList(),
                     selectedCardId = null,
+                    seatAvatarBase64 = localAvatarOnly,
                     peerOnlineStatus = emptyMap(),
                     peerDisconnectDeadlinesMs = emptyMap(),
                     peerPingMs = emptyMap(),
@@ -952,6 +1028,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         errorMessage = null,
                         joinedSeats = buildInitialHostSeats(hostName, room.format, emptyMap()),
                         peerPresence = mapOf(SeatId.SOUTH to true, SeatId.NORTH to true, SeatId.EAST to true),
+                        joinedAvatarBase64 = localAvatarOnly,
                     ),
                 )
             }
@@ -1004,7 +1081,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             code = session.roomCode,
             hostId = localPlayerId,
             hostName = playerName,
-        ) { stateJson, handsMap, format, teamX, teamY, players, presence ->
+            avatarBase64 = _uiState.value.localAvatarBase64,
+        ) { stateJson, handsMap, format, teamX, teamY, players, presence, avatars ->
             viewModelScope.launch(bgCodecDispatcher) {
                 remoteHumanSeats.clear()
                 players.keys.forEach { seat ->
@@ -1044,12 +1122,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val cleanedDeadlines = merged.peerDisconnectDeadlinesMs.filterKeys { seat ->
                     presence[seat] == false
                 }
+                val mergedAvatars = avatars.toMutableMap().apply {
+                    base.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { put(SeatId.SOUTH, it) }
+                }
                 val restoredState = merged.copy(
                     matchMode = MatchMode.PRIVATE,
                     localSeat = SeatId.SOUTH,
                     hands = restoredHands,
                     playerNames = syncedNames,
                     teamNames = mapOf(TeamId.X to teamX, TeamId.Y to teamY),
+                    seatAvatarBase64 = mergedAvatars,
                     peerOnlineStatus = presence,
                     peerDisconnectDeadlinesMs = cleanedDeadlines,
                     remoteHumanSeats = remoteHumanSeats.toSet(),
@@ -1066,6 +1148,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         teamYName = teamY,
                         joinedSeats = players,
                         peerPresence = presence,
+                        joinedAvatarBase64 = mergedAvatars,
                         connectedPeerCount = remoteHumanSeats.size,
                         statusMessage = "Rejoined Room #${session.roomCode}",
                         errorMessage = null,
@@ -1206,6 +1289,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun handleOnlineLobbySync(
         players: Map<SeatId, String>,
         presence: Map<SeatId, Boolean>,
+        avatars: Map<SeatId, String>,
         teamX: String,
         teamY: String,
         format: PrivateFormat,
@@ -1251,12 +1335,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val updatedDeadlines = curr.peerDisconnectDeadlinesMs.filterKeys { seat ->
                 presence[seat] == false
             }
+            val mergedAvatars = avatars.toMutableMap().apply {
+                curr.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { put(curr.localSeat, it) }
+            }
             curr.copy(
                 playerNames = syncedNames,
                 teamNames = mapOf(
                     TeamId.X to teamX.ifBlank { "Team X" },
                     TeamId.Y to teamY.ifBlank { "Team Y" },
                 ),
+                seatAvatarBase64 = mergedAvatars,
                 peerOnlineStatus = presence,
                 peerDisconnectDeadlinesMs = updatedDeadlines,
                 peerPingMs = updatedPings,
@@ -1267,6 +1355,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     teamYName = teamY,
                     joinedSeats = players,
                     peerPresence = presence,
+                    joinedAvatarBase64 = mergedAvatars,
                     connectedPeerCount = players.keys.count { seat ->
                         seat != SeatId.SOUTH &&
                             !(format == PrivateFormat.TWO_FRIENDS_TWO_BOTS && (seat == SeatId.NORTH || seat == SeatId.EAST))
@@ -1289,6 +1378,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     val syncedNames = SeatId.entries.associateWith { seat ->
                         payload.joinedSeats[seat]?.takeIf { it.isNotBlank() } ?: defaultBotNameForSeat(seat)
                     }
+                    val mergedAvatars = payload.seatAvatars.toMutableMap().apply {
+                        curr.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { put(assignedSeat, it) }
+                    }
                     curr.copy(
                         matchMode = MatchMode.PRIVATE,
                         localSeat = assignedSeat,
@@ -1297,6 +1389,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             TeamId.X to payload.teamXName.ifBlank { "Team X" },
                             TeamId.Y to payload.teamYName.ifBlank { "Team Y" },
                         ),
+                        seatAvatarBase64 = mergedAvatars,
                         peerOnlineStatus = payload.presence,
                         privateRoom = curr.privateRoom.copy(
                             format = payload.format,
@@ -1304,6 +1397,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             teamYName = payload.teamYName,
                             joinedSeats = payload.joinedSeats,
                             peerPresence = payload.presence,
+                            joinedAvatarBase64 = mergedAvatars,
                             localSeat = assignedSeat,
                             statusMessage = "Connected as ${payload.joinedSeats[assignedSeat] ?: curr.localPlayerName} (Seat: ${assignedSeat.name}). Waiting for Host...",
                             errorMessage = null,
@@ -1576,15 +1670,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         val updatedSeats = state.privateRoom.joinedSeats + (seatToAssign to cleanPeerName)
                         val updatedPresence = state.privateRoom.peerPresence + (seatToAssign to true)
                         val updatedNames = state.playerNames + (seatToAssign to cleanPeerName)
+                        val updatedAvatars = state.seatAvatarBase64.toMutableMap().apply {
+                            if (!packet.avatarBase64.isNullOrBlank()) put(seatToAssign, packet.avatarBase64)
+                            else remove(seatToAssign)
+                        }
+                        val updatedJoinedAvatars = state.privateRoom.joinedAvatarBase64.toMutableMap().apply {
+                            if (!packet.avatarBase64.isNullOrBlank()) put(seatToAssign, packet.avatarBase64)
+                            else remove(seatToAssign)
+                        }
                         val initialPing = if (seatToAssign in state.peerPingMs) state.peerPingMs else (state.peerPingMs + (seatToAssign to 65))
                         state.copy(
                             playerNames = updatedNames,
+                            seatAvatarBase64 = updatedAvatars,
                             peerOnlineStatus = updatedPresence,
                             peerPingMs = initialPing,
                             remoteHumanSeats = remoteHumanSeats.toSet(),
                             privateRoom = state.privateRoom.copy(
                                 joinedSeats = updatedSeats,
                                 peerPresence = updatedPresence,
+                                joinedAvatarBase64 = updatedJoinedAvatars,
                                 connectedPeerCount = remoteHumanSeats.size,
                                 statusMessage = "$cleanPeerName joined (${remoteHumanSeats.size} connected)",
                             )
@@ -1633,8 +1737,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun broadcastPeerLobbySync() {
-        val room = _uiState.value.privateRoom
+        val stateNow = _uiState.value
+        val room = stateNow.privateRoom
         if (!room.isHost || !room.isConnected) return
+        val avatars = room.joinedAvatarBase64.toMutableMap().apply {
+            stateNow.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { put(SeatId.SOUTH, it) }
+        }
         val payload = DakSyncCodec.LobbySyncPayload(
             format = room.format,
             teamXName = room.teamXName,
@@ -1642,6 +1750,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             joinedSeats = room.joinedSeats,
             presence = room.peerPresence,
             assignedSeatsByPlayerId = peerSeatByPlayerId.toMap(),
+            seatAvatars = avatars,
         )
         viewModelScope.launch(bgCodecDispatcher) {
             val encoded = DakSyncCodec.encodeLobbySync(payload)
@@ -1940,6 +2049,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             TeamId.X to room.teamXName.ifBlank { "Team X" },
             TeamId.Y to room.teamYName.ifBlank { "Team Y" },
         )
+        val mergedAvatars = room.joinedAvatarBase64.toMutableMap().apply {
+            curr.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { put(SeatId.SOUTH, it) }
+        }
+        _uiState.update { it.copy(seatAvatarBase64 = mergedAvatars) }
         startRound(
             roundNumber = 1,
             dealerSeat = SeatId.SOUTH,
