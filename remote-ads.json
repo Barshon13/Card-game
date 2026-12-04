@@ -5,5 +5,10 @@
   "imageUrl": "",
   "clickUrl": "",
   "showOnHome": true,
-  "showAfterMatch": true
+  "showAfterMatch": true,
+  "admobEnabled": true,
+  "showBannerOnHome": true,
+  "showInterstitialAfterMatch": true,
+  "bannerAdUnitId": "ca-app-pub-3940256099942544/6300978111",
+  "interstitialAdUnitId": "ca-app-pub-3940256099942544/1033173712"
 }
