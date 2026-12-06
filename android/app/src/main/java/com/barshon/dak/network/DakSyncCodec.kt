@@ -40,6 +40,20 @@ object DakSyncCodec {
         data class ShowTrump(val seat: SeatId) : ClientPacket()
         data class QuickChat(val seat: SeatId, val text: String) : ClientPacket()
         data class RematchVote(val seat: SeatId) : ClientPacket()
+        data class MoveSeat(val playerId: String, val fromSeat: SeatId, val toSeat: SeatId) : ClientPacket()
+        data class SwapRequest(
+            val requestId: String,
+            val fromPlayerId: String,
+            val fromPlayerName: String,
+            val fromSeat: SeatId,
+            val toSeat: SeatId,
+        ) : ClientPacket()
+        data class SwapResponse(
+            val requestId: String,
+            val fromSeat: SeatId,
+            val toSeat: SeatId,
+            val accepted: Boolean,
+        ) : ClientPacket()
     }
 
     fun encodeClientPacket(
@@ -96,6 +110,27 @@ object DakSyncCodec {
                 obj.put("type", "REMATCH_VOTE")
                 obj.put("seat", packet.seat.name)
             }
+            is ClientPacket.MoveSeat -> {
+                obj.put("type", "MOVE_SEAT")
+                obj.put("playerId", packet.playerId)
+                obj.put("fromSeat", packet.fromSeat.name)
+                obj.put("toSeat", packet.toSeat.name)
+            }
+            is ClientPacket.SwapRequest -> {
+                obj.put("type", "SWAP_REQUEST")
+                obj.put("requestId", packet.requestId)
+                obj.put("fromPlayerId", packet.fromPlayerId)
+                obj.put("fromPlayerName", packet.fromPlayerName)
+                obj.put("fromSeat", packet.fromSeat.name)
+                obj.put("toSeat", packet.toSeat.name)
+            }
+            is ClientPacket.SwapResponse -> {
+                obj.put("type", "SWAP_RESPONSE")
+                obj.put("requestId", packet.requestId)
+                obj.put("fromSeat", packet.fromSeat.name)
+                obj.put("toSeat", packet.toSeat.name)
+                obj.put("accepted", packet.accepted)
+            }
         }
         return obj.toString()
     }
@@ -136,6 +171,24 @@ object DakSyncCodec {
                 text = obj.getString("text"),
             )
             "REMATCH_VOTE" -> ClientPacket.RematchVote(seat = SeatId.valueOf(obj.getString("seat")))
+            "MOVE_SEAT" -> ClientPacket.MoveSeat(
+                playerId = obj.getString("playerId"),
+                fromSeat = SeatId.valueOf(obj.getString("fromSeat")),
+                toSeat = SeatId.valueOf(obj.getString("toSeat")),
+            )
+            "SWAP_REQUEST" -> ClientPacket.SwapRequest(
+                requestId = obj.getString("requestId"),
+                fromPlayerId = obj.getString("fromPlayerId"),
+                fromPlayerName = obj.getString("fromPlayerName"),
+                fromSeat = SeatId.valueOf(obj.getString("fromSeat")),
+                toSeat = SeatId.valueOf(obj.getString("toSeat")),
+            )
+            "SWAP_RESPONSE" -> ClientPacket.SwapResponse(
+                requestId = obj.getString("requestId"),
+                fromSeat = SeatId.valueOf(obj.getString("fromSeat")),
+                toSeat = SeatId.valueOf(obj.getString("toSeat")),
+                accepted = obj.getBoolean("accepted"),
+            )
             else -> null
         }
     }.getOrNull()
@@ -171,6 +224,9 @@ object DakSyncCodec {
         val presence: Map<SeatId, Boolean>,
         val assignedSeatsByPlayerId: Map<String, SeatId>,
         val seatAvatars: Map<SeatId, String> = emptyMap(),
+        val botSeats: Set<SeatId> = emptySet(),
+        val hostSeat: SeatId = SeatId.SOUTH,
+        val hostId: String = "",
     )
 
     fun encodeLobbySync(payload: LobbySyncPayload): String {
@@ -179,6 +235,8 @@ object DakSyncCodec {
         obj.put("format", payload.format.name)
         obj.put("teamXName", payload.teamXName)
         obj.put("teamYName", payload.teamYName)
+        obj.put("hostSeat", payload.hostSeat.name)
+        if (payload.hostId.isNotBlank()) obj.put("hostId", payload.hostId)
         val seatsObj = JSONObject()
         payload.joinedSeats.forEach { (seat, name) -> seatsObj.put(seat.name, name) }
         obj.put("joinedSeats", seatsObj)
@@ -188,6 +246,11 @@ object DakSyncCodec {
         val assignedObj = JSONObject()
         payload.assignedSeatsByPlayerId.forEach { (pid, seat) -> assignedObj.put(pid, seat.name) }
         obj.put("assignedSeats", assignedObj)
+        if (payload.botSeats.isNotEmpty()) {
+            val botsArr = JSONArray()
+            payload.botSeats.forEach { botsArr.put(it.name) }
+            obj.put("botSeats", botsArr)
+        }
         if (payload.seatAvatars.isNotEmpty()) {
             val avatarsObj = JSONObject()
             payload.seatAvatars.forEach { (seat, b64) ->
@@ -204,6 +267,9 @@ object DakSyncCodec {
         val format = com.barshon.dak.engine.PrivateFormat.valueOf(obj.getString("format"))
         val teamX = obj.optString("teamXName", "Team X")
         val teamY = obj.optString("teamYName", "Team Y")
+        val hostSeat = obj.optString("hostSeat").takeIf { it.isNotBlank() && it != "null" }
+            ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() } ?: SeatId.SOUTH
+        val hostId = obj.optString("hostId", "")
         val joined = mutableMapOf<SeatId, String>()
         obj.optJSONObject("joinedSeats")?.let { sObj ->
             for (seat in SeatId.entries) {
@@ -224,6 +290,12 @@ object DakSyncCodec {
                 runCatching { SeatId.valueOf(aObj.getString(pid)) }.getOrNull()?.let { assigned[pid] = it }
             }
         }
+        val botSeats = mutableSetOf<SeatId>()
+        obj.optJSONArray("botSeats")?.let { bArr ->
+            for (i in 0 until bArr.length()) {
+                runCatching { SeatId.valueOf(bArr.getString(i)) }.getOrNull()?.let { botSeats.add(it) }
+            }
+        }
         val avatars = mutableMapOf<SeatId, String>()
         obj.optJSONObject("seatAvatars")?.let { avObj ->
             for (seat in SeatId.entries) {
@@ -232,7 +304,7 @@ object DakSyncCodec {
                 }
             }
         }
-        LobbySyncPayload(format, teamX, teamY, joined, presence, assigned, avatars)
+        LobbySyncPayload(format, teamX, teamY, joined, presence, assigned, avatars, botSeats, hostSeat, hostId)
     }.getOrNull()
 
     fun encodeDeckList(cards: List<Card>): String = JSONArray().apply {
@@ -265,6 +337,10 @@ object DakSyncCodec {
         obj.optLong("stateSeq", obj.optLong("stateVersion", 0L))
     }.getOrDefault(0L)
 
+    fun extractMoveSeq(json: String): Long = runCatching {
+        JSONObject(json).optLong("moveSeq", 0L)
+    }.getOrDefault(0L)
+
     /**
      * Ultra-lightweight (<600B during gameplay) sanitized public game state:
      * - NEVER includes `avatarBase64` (exchanged once in Lobby & cached in memory)
@@ -276,10 +352,12 @@ object DakSyncCodec {
         state: DakUiState,
         includeStaticMeta: Boolean = true,
         hostClockMs: Long = 0L,
+        moveSeq: Long = 0L,
     ): String {
         val obj = JSONObject()
         obj.put("type", "PUBLIC_STATE")
         obj.put("stateSeq", state.stateSeq)
+        if (moveSeq > 0L) obj.put("moveSeq", moveSeq)
         obj.put("phase", state.phase.name)
         obj.put("roundNumber", state.roundNumber)
         obj.put("dealerSeat", state.dealerSeat.name)
@@ -1121,11 +1199,257 @@ object DakSyncCodec {
         restoredState to deckList
     }.getOrNull()
 
+    sealed class AuthorityMove {
+        abstract val seq: Long
+
+        data class RoundDeal(
+            val round: Int,
+            val dealerIndex: Int,
+            val hostSeatIndex: Int,
+            val keepHistory: Boolean,
+            val wave1BySeatIndex: Map<Int, List<Card>>,
+            val playerNamesBySeatIndex: Map<Int, String>,
+            val teamXName: String,
+            val teamYName: String,
+            val remoteHumanIndices: Set<Int>,
+            override val seq: Long,
+        ) : AuthorityMove()
+
+        data class Bid(
+            val seatIndex: Int,
+            val bid: Int,
+            override val seq: Long,
+        ) : AuthorityMove()
+
+        data class Pass(
+            val seatIndex: Int,
+            override val seq: Long,
+        ) : AuthorityMove()
+
+        data class HideTrump(
+            val seatIndex: Int,
+            override val seq: Long,
+        ) : AuthorityMove()
+
+        data class Wave23Deal(
+            val round: Int,
+            val cards32: List<Card>,
+            override val seq: Long,
+        ) : AuthorityMove()
+
+        data class PlayCard(
+            val seatIndex: Int,
+            val cardCode: String,
+            val isShowTrump: Boolean,
+            override val seq: Long,
+        ) : AuthorityMove()
+
+        data class ShowTrump(
+            val seatIndex: Int,
+            val hiddenCardCode: String,
+            override val seq: Long,
+        ) : AuthorityMove()
+
+        data class HostMigrate(
+            val newHostSeatIndex: Int,
+            val newHostId: String,
+            override val seq: Long,
+        ) : AuthorityMove()
+    }
+
+    fun encodeShortCardCode(card: Card): String {
+        val rankStr = when (card.rank) {
+            14 -> "A"
+            13 -> "K"
+            12 -> "Q"
+            11 -> "J"
+            else -> card.rank.toString()
+        }
+        val suitChar = when (card.suit) {
+            Suit.SPADES -> "S"
+            Suit.HEARTS -> "H"
+            Suit.CLUBS -> "C"
+            Suit.DIAMONDS -> "D"
+        }
+        return "$rankStr$suitChar"
+    }
+
+    fun decodeShortCardCode(code: String): Card? {
+        val clean = code.trim().uppercase()
+        if (clean.length < 2) return null
+        val suit = when (clean.last()) {
+            'S' -> Suit.SPADES
+            'H' -> Suit.HEARTS
+            'C' -> Suit.CLUBS
+            'D' -> Suit.DIAMONDS
+            else -> return null
+        }
+        val rankStr = clean.dropLast(1)
+        val rank = when (rankStr) {
+            "A" -> 14
+            "K" -> 13
+            "Q" -> 12
+            "J" -> 11
+            else -> rankStr.toIntOrNull()?.takeIf { it in 2..10 } ?: return null
+        }
+        return Card(id = "${suit.name.lowercase()}-$rank", suit = suit, rank = rank)
+    }
+
+    fun encodeAuthorityMove(move: AuthorityMove): String = when (move) {
+        is AuthorityMove.RoundDeal -> JSONObject().apply {
+            put("t", "RDEAL")
+            put("r", move.round)
+            put("d", move.dealerIndex)
+            put("hs", move.hostSeatIndex)
+            put("kh", move.keepHistory)
+            put("tx", move.teamXName)
+            put("ty", move.teamYName)
+            put("seq", move.seq)
+            val w1Obj = JSONObject()
+            move.wave1BySeatIndex.forEach { (idx, cards) ->
+                w1Obj.put(idx.toString(), cards.joinToString(",") { encodeShortCardCode(it) })
+            }
+            put("w1", w1Obj)
+            val pnObj = JSONObject()
+            move.playerNamesBySeatIndex.forEach { (idx, name) -> pnObj.put(idx.toString(), name) }
+            put("pn", pnObj)
+            val rhArr = JSONArray()
+            move.remoteHumanIndices.forEach { rhArr.put(it) }
+            put("rh", rhArr)
+        }.toString()
+
+        is AuthorityMove.Bid -> JSONObject().apply {
+            put("t", "BID")
+            put("s", move.seatIndex)
+            put("b", move.bid)
+            put("seq", move.seq)
+        }.toString()
+
+        is AuthorityMove.Pass -> JSONObject().apply {
+            put("t", "PASS")
+            put("s", move.seatIndex)
+            put("seq", move.seq)
+        }.toString()
+
+        is AuthorityMove.HideTrump -> JSONObject().apply {
+            put("t", "HIDE")
+            put("s", move.seatIndex)
+            put("seq", move.seq)
+        }.toString()
+
+        is AuthorityMove.Wave23Deal -> JSONObject().apply {
+            put("t", "W23")
+            put("r", move.round)
+            put("c", move.cards32.joinToString(",") { encodeShortCardCode(it) })
+            put("seq", move.seq)
+        }.toString()
+
+        is AuthorityMove.PlayCard -> JSONObject().apply {
+            put("t", "PLAY")
+            put("s", move.seatIndex)
+            put("c", move.cardCode)
+            put("st", move.isShowTrump)
+            put("seq", move.seq)
+        }.toString()
+
+        is AuthorityMove.ShowTrump -> JSONObject().apply {
+            put("t", "SHOW")
+            put("s", move.seatIndex)
+            put("c", move.hiddenCardCode)
+            put("seq", move.seq)
+        }.toString()
+
+        is AuthorityMove.HostMigrate -> JSONObject().apply {
+            put("t", "HOST_MIG")
+            put("hs", move.newHostSeatIndex)
+            put("hid", move.newHostId)
+            put("seq", move.seq)
+        }.toString()
+    }
+
+    fun decodeAuthorityMove(json: String): AuthorityMove? = runCatching {
+        val obj = JSONObject(json)
+        val t = obj.optString("t")
+        if (t.isBlank()) return null
+        val seq = obj.optLong("seq", 0L)
+        when (t) {
+            "RDEAL" -> {
+                val w1 = mutableMapOf<Int, List<Card>>()
+                obj.optJSONObject("w1")?.let { wObj ->
+                    for (idx in 0..3) {
+                        val raw = wObj.optString(idx.toString())
+                        if (raw.isNotBlank()) {
+                            w1[idx] = raw.split(',').mapNotNull { decodeShortCardCode(it) }
+                        }
+                    }
+                }
+                val pn = mutableMapOf<Int, String>()
+                obj.optJSONObject("pn")?.let { pObj ->
+                    for (idx in 0..3) {
+                        val name = pObj.optString(idx.toString())
+                        if (name.isNotBlank()) pn[idx] = name
+                    }
+                }
+                val rh = mutableSetOf<Int>()
+                obj.optJSONArray("rh")?.let { arr ->
+                    for (i in 0 until arr.length()) rh.add(arr.getInt(i))
+                }
+                AuthorityMove.RoundDeal(
+                    round = obj.optInt("r", 1),
+                    dealerIndex = obj.optInt("d", 0),
+                    hostSeatIndex = obj.optInt("hs", 0),
+                    keepHistory = obj.optBoolean("kh", false),
+                    wave1BySeatIndex = w1,
+                    playerNamesBySeatIndex = pn,
+                    teamXName = obj.optString("tx", "Team X"),
+                    teamYName = obj.optString("ty", "Team Y"),
+                    remoteHumanIndices = rh,
+                    seq = seq,
+                )
+            }
+            "BID" -> AuthorityMove.Bid(
+                seatIndex = obj.getInt("s"),
+                bid = obj.getInt("b"),
+                seq = seq,
+            )
+            "PASS" -> AuthorityMove.Pass(
+                seatIndex = obj.getInt("s"),
+                seq = seq,
+            )
+            "HIDE" -> AuthorityMove.HideTrump(
+                seatIndex = obj.getInt("s"),
+                seq = seq,
+            )
+            "W23" -> AuthorityMove.Wave23Deal(
+                round = obj.optInt("r", 1),
+                cards32 = obj.optString("c").split(',').mapNotNull { decodeShortCardCode(it) },
+                seq = seq,
+            )
+            "PLAY" -> AuthorityMove.PlayCard(
+                seatIndex = obj.getInt("s"),
+                cardCode = obj.getString("c"),
+                isShowTrump = obj.optBoolean("st", false),
+                seq = seq,
+            )
+            "SHOW" -> AuthorityMove.ShowTrump(
+                seatIndex = obj.getInt("s"),
+                hiddenCardCode = obj.getString("c"),
+                seq = seq,
+            )
+            "HOST_MIG" -> AuthorityMove.HostMigrate(
+                newHostSeatIndex = obj.getInt("hs"),
+                newHostId = obj.getString("hid"),
+                seq = seq,
+            )
+            else -> null
+        }
+    }.getOrNull()
+
     private fun encodeCompactCard(card: Card): String = "${card.suit.name.lowercase()}-${card.rank}"
 
     private fun decodeCardAny(raw: Any?): Card? {
         return when (raw) {
-            is String -> decodeCompactCard(raw)
+            is String -> decodeCompactCard(raw) ?: decodeShortCardCode(raw)
             is JSONObject -> decodeCard(raw)
             else -> null
         }

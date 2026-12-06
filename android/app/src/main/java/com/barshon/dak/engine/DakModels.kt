@@ -226,10 +226,21 @@ data class ScreenshotAlert(
 )
 
 @Immutable
+data class PendingSeatSwapRequest(
+    val requestId: String,
+    val fromSeat: SeatId,
+    val toSeat: SeatId,
+    val fromPlayerId: String,
+    val fromPlayerName: String,
+)
+
+@Immutable
 data class PrivateRoomState(
     val channel: PrivateChannel = PrivateChannel.ONLINE_ROOM,
     val format: PrivateFormat = PrivateFormat.TWO_FRIENDS_TWO_BOTS,
     val isHost: Boolean = true,
+    val hostSeat: SeatId = SeatId.SOUTH,
+    val hostId: String = "",
     val isConnected: Boolean = false,
     val isBusy: Boolean = false,
     val isNearbyHosting: Boolean = false,
@@ -244,6 +255,8 @@ data class PrivateRoomState(
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val lastOnlineRoomCode: String = "",
+    val botSeats: Set<SeatId> = setOf(SeatId.NORTH, SeatId.EAST),
+    val pendingSwapRequest: PendingSeatSwapRequest? = null,
     val joinedSeats: Map<SeatId, String> = mapOf(
         SeatId.NORTH to "Bot",
         SeatId.EAST to "Bot",

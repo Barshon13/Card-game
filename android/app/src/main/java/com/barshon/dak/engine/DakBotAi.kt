@@ -386,113 +386,107 @@ object DakBotAi {
     private data class SuitEvaluation(
         val suit: Suit,
         val suitCards: List<Card>,
-        val expectedTricksIfTrump: Double,
-        val trumpQualityScore: Double,
+        val trumpSuitScore: Double,
+        val expectedTeamTricks: Double,
         val hasAce: Boolean,
         val hasKing: Boolean,
         val hasQueen: Boolean,
+        val hasJack: Boolean,
     )
 
     private fun evaluateSuitAsTrump(hand: List<Card>, candidateSuit: Suit): SuitEvaluation {
         val suitGroups = hand.groupBy { it.suit }
         val trumpCards = suitGroups[candidateSuit].orEmpty()
-        val len = trumpCards.size
+        val suitCount = trumpCards.size
 
         val hasAce = trumpCards.any { it.rank == 14 }
         val hasKing = trumpCards.any { it.rank == 13 }
         val hasQueen = trumpCards.any { it.rank == 12 }
         val hasJack = trumpCards.any { it.rank == 11 }
-        val hasTen = trumpCards.any { it.rank == 10 }
 
-        // Trump tricks: guaranteed honors + expected length power across 13-card deal
-        var trumpTricks = 0.0
-        if (hasAce) trumpTricks += 1.0
-        if (hasKing) trumpTricks += if (hasAce || len >= 3) 0.90 else if (len == 2) 0.78 else 0.45
-        if (hasQueen) trumpTricks += if ((hasAce && hasKing) || len >= 3) 0.55 else if (len >= 2) 0.35 else 0.15
-        if (hasJack) trumpTricks += if (len >= 3 || (hasAce && hasQueen)) 0.30 else 0.12
-        if (hasTen) trumpTricks += if (len >= 4) 0.18 else 0.05
-
-        val lengthTricks = when {
-            len >= 5 -> 2.70
-            len == 4 -> 1.85
-            len == 3 -> 0.95
-            len == 2 -> 0.25
-            else -> 0.0
-        }
-        val synergyBonus = when {
-            hasAce && hasKing && hasQueen && len >= 3 -> 0.65
-            hasAce && hasKing && len >= 3 -> 0.45
-            hasKing && hasQueen && hasJack && len >= 3 -> 0.35
-            hasAce && len >= 3 -> 0.20
-            hasKing && hasQueen && len >= 3 -> 0.15
-            else -> 0.0
-        }
-
-        // Side-suit controls & singleton/void ruffing potential
-        var sideWinners = 0.0
-        var ruffBonus = 0.0
+        var sideAces = 0
+        var protectedSideKings = 0
+        var sideVoids = 0
         for (s in Suit.entries) {
             if (s == candidateSuit) continue
             val sc = suitGroups[s].orEmpty()
-            val sLen = sc.size
-            when (sLen) {
-                0 -> if (len >= 3) ruffBonus += 0.35 else if (len == 2) ruffBonus += 0.12
-                1 -> {
-                    val only = sc.first()
-                    when (only.rank) {
-                        14 -> sideWinners += 1.00 // Side Ace
-                        13 -> sideWinners += 0.28 // Exposed singleton King
-                        12 -> sideWinners += 0.08
-                    }
-                    if (only.rank != 14 && len >= 3) ruffBonus += 0.22
-                }
-                else -> {
-                    val sHasA = sc.any { it.rank == 14 }
-                    val sHasK = sc.any { it.rank == 13 }
-                    val sHasQ = sc.any { it.rank == 12 }
-                    if (sHasA) sideWinners += 1.00
-                    if (sHasK) sideWinners += if (sLen >= 2) 0.75 else 0.25
-                    if (sHasQ) sideWinners += if (sLen >= 2 || sHasA || sHasK) 0.40 else 0.08
-                }
+            if (sc.isEmpty()) {
+                sideVoids++
+            } else {
+                if (sc.any { it.rank == 14 }) sideAces++
+                if (sc.any { it.rank == 13 } && sc.size >= 2) protectedSideKings++
             }
         }
-        ruffBonus = ruffBonus.coerceAtMost(0.55)
 
-        val trumpScore = trumpTricks + lengthTricks + synergyBonus + sideWinners * 0.32 + ruffBonus
-        val totalExpected5CardBase = trumpTricks + lengthTricks + synergyBonus + sideWinners + ruffBonus
+        val trumpSuitScore =
+            (suitCount * 2.2) +
+                (if (hasAce) 2.5 else 0.0) +
+                (if (hasKing) 1.8 else 0.0) +
+                (if (hasQueen) 1.2 else 0.0) +
+                (if (hasJack) 0.7 else 0.0) +
+                (sideAces * 1.0) +
+                (sideVoids * 0.6)
+
+        val projectedTrumps = suitCount + ((13 - suitCount) * 0.28)
+        val topTrumpHonorBonus =
+            (if (hasAce) 1.20 else 0.0) +
+                (if (hasKing) 0.95 else 0.0) +
+                (if (hasQueen) 0.65 else 0.0) +
+                (if (hasJack) 0.30 else 0.0) +
+                (if (hasAce && hasKing) 0.25 else 0.0) +
+                when {
+                    suitCount >= 5 -> 1.10
+                    suitCount == 4 -> 0.45
+                    else -> 0.0
+                }
+        val trumpTricks = kotlin.math.min(projectedTrumps, 4.5) * 0.75 + topTrumpHonorBonus
+        val sideTricks = (sideAces * 0.9) + (protectedSideKings * 0.55)
+        val totalExpectedTricks = trumpTricks + sideTricks + 1.5
 
         return SuitEvaluation(
             suit = candidateSuit,
             suitCards = trumpCards,
-            expectedTricksIfTrump = totalExpected5CardBase,
-            trumpQualityScore = trumpScore,
+            trumpSuitScore = trumpSuitScore,
+            expectedTeamTricks = totalExpectedTricks,
             hasAce = hasAce,
             hasKing = hasKing,
             hasQueen = hasQueen,
+            hasJack = hasJack,
+        )
+    }
+
+    private fun pickBestCandidateTrumpEval(hand: List<Card>): SuitEvaluation? {
+        if (hand.isEmpty()) return null
+        val suitGroups = hand.groupBy { it.suit }
+        val hasMultiCardSuit = suitGroups.values.any { it.size >= 2 }
+        val eligibleSuits = if (hasMultiCardSuit) {
+            suitGroups.filterValues { it.size >= 2 }.keys.toList()
+        } else {
+            suitGroups.keys.toList()
+        }
+        return eligibleSuits.map { evaluateSuitAsTrump(hand, it) }.maxWithOrNull(
+            compareBy<SuitEvaluation> { it.trumpSuitScore }
+                .thenBy { it.suitCards.size }
+                .thenBy { it.suitCards.maxOfOrNull { c -> c.rank } ?: 0 }
         )
     }
 
     /**
-     * Evaluates initial 5-card hand and picks the suit maximizing total expected tricks
-     * (length + A/K/Q/J honors + side Aces + singleton/void ruffing potential),
-     * hiding that suit's lowest card so high trumps stay active in hand.
+     * Pro Hidden Trump Suit Selection from initial 5 cards:
+     * Scores each suit by length, A/K/Q/J honors, side Aces, and side voids,
+     * strictly requiring `>= 2` cards in suit (never hiding a singleton) whenever any `>= 2` suit exists.
      */
     fun chooseHiddenTrumpCard(hand: List<Card>): Card? {
         if (hand.isEmpty()) return null
-        val presentSuits = hand.map { it.suit }.distinct()
-        val bestEval = presentSuits.map { evaluateSuitAsTrump(hand, it) }.maxWithOrNull(
-            compareBy<SuitEvaluation> { it.trumpQualityScore }
-                .thenBy { it.suitCards.size }
-                .thenBy { it.suitCards.maxOfOrNull { c -> c.rank } ?: 0 }
-        ) ?: return hand.minByOrNull { it.rank }
-
+        val bestEval = pickBestCandidateTrumpEval(hand) ?: return hand.minByOrNull { it.rank }
         return bestEval.suitCards.minByOrNull { it.rank } ?: hand.first()
     }
 
     /**
-     * Exact expected-trick Wave-1 bidding (7..13 or PASS, plus mandatory Auto-7).
-     * Sums trump winners, side A (1.0), protected K (0.75), protected Q (0.4),
-     * Wave 2+3 future card expectation, and realistic partner support (+1.5 to +2.0 tricks).
+     * Disciplined Realistic Expected-Trick Bidding (`7..13` or `PASS`, plus mandatory Auto-7):
+     * - Opens `7` iff `floor(totalExpectedTricks) >= 7`
+     * - Overbids (`8..13`) ONLY when `floor(totalExpectedTricks) >= currentBid + 1` AND AI holds
+     *   `>= 3` trumps (or `A+K` of trump) in its initial 5 cards; otherwise `PASS`.
      */
     fun computeBidDecision(
         hand: List<Card>,
@@ -503,72 +497,27 @@ object DakBotAi {
         if (mustAutoSeven) return DakRulesAndAi.AiBidDecision(BidActionType.BID, 7)
         if (hand.isEmpty()) return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
 
-        val suitGroups = hand.groupBy { it.suit }
-        val aceCount = hand.count { it.rank == 14 }
-        val kingCount = hand.count { it.rank == 13 }
-        val maxSuitLen = suitGroups.values.maxOfOrNull { it.size } ?: 0
+        val bestEval = pickBestCandidateTrumpEval(hand) ?: return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
+        val initialTrumpCount = bestEval.suitCards.size
+        val learnedAdj = if (profile.matchesObserved > 0) {
+            ((profile.bidAggressionWeight.toDouble() - 1.0) * 0.8).coerceIn(-0.25, 0.25)
+        } else {
+            0.0
+        }
+        val expectedFloor = kotlin.math.floor(bestEval.expectedTeamTricks + learnedAdj).toInt()
 
-        // Discipline gate: never open/overbid weak scattered hands with no Ace/King
-        if (aceCount == 0 && kingCount == 0) {
-            if (maxSuitLen <= 2) return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
-            val longestCards = suitGroups.values.maxByOrNull { it.size }.orEmpty()
-            val hasQueenAndJack = longestCards.any { it.rank == 12 } && longestCards.any { it.rank == 11 }
-            if (maxSuitLen == 3 && !hasQueenAndJack) {
-                return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
+        if (highestBid == null) {
+            return if (expectedFloor >= 7) {
+                DakRulesAndAi.AiBidDecision(BidActionType.BID, 7)
+            } else {
+                DakRulesAndAi.AiBidDecision(BidActionType.PASS)
             }
         }
 
-        val bestEval = hand.map { it.suit }.distinct()
-            .map { evaluateSuitAsTrump(hand, it) }
-            .maxByOrNull { it.expectedTricksIfTrump } ?: return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
-
-        val bestLen = bestEval.suitCards.size
-        val hasTrumpControl = bestEval.hasAce || bestEval.hasKing
-
-        // Expected contribution from remaining 8 cards (Waves 2 & 3) + partner support (1.5..2.0)
-        val wave23Expectation = when {
-            bestLen >= 4 -> 2.35
-            bestLen == 3 -> 2.15
-            else -> 1.85
-        }
-        val partnerSupport = when {
-            bestLen >= 4 && bestEval.hasAce -> 2.00
-            bestLen >= 3 && hasTrumpControl -> 1.85
-            aceCount >= 2 -> 1.75
-            else -> 1.50
-        }
-
-        val learnedOffset = ((profile.bidAggressionWeight.toDouble() - 1.0) * 1.6).coerceIn(-0.40, 0.40)
-        val expectedTricks = bestEval.expectedTricksIfTrump + wave23Expectation + partnerSupport + learnedOffset
-
-        // Competitive ceiling backed by real high-card & trump strength (allows 7..13)
-        val maxDisciplinedBid = when {
-            bestLen >= 5 && bestEval.hasAce && bestEval.hasKing && bestEval.hasQueen -> 13
-            bestLen >= 5 && bestEval.hasAce && bestEval.hasKing -> 12
-            bestLen >= 4 && bestEval.hasAce && bestEval.hasKing && bestEval.hasQueen && aceCount >= 2 -> 11
-            bestLen >= 4 && bestEval.hasAce && bestEval.hasKing -> 10
-            bestLen >= 4 && (hasTrumpControl || aceCount >= 2) -> 9
-            bestLen >= 3 && (hasTrumpControl || aceCount >= 1) -> 9
-            aceCount >= 2 -> 8
-            bestLen >= 3 && aceCount == 0 && kingCount == 0 -> 0 // Do not chase with Q-J-x alone
-            else -> 7
-        }
-
-        val minNextBid = if (highestBid == null) 7 else highestBid + 1
-        if (minNextBid > 13 || maxDisciplinedBid < minNextBid) {
-            return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
-        }
-
-        // Compete up to expectedTricks when holding trump control; require stronger edge at high bids (9+)
-        val threshold = when {
-            minNextBid >= 10 -> minNextBid - 0.15
-            minNextBid == 9 -> if (hasTrumpControl) 8.75 else 9.15
-            minNextBid == 8 -> if (hasTrumpControl || aceCount >= 2) 7.70 else 8.15
-            else -> 6.85
-        }
-
-        return if (expectedTricks >= threshold) {
-            DakRulesAndAi.AiBidDecision(BidActionType.BID, minNextBid)
+        val nextBid = highestBid + 1
+        val hasOverbidTrumpCore = initialTrumpCount >= 3 || (bestEval.hasAce && bestEval.hasKing)
+        return if (nextBid in 8..13 && expectedFloor >= nextBid && hasOverbidTrumpCore) {
+            DakRulesAndAi.AiBidDecision(BidActionType.BID, nextBid)
         } else {
             DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }

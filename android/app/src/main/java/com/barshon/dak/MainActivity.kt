@@ -10,36 +10,27 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -50,7 +41,6 @@ import com.barshon.dak.engine.Card
 import com.barshon.dak.engine.DakGameViewModel
 import com.barshon.dak.engine.GamePhase
 import com.barshon.dak.engine.MatchMode
-import com.barshon.dak.engine.Suit
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.network.AdMobManager
 import com.barshon.dak.network.RemoteAdsManager
@@ -60,7 +50,6 @@ import com.barshon.dak.ui.components.MatchResultModal
 import com.barshon.dak.ui.components.OfflinePauseModal
 import com.barshon.dak.ui.components.OfflineResumeChoiceModal
 import com.barshon.dak.ui.components.OnlineRejoinModal
-import com.barshon.dak.ui.components.PlayingCardCanvas
 import com.barshon.dak.ui.components.PrivateLobbyModal
 import com.barshon.dak.ui.components.ProfileModal
 import com.barshon.dak.ui.components.RulesModal
@@ -68,10 +57,9 @@ import com.barshon.dak.ui.components.ScoreboardModal
 import com.barshon.dak.ui.components.SettingsModal
 import com.barshon.dak.ui.screens.GameTableScreen
 import com.barshon.dak.ui.screens.HomeScreen
+import com.barshon.dak.ui.screens.LaunchWelcomeScreen
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTheme
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -114,6 +102,13 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             registerScreenCaptureObserver()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::gameViewModel.isInitialized) {
+            gameViewModel.onAppResumed()
         }
     }
 
@@ -198,16 +193,20 @@ fun DakGameRoot(
         onPrivacyProtectionChanged(state.isOnlinePrivacyProtected)
     }
 
+    var showLaunchWelcome by rememberSaveable { mutableStateOf(true) }
     var profileOpen by remember { mutableStateOf(false) }
     var rulesOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var privateLobbyOpen by remember { mutableStateOf(false) }
     var scoreboardOpen by remember { mutableStateOf(false) }
 
-    // Automatically close Private Lobby modal on Client devices once Host starts the match
+    // Automatically close Private Lobby modal & Welcome screen once match transitions to live table
     LaunchedEffect(state.phase) {
-        if (state.phase != GamePhase.TITLE && privateLobbyOpen) {
-            privateLobbyOpen = false
+        if (state.phase != GamePhase.TITLE) {
+            showLaunchWelcome = false
+            if (privateLobbyOpen) {
+                privateLobbyOpen = false
+            }
         }
         if (state.phase == GamePhase.MATCH_OVER && scoreboardOpen) {
             scoreboardOpen = false
@@ -222,29 +221,26 @@ fun DakGameRoot(
         }
     }
 
-    val requiresMandatoryProfileSetup = state.isPrefsLoaded && state.localPlayerName.isBlank()
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(DakColors.BgDeepWood),
     ) {
-        if (!state.isPrefsLoaded || requiresMandatoryProfileSetup) {
-            // Animated emerald felt backdrop with 4 spring-fanned decorative playing cards behind onboarding setup
-            OnboardingFeltBackdrop()
-            if (requiresMandatoryProfileSetup) {
-                ProfileModal(
-                    currentName = "",
-                    currentAvatarIndex = state.avatarIndex,
-                    localAvatarBase64 = state.localAvatarBase64,
-                    savedScore = state.cumulativePoints[TeamId.X] ?: 0,
-                    isMandatorySetup = true,
-                    onSave = { name, avatar, customBmp, removePhoto ->
-                        viewModel.updateProfile(name, avatar, customBmp, removePhoto)
-                    },
-                    onDismiss = {},
-                )
-            }
+        if (state.phase == GamePhase.TITLE && showLaunchWelcome) {
+            LaunchWelcomeScreen(
+                playerName = state.localPlayerName,
+                avatarIndex = state.avatarIndex,
+                localAvatarBase64 = state.localAvatarBase64,
+                savedScore = state.cumulativePoints[TeamId.X] ?: 0,
+                isPrefsLoaded = state.isPrefsLoaded,
+                onPlayCardSlideSound = { viewModel.playWelcomeCardSlideSound() },
+                onPlaySweepSound = { viewModel.playWelcomeSweepSound() },
+                onSaveFirstTimeProfile = { name, avatar, customBmp ->
+                    viewModel.updateProfile(name, avatar, customBmp, false)
+                },
+                onOpenProfileEdit = { profileOpen = true },
+                onEnterHome = { showLaunchWelcome = false },
+            )
         } else {
             // Smooth spring/scale + fade transition between HomeScreen and GameTableScreen
             AnimatedContent(
@@ -312,24 +308,6 @@ fun DakGameRoot(
                 }
             }
 
-            if (profileOpen) {
-                ProfileModal(
-                    currentName = state.localPlayerName,
-                    currentAvatarIndex = state.avatarIndex,
-                    localAvatarBase64 = state.localAvatarBase64,
-                    savedScore = state.cumulativePoints[TeamId.X] ?: 0,
-                    matchesPlayed = state.matchesPlayed,
-                    matchesWon = state.matchesWon,
-                    winRate = state.winRate,
-                    totalPoints = state.totalPoints,
-                    isMandatorySetup = false,
-                    onSave = { name, avatar, customBmp, removePhoto ->
-                        viewModel.updateProfile(name, avatar, customBmp, removePhoto)
-                    },
-                    onDismiss = { profileOpen = false },
-                )
-            }
-
             if (rulesOpen) {
                 RulesModal(onDismiss = { rulesOpen = false })
             }
@@ -369,6 +347,10 @@ fun DakGameRoot(
                     onRegenerateCode = { viewModel.regeneratePrivateRoomCode() },
                     onAddDemoPeer = { viewModel.addDemoPrivatePeer() },
                     onStartMatch = { viewModel.startPrivateMatch() },
+                    isMatchStarted = state.phase != GamePhase.TITLE,
+                    onSeatClick = { seat -> viewModel.onLobbySeatClicked(seat) },
+                    onRespondSwapRequest = { accepted -> viewModel.respondToSeatSwapRequest(accepted) },
+                    onShuffleTeams = { viewModel.shuffleLobbyTeams() },
                     onDismiss = { privateLobbyOpen = false },
                 )
             }
@@ -410,6 +392,24 @@ fun DakGameRoot(
                     onOk = { viewModel.clearDismissedMatchReason() },
                 )
             }
+        }
+
+        if (profileOpen) {
+            ProfileModal(
+                currentName = state.localPlayerName,
+                currentAvatarIndex = state.avatarIndex,
+                localAvatarBase64 = state.localAvatarBase64,
+                savedScore = state.cumulativePoints[TeamId.X] ?: 0,
+                matchesPlayed = state.matchesPlayed,
+                matchesWon = state.matchesWon,
+                winRate = state.winRate,
+                totalPoints = state.totalPoints,
+                isMandatorySetup = false,
+                onSave = { name, avatar, customBmp, removePhoto ->
+                    viewModel.updateProfile(name, avatar, customBmp, removePhoto)
+                },
+                onDismiss = { profileOpen = false },
+            )
         }
 
         val showRoundSummary = state.phase == GamePhase.ROUND_SUMMARY
@@ -463,95 +463,6 @@ fun DakGameRoot(
                     }
                 },
             )
-        }
-    }
-}
-
-@Composable
-private fun OnboardingFeltBackdrop() {
-    val feltAnim = remember { Animatable(0f) }
-    val fanAnim = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        launch {
-            feltAnim.animateTo(
-                1f,
-                spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessLow),
-            )
-        }
-        launch {
-            delay(120L)
-            fanAnim.animateTo(
-                1f,
-                spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
-            )
-        }
-    }
-
-    val decorativeCards = remember {
-        listOf(
-            Card("demo-spades-14", Suit.SPADES, 14),
-            Card("demo-hearts-13", Suit.HEARTS, 13),
-            Card("demo-clubs-12", Suit.CLUBS, 12),
-            Card("demo-diamonds-11", Suit.DIAMONDS, 11),
-        )
-    }
-
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .fillMaxSize()
-            .background(DakColors.BgDeepWood),
-    ) {
-        Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val p = feltAnim.value
-                    alpha = p.coerceIn(0f, 1f)
-                    val s = 0.92f + 0.08f * p
-                    scaleX = s
-                    scaleY = s
-                },
-        ) {
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        DakColors.FeltCenter.copy(alpha = 0.65f),
-                        DakColors.FeltEdge.copy(alpha = 0.90f),
-                        DakColors.BgDeepWood,
-                    ),
-                    center = Offset(size.width / 2f, size.height * 0.48f),
-                    radius = size.width * 0.68f,
-                )
-            )
-        }
-
-        // Gently fanned 4 decorative playing cards with spring physics
-        val angles = listOf(-20f, -7f, 7f, 20f)
-        val xOffsets = listOf(-175f, -110f, 110f, 175f)
-        val yOffsets = listOf(18f, -14f, -14f, 18f)
-        decorativeCards.forEachIndexed { idx, card ->
-            Box(
-                modifier = Modifier
-                    .offset(y = (-6).dp)
-                    .graphicsLayer {
-                        val f = fanAnim.value
-                        alpha = (f * 0.55f).coerceIn(0f, 0.55f)
-                        translationX = xOffsets[idx].dp.toPx() * f
-                        translationY = (80.dp.toPx() * (1f - f)) + (yOffsets[idx].dp.toPx() * f)
-                        rotationZ = angles[idx] * f
-                        val s = 0.72f + 0.28f * f
-                        scaleX = s
-                        scaleY = s
-                    },
-            ) {
-                PlayingCardCanvas(
-                    card = card,
-                    faceDown = false,
-                    width = 74.dp,
-                    height = 104.dp,
-                )
-            }
         }
     }
 }

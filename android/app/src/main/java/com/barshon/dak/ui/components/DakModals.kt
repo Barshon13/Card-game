@@ -58,6 +58,8 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -1077,6 +1079,10 @@ fun PrivateLobbyModal(
     onRegenerateCode: () -> Unit,
     onAddDemoPeer: () -> Unit,
     onStartMatch: () -> Unit,
+    isMatchStarted: Boolean = false,
+    onSeatClick: (SeatId) -> Unit = {},
+    onRespondSwapRequest: (Boolean) -> Unit = {},
+    onShuffleTeams: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1653,11 +1659,112 @@ fun PrivateLobbyModal(
                 }
             }
 
-            // 4 Seat Summary Pills with Real Usernames, Bot / Friend Labels & Green/Red Presence Indicator
+            // Non-blocking Seat Swap Request Banner (Upgrade #3)
+            val swapReq = if (!isMatchStarted) room.pendingSwapRequest else null
+            if (swapReq != null) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF1E293B))
+                        .border(1.dp, DakColors.GoldBright, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SwapHoriz,
+                            contentDescription = null,
+                            tint = DakColors.GoldSoft,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "${swapReq.fromPlayerName} wants to swap seats (${swapReq.fromSeat.name} ↔ ${swapReq.toSeat.name})",
+                            color = Color.White,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(Color(0xFF15803D))
+                                .clickable { onRespondSwapRequest(true) }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            Text("Accept", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(Color(0xFF7F1D1D))
+                                .clickable { onRespondSwapRequest(false) }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            Text("Decline", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                        }
+                    }
+                }
+            }
+
+            // Lobby Seat Header + Host Shuffle Teams Control
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (isMatchStarted) "Seats locked — match started" else "Tap any seat to move or swap",
+                    color = Color(0xFF9FB8AA),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (room.isHost && !isMatchStarted) {
+                    val shuffleInteraction = remember { MutableInteractionSource() }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .dakPressScale(shuffleInteraction)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF153426))
+                            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .clickable(interactionSource = shuffleInteraction, indication = null) {
+                                onShuffleTeams()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = "Shuffle Teams",
+                            tint = DakColors.GoldSoft,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = "Shuffle Teams",
+                            color = DakColors.GoldSoft,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                    }
+                }
+            }
+
+            // 4 Interactive Seat Summary Pills with Real Usernames, Host/Bot/You Badges & Presence Indicator
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 listOf(SeatId.SOUTH, SeatId.NORTH, SeatId.WEST, SeatId.EAST).forEach { seat ->
-                    val isLockedBot = room.format == PrivateFormat.TWO_FRIENDS_TWO_BOTS &&
-                        (seat == SeatId.NORTH || seat == SeatId.EAST)
+                    val isYou = seat == room.localSeat
+                    val isBotSeat = seat in room.botSeats
+                    val isSeatHost = seat == room.hostSeat
 
                     val rawSeatName = room.joinedSeats[seat]?.trim().orEmpty()
                     val joinedFriendName = rawSeatName.takeIf {
@@ -1667,36 +1774,61 @@ fun PrivateLobbyModal(
                     val displayLabel: String
                     val isOccupiedOrBot: Boolean
                     when {
-                        seat == SeatId.SOUTH -> {
-                            displayLabel = joinedFriendName ?: localPlayerName
-                            isOccupiedOrBot = displayLabel.isNotBlank()
-                        }
-                        isLockedBot -> {
+                        isBotSeat -> {
                             displayLabel = "Bot"
                             isOccupiedOrBot = true
                         }
+                        isYou -> {
+                            displayLabel = joinedFriendName ?: localPlayerName.ifBlank { "You" }
+                            isOccupiedOrBot = true
+                        }
+                        joinedFriendName != null -> {
+                            displayLabel = joinedFriendName
+                            isOccupiedOrBot = true
+                        }
                         else -> {
-                            displayLabel = joinedFriendName ?: "Friend"
-                            isOccupiedOrBot = joinedFriendName != null
+                            displayLabel = "Open"
+                            isOccupiedOrBot = false
                         }
                     }
 
+                    val seatSubTag = when {
+                        isYou && isSeatHost -> "You • Host"
+                        isYou -> "You"
+                        isSeatHost -> "Host"
+                        isBotSeat -> if (!isMatchStarted) "Bot • Tap" else "Bot"
+                        isOccupiedOrBot -> if (!isMatchStarted) "Tap to Swap" else "Ready"
+                        else -> if (!isMatchStarted) "Tap to Sit" else "Open"
+                    }
+
                     val online = room.peerPresence[seat]
-                    val seatAvatarB64 = if (seat == room.localSeat) {
+                    val seatAvatarB64 = if (isYou) {
                         room.joinedAvatarBase64[seat] ?: localAvatarBase64
                     } else {
                         room.joinedAvatarBase64[seat]
                     }
+                    val canTapSeat = !isMatchStarted && !isYou
+                    val seatInteraction = remember(seat, canTapSeat) { MutableInteractionSource() }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
                             .weight(1f)
+                            .dakPressScale(seatInteraction)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF0B2A1C))
+                            .background(if (isYou) Color(0xFF103826) else Color(0xFF0B2A1C))
                             .border(
-                                width = 1.dp,
-                                color = if (seat == room.localSeat && room.isConnected) DakColors.GoldBright else Color.White.copy(alpha = 0.1f),
+                                width = if (isYou) 1.5.dp else 1.dp,
+                                color = if (isYou) DakColors.GoldBright else if (canTapSeat) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.1f),
                                 shape = RoundedCornerShape(10.dp),
+                            )
+                            .then(
+                                if (canTapSeat) {
+                                    Modifier.clickable(interactionSource = seatInteraction, indication = null) {
+                                        onSeatClick(seat)
+                                    }
+                                } else {
+                                    Modifier
+                                }
                             )
                             .padding(vertical = 5.dp, horizontal = 4.dp),
                     ) {
@@ -1711,11 +1843,22 @@ fun PrivateLobbyModal(
                         if (isOccupiedOrBot) {
                             AvatarPortrait(
                                 seat = seat,
-                                avatarIndex = if (seat == room.localSeat) localAvatarIndex else 0,
+                                avatarIndex = if (isYou) localAvatarIndex else 0,
                                 avatarBase64 = seatAvatarB64,
-                                isActiveTurn = seat == room.localSeat && room.isConnected,
+                                isActiveTurn = isYou && room.isConnected,
                                 size = 22.dp,
                             )
+                        } else {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF061B12))
+                                    .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape),
+                            ) {
+                                Text("+", color = Color(0xFF7FA392), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1738,6 +1881,14 @@ fun PrivateLobbyModal(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Text(
+                            text = seatSubTag,
+                            color = if (isYou) DakColors.GoldSoft else Color(0xFF8FB3A1),
+                            fontSize = 7.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
