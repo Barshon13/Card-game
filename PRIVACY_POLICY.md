@@ -1,7 +1,7 @@
 # Privacy Policy for DAK (2v2 Card Game)
 
 **Effective Date:** December 6, 2026  
-**Developer Name:** LOGICTECH STUDIO  
+**Developer Name:** BARSHON HOSSAIN  
 **App Name:** DAK (DAK - 2v2 Card Game)  
 **Package Name:** `com.barshon.dak`  
 **Contact Email:** `mailp6962@gmail.com`  
@@ -60,4 +60,4 @@ We may update our Privacy Policy from time to time. Thus, you are advised to rev
 ### 8. Contact Us
 If you have any questions or suggestions about our Privacy Policy, do not hesitate to contact us at:
 * **Email:** `mailp6962@gmail.com`
-* **Developer:** LOGICTECH STUDIO
+* **Developer:** BARSHON HOSSAIN

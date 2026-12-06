@@ -18,7 +18,7 @@ This document contains a complete, verified Google Play Console submission kit f
   3. Offline
   4. Strategy
   5. Casual
-* **Developer Name:** LOGICTECH STUDIO
+* **Developer Name:** BARSHON HOSSAIN
 * **Support Email:** `mailp6962@gmail.com`
 * **Target SDK:** 36 (Android 16 / UpsideDownCake / VanillaIceCream compatible)
 * **Min SDK:** 26 (Android 8.0 Oreo)
