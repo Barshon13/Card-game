@@ -2227,6 +2227,41 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun scheduleClientCountdownTicks(state: DakUiState) {
+        countdownTickJob?.cancel()
+        val timer = state.turnTimer ?: return
+        if (timer.seat != state.localSeat || state.isPaused) return
+        if (state.phase !in setOf(GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY)) return
+        val totalMs = if (timer.turnDeadlineEpochMs > 0L) {
+            (timer.turnDeadlineEpochMs - System.currentTimeMillis()).coerceIn(1_000L, 20_000L)
+        } else {
+            (timer.totalSeconds.coerceIn(1, 20)) * 1000L
+        }
+        countdownTickJob = viewModelScope.launch {
+            val preWait = (totalMs - 5_000L).coerceAtLeast(0L)
+            if (preWait > 0L) delay(preWait)
+            val ticks = ((totalMs - preWait) / 1_000L).toInt().coerceIn(1, 5)
+            for (i in 0 until ticks) {
+                val snap = _uiState.value
+                if (snap.isPaused || snap.turnTimer?.turnKey != timer.turnKey) break
+                sfx.playCountdownTick()
+                delay(1_000L)
+            }
+        }
+    }
+
+    private fun handleRemotePrivateHand(handJson: String) {
+        viewModelScope.launch(bgCodecDispatcher) {
+            val (seat, cards) = DakSyncCodec.decodePrivateHand(handJson) ?: return@launch
+            val localSeat = _uiState.value.localSeat
+            if (seat != localSeat) return@launch
+            val sorted = DakRulesAndAi.sortHand(cards)
+            _uiState.update { curr ->
+                curr.copy(hands = curr.hands + (localSeat to sorted))
+            }
+        }
+    }
+
     private fun handleRemotePublicState(publicJson: String) {
         viewModelScope.launch(bgCodecDispatcher) {
             lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
