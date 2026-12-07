@@ -1,0 +1,413 @@
+package com.barshon.dak.engine
+
+import androidx.compose.runtime.Immutable
+
+enum class Suit(
+    val symbol: String,
+    val displayName: String,
+    val isRed: Boolean,
+    val sortOrder: Int,
+) {
+    SPADES("♠", "Spades", false, 0),
+    HEARTS("♥", "Hearts", true, 1),
+    CLUBS("♣", "Clubs", false, 2),
+    DIAMONDS("♦", "Diamonds", true, 3),
+}
+
+enum class TeamId {
+    X, // South (You) + North (Partner)
+    Y; // East (Bot 2) + West (Bot 1)
+
+    fun opposite(): TeamId = if (this == X) Y else X
+}
+
+enum class SeatId(val team: TeamId) {
+    SOUTH(TeamId.X),
+    EAST(TeamId.Y),
+    NORTH(TeamId.X),
+    WEST(TeamId.Y);
+
+    val seatIndex: Int
+        get() = when (this) {
+            SOUTH -> 0
+            EAST -> 1
+            NORTH -> 2
+            WEST -> 3
+        }
+
+    /**
+     * Exact Dak right-hand counterclockwise turn order:
+     * South -> East -> North -> West -> South.
+     */
+    fun nextRightSeat(): SeatId = when (this) {
+        SOUTH -> EAST
+        EAST -> NORTH
+        NORTH -> WEST
+        WEST -> SOUTH
+    }
+
+    companion object {
+        fun fromIndex(index: Int): SeatId = when (index) {
+            0 -> SOUTH
+            1 -> EAST
+            2 -> NORTH
+            3 -> WEST
+            else -> SOUTH
+        }
+    }
+}
+
+@Immutable
+data class Card(
+    val id: String,
+    val suit: Suit,
+    val rank: Int, // 2..14 (11=J, 12=Q, 13=K, 14=A)
+) {
+    val rankLabel: String
+        get() = when (rank) {
+            14 -> "A"
+            13 -> "K"
+            12 -> "Q"
+            11 -> "J"
+            else -> rank.toString()
+        }
+
+    val shortName: String
+        get() = "$rankLabel${suit.symbol}"
+}
+
+enum class GamePhase {
+    TITLE,
+    DEALING_WAVE_1,
+    BIDDING,
+    HIDE_TRUMP,
+    DEALING_WAVE_2,
+    DEALING_WAVE_3,
+    TRICK_PLAY,
+    ROUND_SUMMARY,
+    MATCH_OVER,
+}
+
+enum class MatchMode {
+    OFFLINE,
+    PRIVATE,
+}
+
+enum class PrivateChannel {
+    ONLINE_ROOM,
+    BLUETOOTH_NEARBY,
+}
+
+enum class PrivateFormat {
+    FOUR_FRIENDS,
+    TWO_FRIENDS_TWO_BOTS,
+}
+
+enum class BidActionType {
+    BID,
+    PASS,
+}
+
+@Immutable
+data class BidEntry(
+    val seat: SeatId,
+    val action: BidActionType,
+    val amount: Int? = null,
+    val isAutoSeven: Boolean = false,
+)
+
+enum class RevealStage {
+    NONE,
+    HIDDEN,
+    FLIPPING,
+    GLIDING_BACK,
+    RETURNED,
+}
+
+@Immutable
+data class TrumpState(
+    val hiddenCard: Card? = null,
+    val hiddenBy: SeatId? = null,
+    val isRevealed: Boolean = false,
+    val revealedBy: SeatId? = null,
+    val revealedOnTrick: Int? = null,
+    val currentTrickNumber: Int = 1,
+    val mustPlayRevealerSeat: SeatId? = null,
+    val revealStage: RevealStage = RevealStage.NONE,
+    val isAnimatingReveal: Boolean = false,
+    val cardInCenterSlot: Boolean = false,
+    val suit: Suit? = null,
+)
+
+@Immutable
+data class TrickPlay(
+    val seat: SeatId,
+    val card: Card,
+)
+
+@Immutable
+data class LastCompletedTrick(
+    val trickNumber: Int,
+    val plays: List<TrickPlay>,
+    val winnerSeat: SeatId,
+    val winningTeam: TeamId,
+)
+
+@Immutable
+data class TrickResolution(
+    val winnerSeat: SeatId,
+    val winningTeam: TeamId,
+    val winningCardId: String,
+    val sweeping: Boolean = false,
+)
+
+@Immutable
+data class DealFlight(
+    val id: String,
+    val toSeat: SeatId,
+    val spinDeg: Float,
+)
+
+@Immutable
+data class RoundScoreResult(
+    val callingTeam: TeamId,
+    val oppositeTeam: TeamId,
+    val bid: Int,
+    val callingTricks: Int,
+    val oppositeTricks: Int,
+    val deltaX: Int,
+    val deltaY: Int,
+    val trumpSuit: Suit?,
+)
+
+@Immutable
+data class RoundHistoryEntry(
+    val roundNumber: Int,
+    val bid: Int,
+    val callingTeam: TeamId,
+    val trumpSuit: Suit?,
+    val deltaX: Int,
+    val deltaY: Int,
+)
+
+@Immutable
+data class ActiveTurnTimer(
+    val seat: SeatId,
+    val totalSeconds: Int = 20,
+    val turnKey: String,
+    val turnStartTimestamp: Long = 0L,
+    val turnDeadlineEpochMs: Long = 0L,
+)
+
+@Immutable
+data class SeatReaction(
+    val id: Long,
+    val text: String,
+)
+
+@Immutable
+data class NearbyDiscoveredHost(
+    val endpointId: String,
+    val hostName: String,
+)
+
+@Immutable
+data class SavedOnlineSession(
+    val roomCode: String = "",
+    val playerId: String = "",
+    val seat: SeatId = SeatId.SOUTH,
+    val teamId: TeamId = seat.team,
+    val isHost: Boolean = false,
+)
+
+@Immutable
+data class ScreenshotAlert(
+    val id: String,
+    val username: String,
+    val timestamp: Long,
+)
+
+@Immutable
+data class PendingSeatSwapRequest(
+    val requestId: String,
+    val fromSeat: SeatId,
+    val toSeat: SeatId,
+    val fromPlayerId: String,
+    val fromPlayerName: String,
+)
+
+@Immutable
+data class PrivateRoomState(
+    val channel: PrivateChannel = PrivateChannel.ONLINE_ROOM,
+    val format: PrivateFormat = PrivateFormat.TWO_FRIENDS_TWO_BOTS,
+    val isHost: Boolean = true,
+    val hostSeat: SeatId = SeatId.SOUTH,
+    val hostId: String = "",
+    val isConnected: Boolean = false,
+    val isBusy: Boolean = false,
+    val isNearbyHosting: Boolean = false,
+    val isNearbyScanning: Boolean = false,
+    val discoveredNearbyHosts: List<NearbyDiscoveredHost> = emptyList(),
+    val roomCode: String = "",
+    val joinCodeInput: String = "",
+    val connectedPeerCount: Int = 0,
+    val localSeat: SeatId = SeatId.SOUTH,
+    val teamXName: String = "Team X",
+    val teamYName: String = "Team Y",
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+    val lastOnlineRoomCode: String = "",
+    val botSeats: Set<SeatId> = setOf(SeatId.NORTH, SeatId.EAST),
+    val pendingSwapRequest: PendingSeatSwapRequest? = null,
+    val joinedSeats: Map<SeatId, String> = mapOf(
+        SeatId.NORTH to "Bot",
+        SeatId.EAST to "Bot",
+    ),
+    val peerPresence: Map<SeatId, Boolean> = mapOf(
+        SeatId.SOUTH to true,
+        SeatId.NORTH to true,
+        SeatId.EAST to true,
+    ),
+    val joinedAvatarBase64: Map<SeatId, String> = emptyMap(),
+)
+
+@Immutable
+data class DakUiState(
+    val phase: GamePhase = GamePhase.TITLE,
+    val matchMode: MatchMode = MatchMode.OFFLINE,
+    val localSeat: SeatId = SeatId.SOUTH,
+    val isPrefsLoaded: Boolean = false,
+    val localPlayerName: String = "",
+    val roundNumber: Int = 1,
+    val dealerSeat: SeatId = SeatId.SOUTH,
+    val playerNames: Map<SeatId, String> = mapOf(
+        SeatId.SOUTH to "",
+        SeatId.WEST to "Bot",
+        SeatId.NORTH to "Bot",
+        SeatId.EAST to "Bot",
+    ),
+    val teamNames: Map<TeamId, String> = mapOf(
+        TeamId.X to "Team X",
+        TeamId.Y to "Team Y",
+    ),
+    val avatarIndex: Int = 0,
+    val localAvatarBase64: String? = null,
+    val seatAvatarBase64: Map<SeatId, String> = emptyMap(),
+    val matchTargetScore: Int = 50,
+    val soundEnabled: Boolean = true,
+    val vibrationEnabled: Boolean = true,
+    val hands: Map<SeatId, List<Card>> = mapOf(
+        SeatId.SOUTH to emptyList(),
+        SeatId.WEST to emptyList(),
+        SeatId.NORTH to emptyList(),
+        SeatId.EAST to emptyList(),
+    ),
+    val remainingDeckCount: Int = 52,
+    val dealFlights: List<DealFlight> = emptyList(),
+    val biddingOrder: List<SeatId> = emptyList(),
+    val currentBidderIndex: Int = 0,
+    val currentBidderSeat: SeatId? = null,
+    val bids: Map<SeatId, BidEntry> = emptyMap(),
+    val highestBid: Int? = null,
+    val highestBidder: SeatId? = null,
+    val activeTurnSeat: SeatId? = null,
+    val selectedCardId: String? = null,
+    val trump: TrumpState = TrumpState(),
+    val stateSeq: Long = 0L,
+    val turnStartTimestamp: Long = 0L,
+    val turnDeadlineEpochMs: Long = 0L,
+    val pendingActionSeq: Long = 0L,
+    val isWaitingForHostAck: Boolean = false,
+    val isTrickResolving: Boolean = false,
+    val isPaused: Boolean = false,
+    val hasSavedOfflineMatch: Boolean = false,
+    val offlinePauseMenuOpen: Boolean = false,
+    val offlineResumePromptOpen: Boolean = false,
+    val leaveMatchConfirmOpen: Boolean = false,
+    val rejoinPromptSession: SavedOnlineSession? = null,
+    val dismissedMatchReason: String? = null,
+    val roundSummaryDeadlineMs: Long = 0L,
+    val trickNumber: Int = 0,
+    val leadSuit: Suit? = null,
+    val centerTrickCards: Map<Int, Card> = emptyMap(),
+    val currentTrickPlays: List<TrickPlay> = emptyList(),
+    val lastCompletedTrick: LastCompletedTrick? = null,
+    val trickResolution: TrickResolution? = null,
+    val roundTricksWon: Map<TeamId, Int> = mapOf(TeamId.X to 0, TeamId.Y to 0),
+    val cumulativePoints: Map<TeamId, Int> = mapOf(TeamId.X to 0, TeamId.Y to 0),
+    val roundHistory: List<RoundHistoryEntry> = emptyList(),
+    val lastRoundScore: RoundScoreResult? = null,
+    val matchWinnerTeam: TeamId? = null,
+    val rematchRequestedBySeats: Set<SeatId> = emptySet(),
+    val matchesPlayed: Int = 0,
+    val matchesWon: Int = 0,
+    val totalPoints: Int = 0,
+    val turnTimer: ActiveTurnTimer? = null,
+    val seatReactions: Map<SeatId, SeatReaction> = emptyMap(),
+    val peerOnlineStatus: Map<SeatId, Boolean> = emptyMap(),
+    val peerDisconnectDeadlinesMs: Map<SeatId, Long> = emptyMap(),
+    val peerPingMs: Map<SeatId, Int> = emptyMap(),
+    val remoteHumanSeats: Set<SeatId> = emptySet(),
+    val screenshotAlert: ScreenshotAlert? = null,
+    val privateRoom: PrivateRoomState = PrivateRoomState(),
+) {
+    val isOnlinePrivacyProtected: Boolean
+        get() = matchMode == MatchMode.PRIVATE &&
+            privateRoom.channel == PrivateChannel.ONLINE_ROOM &&
+            phase != GamePhase.TITLE &&
+            phase != GamePhase.MATCH_OVER
+
+    val winRate: Int
+        get() = if (matchesPlayed <= 0) 0 else kotlin.math.round((matchesWon * 100f) / matchesPlayed).toInt().coerceIn(0, 100)
+    val isBiddingFinalized: Boolean
+        get() = phase != GamePhase.TITLE &&
+            phase != GamePhase.DEALING_WAVE_1 &&
+            phase != GamePhase.BIDDING &&
+            highestBid != null &&
+            highestBidder != null
+
+    val teamXTarget: Int?
+        get() {
+            if (!isBiddingFinalized) return null
+            val callingTeam = highestBidder?.team ?: return null
+            return if (callingTeam == TeamId.X) highestBid else 5
+        }
+
+    val teamYTarget: Int?
+        get() {
+            if (!isBiddingFinalized) return null
+            val callingTeam = highestBidder?.team ?: return null
+            return if (callingTeam == TeamId.Y) highestBid else 5
+        }
+
+    val isHumanBiddingTurn: Boolean
+        get() = !isPaused &&
+            !isWaitingForHostAck &&
+            pendingActionSeq == 0L &&
+            phase == GamePhase.BIDDING &&
+            (currentBidderSeat == localSeat ||
+                (currentBidderSeat == null && currentBidderIndex in biddingOrder.indices && biddingOrder[currentBidderIndex] == localSeat))
+
+    val isHumanAutoSevenMandatory: Boolean
+        get() = isHumanBiddingTurn &&
+            (localSeat == dealerSeat || currentBidderIndex == 3) &&
+            highestBid == null
+
+    val isHumanHideTrumpTurn: Boolean
+        get() = !isPaused &&
+            !isWaitingForHostAck &&
+            pendingActionSeq == 0L &&
+            phase == GamePhase.HIDE_TRUMP &&
+            highestBidder == localSeat &&
+            trump.hiddenCard == null
+
+    val isHumanTrickTurn: Boolean
+        get() = !isPaused &&
+            phase == GamePhase.TRICK_PLAY &&
+            activeTurnSeat == localSeat &&
+            !trump.isAnimatingReveal &&
+            !isTrickResolving &&
+            trickResolution == null &&
+            !isWaitingForHostAck &&
+            pendingActionSeq == 0L
+}
