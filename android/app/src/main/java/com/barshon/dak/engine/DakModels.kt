@@ -130,6 +130,8 @@ data class TrumpState(
     val hiddenBy: SeatId? = null,
     val isRevealed: Boolean = false,
     val revealedBy: SeatId? = null,
+    val revealedOnTrick: Int? = null,
+    val currentTrickNumber: Int = 1,
     val mustPlayRevealerSeat: SeatId? = null,
     val revealStage: RevealStage = RevealStage.NONE,
     val isAnimatingReveal: Boolean = false,

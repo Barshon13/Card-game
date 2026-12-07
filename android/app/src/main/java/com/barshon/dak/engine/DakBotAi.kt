@@ -524,6 +524,105 @@ object DakBotAi {
     }
 
     /**
+     * Queries `DakPureEngine.getLegalMoves(state, botSeat)` and selects the optimal legal `EngineAction`
+     * for `botSeat`, guaranteeing that the Bot AI can NEVER generate an illegal move.
+     */
+    fun chooseEngineAction(
+        state: PureGameState,
+        botSeat: Int,
+        memory: CardMemorySnapshot = CardMemorySnapshot(),
+        profile: AiLearningProfile = AiLearningProfile(),
+    ): EngineAction? {
+        val legalMoves = DakPureEngine.getLegalMoves(state, botSeat)
+        if (legalMoves.isEmpty()) return null
+
+        val hand = state.hands[botSeat].orEmpty()
+        val seatId = SeatId.fromIndex(botSeat)
+
+        return when (state.phase) {
+            PureGamePhase.BIDDING -> {
+                val mustAutoSeven = DakPureEngine.isDealerForcedSeven(state, botSeat)
+                val decision = computeBidDecision(
+                    hand = hand,
+                    highestBid = state.highestBid,
+                    mustAutoSeven = mustAutoSeven,
+                    profile = profile,
+                )
+                if (decision.action == BidActionType.BID && decision.amount != null) {
+                    legalMoves.filterIsInstance<EngineAction.PlaceBid>()
+                        .firstOrNull { it.bidAmount == decision.amount }
+                        ?: legalMoves.filterIsInstance<EngineAction.PlaceBid>().firstOrNull()
+                        ?: legalMoves.first()
+                } else {
+                    legalMoves.filterIsInstance<EngineAction.PassBid>().firstOrNull()
+                        ?: legalMoves.first()
+                }
+            }
+
+            PureGamePhase.SELECT_TRUMP -> {
+                val chosenCard = chooseHiddenTrumpCard(hand)
+                if (chosenCard != null) {
+                    legalMoves.filterIsInstance<EngineAction.SelectTrump>()
+                        .firstOrNull { it.cardId == chosenCard.id }
+                        ?: legalMoves.first()
+                } else {
+                    legalMoves.first()
+                }
+            }
+
+            PureGamePhase.PLAYING -> {
+                val bidderSeatId = state.highestBidderSeat?.let(SeatId::fromIndex)
+                val trumpState = TrumpState(
+                    hiddenCard = state.hiddenTrumpCard,
+                    hiddenBy = bidderSeatId,
+                    isRevealed = state.isTrumpRevealed,
+                    revealedBy = state.trumpRevealedBySeat?.let(SeatId::fromIndex),
+                    revealedOnTrick = state.trumpRevealedOnTrick,
+                    currentTrickNumber = state.trickNumber,
+                    mustPlayRevealerSeat = state.mustPlayTrumpSeat?.let(SeatId::fromIndex),
+                    suit = state.trumpSuit,
+                )
+                val trickPlays = state.currentTrick.map {
+                    TrickPlay(seat = SeatId.fromIndex(it.seat), card = it.card)
+                }
+                val decision = computeTrickDecision(
+                    seat = seatId,
+                    hand = hand,
+                    currentTrickPlays = trickPlays,
+                    leadSuit = state.leadSuit,
+                    trump = trumpState,
+                    callingTeam = bidderSeatId?.team,
+                    trickNumber = state.trickNumber.coerceAtLeast(1),
+                    memory = memory,
+                    profile = profile,
+                    bidAmount = state.highestBid,
+                    bidderSeat = bidderSeatId,
+                    roundTricksWon = mapOf(
+                        TeamId.X to state.tricksWon.first,
+                        TeamId.Y to state.tricksWon.second,
+                    ),
+                )
+                when (decision) {
+                    is DakRulesAndAi.AiTrickDecision.ShowTrump -> {
+                        legalMoves.filterIsInstance<EngineAction.RevealTrump>().firstOrNull()
+                            ?: legalMoves.filterIsInstance<EngineAction.PlayCard>().firstOrNull()
+                            ?: legalMoves.first()
+                    }
+                    is DakRulesAndAi.AiTrickDecision.PlayCard -> {
+                        legalMoves.filterIsInstance<EngineAction.PlayCard>()
+                            .firstOrNull { it.card.id == decision.card.id }
+                            ?: legalMoves.filterIsInstance<EngineAction.PlayCard>().firstOrNull()
+                            ?: legalMoves.first()
+                    }
+                }
+            }
+
+            PureGamePhase.TRICK_COMPLETE -> EngineAction.CollectTrick
+            else -> legalMoves.firstOrNull()
+        }
+    }
+
+    /**
      * Full Grandmaster 2v2 trick-play decision:
      * 1. Runs time-budgeted (<15ms) determinized Endgame Minimax/Rollout solver in Tricks 9..13 (`hand.size <= 5`)
      *    once trump is revealed (respecting all Show-Trump & void rules with zero cheating).
@@ -544,7 +643,18 @@ object DakBotAi {
         roundTricksWon: Map<TeamId, Int> = emptyMap(),
     ): DakRulesAndAi.AiTrickDecision {
         val myTeam = seat.team
-        val legal = DakRulesAndAi.getLegalCards(hand, leadSuit, trump, seat)
+        val legal = DakPureEngine.computeLegalPlayableCardsForHand(
+            hand = hand,
+            seat = seat.seatIndex,
+            leadSuit = leadSuit,
+            trumpSuit = trump.suit ?: trump.hiddenCard?.suit,
+            isTrumpRevealed = trump.isRevealed,
+            highestBidderSeat = trump.hiddenBy?.seatIndex,
+            trumpRevealedBySeat = trump.revealedBy?.seatIndex,
+            trumpRevealedOnTrick = trump.revealedOnTrick,
+            mustPlayTrumpSeat = trump.mustPlayRevealerSeat?.seatIndex,
+            currentTrickNumber = trickNumber.coerceAtLeast(1),
+        )
         if (legal.isEmpty()) return DakRulesAndAi.AiTrickDecision.PlayCard(hand.first())
 
         val activeTrumpSuit = if (trump.isRevealed) (trump.suit ?: trump.hiddenCard?.suit) else null
@@ -606,7 +716,7 @@ object DakBotAi {
                 memory = memory,
                 tieBreakerPreferred = heuristicFallback,
             )
-            if (solvedCard != null) {
+            if (solvedCard != null && legal.any { it.id == solvedCard.id }) {
                 return DakRulesAndAi.AiTrickDecision.PlayCard(solvedCard)
             }
             return DakRulesAndAi.AiTrickDecision.PlayCard(heuristicFallback)
@@ -628,7 +738,8 @@ object DakBotAi {
             memory = memory,
             profile = profile,
         )
-        return DakRulesAndAi.AiTrickDecision.PlayCard(chosen)
+        val safeChosen = if (legal.any { it.id == chosen.id }) chosen else legal.first()
+        return DakRulesAndAi.AiTrickDecision.PlayCard(safeChosen)
     }
 
     private fun evaluateShowTrumpTiming(

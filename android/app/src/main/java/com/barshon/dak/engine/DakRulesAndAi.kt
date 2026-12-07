@@ -85,13 +85,8 @@ object DakRulesAndAi {
     }
 
     /**
-     * Legal cards for trick play:
-     * 1. Unified "Show Trump" same-turn play rule (`trump.mustPlayRevealerSeat == seat`):
-     *    - Applies identically to BOTH the bidder and non-bidder on the turn they tapped Show Trump:
-     *      - If the player who clicked Show Trump holds one or more cards of the trump suit,
-     *        they are allowed to play ANY card of the trump suit (only non-trump cards are blocked/dimmed).
-     *      - If they hold NO cards of the trump suit, all cards in their hand are unlocked.
-     * 2. Standard trick play: must follow `leadSuit` if held, else any card in hand.
+     * Legal cards for trick play — delegates directly to `DakPureEngine.computeLegalPlayableCardsForHand(...)`
+     * so UI card dimming, Bot AI, and pure engine validation are 100% identical.
      */
     fun getLegalCards(
         hand: List<Card>,
@@ -99,19 +94,18 @@ object DakRulesAndAi {
         trump: TrumpState? = null,
         seat: SeatId? = null,
     ): List<Card> {
-        if (hand.isEmpty()) return emptyList()
-
-        if (trump != null && seat != null && trump.isRevealed && trump.mustPlayRevealerSeat == seat) {
-            val trumpSuit = trump.suit ?: trump.hiddenCard?.suit
-            if (trumpSuit != null) {
-                val trumpCards = hand.filter { it.suit == trumpSuit }
-                return if (trumpCards.isNotEmpty()) trumpCards else hand
-            }
-        }
-
-        if (leadSuit == null) return hand
-        val following = hand.filter { it.suit == leadSuit }
-        return following.ifEmpty { hand }
+        return DakPureEngine.computeLegalPlayableCardsForHand(
+            hand = hand,
+            seat = seat?.seatIndex,
+            leadSuit = leadSuit,
+            trumpSuit = trump?.suit ?: trump?.hiddenCard?.suit,
+            isTrumpRevealed = trump?.isRevealed ?: false,
+            highestBidderSeat = trump?.hiddenBy?.seatIndex,
+            trumpRevealedBySeat = trump?.revealedBy?.seatIndex,
+            trumpRevealedOnTrick = trump?.revealedOnTrick,
+            mustPlayTrumpSeat = trump?.mustPlayRevealerSeat?.seatIndex,
+            currentTrickNumber = trump?.currentTrickNumber ?: 1,
+        )
     }
 
     /**
@@ -132,21 +126,12 @@ object DakRulesAndAi {
      */
     fun determineTrickWinner(plays: List<TrickPlay>, activeTrumpSuit: Suit?): TrickPlay? {
         if (plays.isEmpty()) return null
-        val leadSuit = plays.first().card.suit
-        var winning = plays.first()
-
-        for (i in 1 until plays.size) {
-            val cand = plays[i]
-            val winIsTrump = activeTrumpSuit != null && winning.card.suit == activeTrumpSuit
-            val candIsTrump = activeTrumpSuit != null && cand.card.suit == activeTrumpSuit
-
-            when {
-                candIsTrump && !winIsTrump -> winning = cand
-                candIsTrump && winIsTrump -> if (cand.card.rank > winning.card.rank) winning = cand
-                !winIsTrump && cand.card.suit == leadSuit -> if (cand.card.rank > winning.card.rank) winning = cand
-            }
-        }
-        return winning
+        val pureWinner = DakPureEngine.evaluateTrickWinner(
+            trick = plays.map { PlayedCard(seat = it.seat.seatIndex, card = it.card) },
+            activeTrumpSuit = activeTrumpSuit,
+        ) ?: return plays.first()
+        return plays.firstOrNull { it.seat.seatIndex == pureWinner.seat && it.card.id == pureWinner.card.id }
+            ?: plays.first()
     }
 
     /**

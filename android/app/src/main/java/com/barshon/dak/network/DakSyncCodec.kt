@@ -441,6 +441,7 @@ object DakSyncCodec {
                 put("isRevealed", state.trump.isRevealed)
                 state.trump.hiddenBy?.let { put("hiddenBy", it.name) }
                 state.trump.revealedBy?.let { put("revealedBy", it.name) }
+                state.trump.revealedOnTrick?.let { put("revealedOnTrick", it) }
                 state.trump.mustPlayRevealerSeat?.let { put("mustPlayRevealerSeat", it.name) }
                 put("revealStage", state.trump.revealStage.name)
                 if (state.trump.cardInCenterSlot) put("cardInCenterSlot", true)
@@ -656,11 +657,18 @@ object DakSyncCodec {
             revealedCard
         }
 
+        val parsedTrickNumber = obj.optInt("trickNumber", 0)
         val trumpState = TrumpState(
             hiddenCard = placeholderHidden,
             hiddenBy = trumpObj?.optString("hiddenBy")?.takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
             isRevealed = isRevealed,
             revealedBy = trumpObj?.optString("revealedBy")?.takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
+            revealedOnTrick = if (trumpObj != null && trumpObj.has("revealedOnTrick") && !trumpObj.isNull("revealedOnTrick")) {
+                trumpObj.optInt("revealedOnTrick")
+            } else {
+                null
+            },
+            currentTrickNumber = parsedTrickNumber.coerceAtLeast(1),
             mustPlayRevealerSeat = trumpObj?.optString("mustPlayRevealerSeat")?.takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
             revealStage = trumpObj?.optString("revealStage")?.let { runCatching { RevealStage.valueOf(it) }.getOrNull() }
                 ?: RevealStage.NONE,
@@ -923,6 +931,8 @@ object DakSyncCodec {
             put("hiddenBy", state.trump.hiddenBy?.name ?: JSONObject.NULL)
             put("isRevealed", state.trump.isRevealed)
             put("revealedBy", state.trump.revealedBy?.name ?: JSONObject.NULL)
+            put("revealedOnTrick", state.trump.revealedOnTrick ?: JSONObject.NULL)
+            put("currentTrickNumber", state.trump.currentTrickNumber)
             put("mustPlayRevealerSeat", state.trump.mustPlayRevealerSeat?.name ?: JSONObject.NULL)
             put("revealStage", state.trump.revealStage.name)
             put("cardInCenterSlot", state.trump.cardInCenterSlot)
@@ -1076,6 +1086,8 @@ object DakSyncCodec {
                 hiddenBy = tObj.optString("hiddenBy").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
                 isRevealed = tObj.optBoolean("isRevealed", false),
                 revealedBy = tObj.optString("revealedBy").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
+                revealedOnTrick = if (!tObj.has("revealedOnTrick") || tObj.isNull("revealedOnTrick")) null else tObj.optInt("revealedOnTrick"),
+                currentTrickNumber = tObj.optInt("currentTrickNumber", obj.optInt("trickNumber", 1).coerceAtLeast(1)),
                 mustPlayRevealerSeat = tObj.optString("mustPlayRevealerSeat").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
                 revealStage = tObj.optString("revealStage").let { runCatching { RevealStage.valueOf(it) }.getOrNull() }
                     ?: RevealStage.NONE,
@@ -1444,6 +1456,136 @@ object DakSyncCodec {
             else -> null
         }
     }.getOrNull()
+
+    /**
+     * Encodes a pure `EngineAction` into a compact `< 60 byte` JSON wire packet.
+     * Every device feeds incoming actions directly into `DakPureEngine.reduce(...)` locally
+     * for 0ms latency and 100% deterministic sync across all 4 phones.
+     */
+    fun encodeEngineAction(action: EngineAction, seq: Long = 0L): String = when (action) {
+        is EngineAction.StartRound -> JSONObject().apply {
+            put("t", "SR")
+            put("sd", action.seed)
+            put("d", action.dealerSeat)
+            if (action.roundNumber != 1) put("r", action.roundNumber)
+            if (!action.keepHistory) put("kh", false)
+            if (seq > 0L) put("seq", seq)
+        }.toString()
+
+        is EngineAction.PlaceBid -> JSONObject().apply {
+            put("t", "BID")
+            put("s", action.seat)
+            put("b", action.bidAmount)
+            if (seq > 0L) put("seq", seq)
+        }.toString()
+
+        is EngineAction.PassBid -> JSONObject().apply {
+            put("t", "PASS")
+            put("s", action.seat)
+            if (seq > 0L) put("seq", seq)
+        }.toString()
+
+        is EngineAction.SelectTrump -> JSONObject().apply {
+            put("t", "TRUMP")
+            put("s", action.seat)
+            val shortCard = action.cardId?.let(::decodeCompactCard)?.let(::encodeShortCardCode)
+            if (shortCard != null) {
+                put("c", shortCard)
+            } else {
+                put("u", action.suit.ordinal)
+            }
+            if (seq > 0L) put("seq", seq)
+        }.toString()
+
+        is EngineAction.RevealTrump -> JSONObject().apply {
+            put("t", "SHOW")
+            put("s", action.seat)
+            if (seq > 0L) put("seq", seq)
+        }.toString()
+
+        is EngineAction.PlayCard -> JSONObject().apply {
+            put("t", "PLAY")
+            put("s", action.seat)
+            put("c", encodeShortCardCode(action.card))
+            if (seq > 0L) put("seq", seq)
+        }.toString()
+
+        is EngineAction.CollectTrick -> JSONObject().apply {
+            put("t", "COL")
+            if (seq > 0L) put("seq", seq)
+        }.toString()
+    }
+
+    /**
+     * Decodes a compact `< 60 byte` `EngineAction` wire packet (plus its monotonic `seq` number).
+     */
+    fun decodeEngineAction(json: String): Pair<Long, EngineAction>? = runCatching {
+        val obj = JSONObject(json)
+        val t = obj.optString("t")
+        if (t.isBlank()) return null
+        val seq = obj.optLong("seq", 0L)
+        val action: EngineAction = when (t) {
+            "SR" -> EngineAction.StartRound(
+                seed = obj.getLong("sd"),
+                dealerSeat = obj.optInt("d", 0),
+                roundNumber = obj.optInt("r", 1),
+                targetScore = obj.optInt("ts", 50),
+                keepHistory = obj.optBoolean("kh", obj.optInt("r", 1) > 1),
+            )
+            "BID" -> EngineAction.PlaceBid(
+                seat = obj.getInt("s"),
+                bidAmount = obj.getInt("b"),
+            )
+            "PASS" -> EngineAction.PassBid(
+                seat = obj.getInt("s"),
+            )
+            "TRUMP" -> {
+                val seat = obj.getInt("s")
+                val cardToken = obj.optString("c")
+                val card = if (cardToken.isNotBlank()) decodeShortCardCode(cardToken) else null
+                val suit = card?.suit
+                    ?: Suit.entries.getOrNull(obj.optInt("u", 0))
+                    ?: Suit.SPADES
+                EngineAction.SelectTrump(
+                    seat = seat,
+                    suit = suit,
+                    cardId = card?.id,
+                )
+            }
+            "SHOW" -> EngineAction.RevealTrump(
+                seat = obj.getInt("s"),
+            )
+            "PLAY" -> {
+                val seat = obj.getInt("s")
+                val card = decodeShortCardCode(obj.getString("c")) ?: return null
+                EngineAction.PlayCard(
+                    seat = seat,
+                    card = card,
+                )
+            }
+            "COL" -> EngineAction.CollectTrick
+            else -> return null
+        }
+        seq to action
+    }.getOrNull()
+
+    fun encodeEngineActionHistory(actions: List<EngineAction>): String = JSONArray().apply {
+        actions.forEachIndexed { idx, act ->
+            put(encodeEngineAction(act, seq = (idx + 1).toLong()))
+        }
+    }.toString()
+
+    fun decodeEngineActionHistory(json: String?): List<EngineAction> {
+        if (json.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            val result = ArrayList<EngineAction>(arr.length())
+            for (i in 0 until arr.length()) {
+                decodeEngineAction(arr.getString(i))?.second?.let { result.add(it) }
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
 
     private fun encodeCompactCard(card: Card): String = "${card.suit.name.lowercase()}-${card.rank}"
 

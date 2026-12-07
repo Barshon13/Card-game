@@ -44,6 +44,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private val _uiState = MutableStateFlow(DakUiState())
     val uiState: StateFlow<DakUiState> = _uiState.asStateFlow()
 
+    private val _pureState = MutableStateFlow(PureGameState())
+    val pureState: StateFlow<PureGameState> = _pureState.asStateFlow()
+
     private val _remoteSponsorAd = MutableStateFlow(RemoteSponsorAd())
     val remoteSponsorAd: StateFlow<RemoteSponsorAd> = _remoteSponsorAd.asStateFlow()
 
@@ -1751,15 +1754,44 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     ),
                 )
 
+                var workingPure = syncPureStateFromUiState(workingState, deckQueue)
                 var maxSeq = stateMoveSeq
-                // Replay any moves newer than the checkpoint
+                val engineReplayBatch = ArrayList<EngineAction>()
+                // Replay any moves newer than the checkpoint in < 1ms via DakPureEngine.replay(...)
                 payload.moves.forEach { (mSeq, mJson) ->
-                    val decoded = DakSyncCodec.decodeAuthorityMove(mJson)
-                    val seq = decoded?.seq?.takeIf { it > 0L } ?: mSeq
-                    if (seq > maxSeq && decoded != null) {
-                        workingState = foldMoveIntoStateInstant(workingState, decoded, mySeat)
-                        maxSeq = seq
+                    val engineDecoded = DakSyncCodec.decodeEngineAction(mJson)
+                    if (engineDecoded != null) {
+                        val (pktSeq, engineAction) = engineDecoded
+                        val seq = if (pktSeq > 0L) pktSeq else mSeq
+                        if (seq > maxSeq) {
+                            engineReplayBatch.add(engineAction)
+                            maxSeq = seq
+                        }
+                    } else {
+                        val decoded = DakSyncCodec.decodeAuthorityMove(mJson)
+                        val seq = decoded?.seq?.takeIf { it > 0L } ?: mSeq
+                        if (seq > maxSeq && decoded != null) {
+                            if (engineReplayBatch.isNotEmpty()) {
+                                val rep = DakPureEngine.replay(workingPure, engineReplayBatch)
+                                if (rep is EngineResult.Success) {
+                                    workingPure = rep.newState
+                                    workingState = applyPureStateToUiStateInstant(workingState, workingPure, mySeat)
+                                }
+                                engineReplayBatch.clear()
+                            }
+                            workingState = foldMoveIntoStateInstant(workingState, decoded, mySeat)
+                            workingPure = syncPureStateFromUiState(workingState, deckQueue)
+                            maxSeq = seq
+                        }
                     }
+                }
+                if (engineReplayBatch.isNotEmpty()) {
+                    val rep = DakPureEngine.replay(workingPure, engineReplayBatch)
+                    if (rep is EngineResult.Success) {
+                        workingPure = rep.newState
+                        workingState = applyPureStateToUiStateInstant(workingState, workingPure, mySeat)
+                    }
+                    engineReplayBatch.clear()
                 }
                 lastAppliedMoveSeq = maxSeq
                 hostMoveSeq.set(maxSeq)
@@ -1770,12 +1802,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     val restoredDeck = prefsRepo.loadHostDeckBackupSync()?.let { DakSyncCodec.decodeDeckList(it) }
                     if (restoredDeck != null && restoredDeck.isNotEmpty()) {
                         deckQueue = restoredDeck.toMutableList()
+                    } else if (workingPure.deckQueue.isNotEmpty()) {
+                        deckQueue = workingPure.deckQueue.toMutableList()
                     } else if (workingState.phase in setOf(GamePhase.DEALING_WAVE_1, GamePhase.BIDDING, GamePhase.HIDE_TRUMP)) {
                         deckQueue = reconstructMissingDeck(workingState)
                     }
+                    workingPure = workingPure.copy(deckQueue = deckQueue.toList())
                 }
 
                 withContext(Dispatchers.Main.immediate) {
+                    _pureState.value = workingPure
                     _uiState.value = workingState
                     if (!payload.isHost && workingState.phase in setOf(
                             GamePhase.DEALING_WAVE_1,
@@ -2259,6 +2295,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { curr ->
                 curr.copy(hands = curr.hands + (localSeat to sorted))
             }
+            _pureState.update { currPure ->
+                currPure.copy(hands = currPure.hands + (localSeat.seatIndex to sorted))
+            }
         }
     }
 
@@ -2342,6 +2381,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
 
             val merged = mergedSnapshot ?: return@launch
+            _pureState.value = syncPureStateFromUiState(merged, _pureState.value.deckQueue)
             if (merged.phase in setOf(
                     GamePhase.DEALING_WAVE_1,
                     GamePhase.BIDDING,
@@ -2467,12 +2507,28 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Upgrade #5: Executes incoming `< 60B` compact moves BEFORE remote animation delays so all 4 devices
-     * render card deals, bids, trump hides/reveals, and trick sweeps smoothly at the exact same millisecond.
+     * Upgrade #5 + Pure Deterministic Engine Sync:
+     * Decodes compact `< 60B` `EngineAction` wire packets (`SR`, `BID`, `PASS`, `TRUMP`, `SHOW`, `PLAY`, `COL`),
+     * feeds them directly into `DakPureEngine.reduce(...)`, and triggers animations/SFX from `DomainEvent`s.
      */
     private fun handleAuthorityMoveJson(keySeq: Long, moveJson: String) {
         viewModelScope.launch(bgCodecDispatcher) {
             if (isActiveMultiplayerHost()) return@launch
+            val decodedEngine = DakSyncCodec.decodeEngineAction(moveJson)
+            if (decodedEngine != null) {
+                val (pktSeq, engineAction) = decodedEngine
+                val effectiveSeq = if (pktSeq > 0L) pktSeq else keySeq
+                if (effectiveSeq > 0L && effectiveSeq <= lastAppliedMoveSeq) return@launch
+                lastAppliedMoveSeq = effectiveSeq
+                lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
+                hostOfflineSinceElapsedMs = 0L
+
+                withContext(Dispatchers.Main.immediate) {
+                    applyRemoteEngineActionLive(engineAction)
+                }
+                return@launch
+            }
+
             val move = DakSyncCodec.decodeAuthorityMove(moveJson) ?: return@launch
             val effectiveSeq = if (move.seq > 0L) move.seq else keySeq
             if (effectiveSeq > 0L && effectiveSeq <= lastAppliedMoveSeq) return@launch
@@ -3220,6 +3276,453 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
+     * Synchronizes a `PureGameState` snapshot from `DakUiState` + `deck` whenever
+     * an offline save is restored or an online sanitized public checkpoint is merged.
+     */
+    private fun syncPureStateFromUiState(
+        ui: DakUiState,
+        deck: List<Card> = deckQueue,
+    ): PureGameState {
+        val prevPure = _pureState.value
+        val purePhase = when (ui.phase) {
+            GamePhase.TITLE, GamePhase.DEALING_WAVE_1 -> PureGamePhase.BIDDING
+            GamePhase.BIDDING -> PureGamePhase.BIDDING
+            GamePhase.HIDE_TRUMP -> PureGamePhase.SELECT_TRUMP
+            GamePhase.DEALING_WAVE_2, GamePhase.DEALING_WAVE_3, GamePhase.TRICK_PLAY -> {
+                if (ui.isTrickResolving || ui.trickResolution != null || ui.centerTrickCards.size >= 4) {
+                    PureGamePhase.TRICK_COMPLETE
+                } else {
+                    PureGamePhase.PLAYING
+                }
+            }
+            GamePhase.ROUND_SUMMARY -> PureGamePhase.ROUND_OVER
+            GamePhase.MATCH_OVER -> PureGamePhase.MATCH_OVER
+        }
+        val handsByIdx = SeatId.entries.associate { s ->
+            val uiCards = ui.hands[s].orEmpty()
+            val fallbackCards = prevPure.hands[s.seatIndex].orEmpty()
+            s.seatIndex to (if (uiCards.isNotEmpty() || ui.phase == GamePhase.TITLE) uiCards else fallbackCards)
+        }
+        val biddingTurn = if (ui.phase == GamePhase.BIDDING) {
+            (ui.currentBidderSeat ?: ui.biddingOrder.getOrNull(ui.currentBidderIndex))?.seatIndex
+        } else {
+            null
+        }
+        val passed = ui.bids.values
+            .filter { it.action == BidActionType.PASS }
+            .map { it.seat.seatIndex }
+            .toSet()
+        val pureBids = ui.bids.entries.associate { (s, b) ->
+            s.seatIndex to PureBidRecord(
+                seat = s.seatIndex,
+                isPass = b.action == BidActionType.PASS,
+                amount = b.amount,
+                isForcedSeven = b.isAutoSeven,
+            )
+        }
+        val realHiddenCard = ui.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
+            ?: prevPure.hiddenTrumpCard
+            ?: ui.trump.hiddenCard
+        val resolvedTrumpSuit = ui.trump.suit
+            ?: realHiddenCard?.takeIf { it.id != "hidden-masked" }?.suit
+            ?: prevPure.trumpSuit
+
+        return PureGameState(
+            roundNumber = ui.roundNumber.coerceAtLeast(1),
+            dealerSeat = ui.dealerSeat.seatIndex,
+            phase = purePhase,
+            hands = handsByIdx,
+            biddingTurnSeat = biddingTurn,
+            bidTurnIndex = ui.currentBidderIndex,
+            highestBid = ui.highestBid,
+            highestBidderSeat = ui.highestBidder?.seatIndex,
+            passedSeats = passed,
+            bidsBySeat = pureBids,
+            trumpSuit = resolvedTrumpSuit,
+            hiddenTrumpCard = realHiddenCard,
+            isTrumpRevealed = ui.trump.isRevealed,
+            trumpRevealedBySeat = ui.trump.revealedBy?.seatIndex,
+            trumpRevealedOnTrick = ui.trump.revealedOnTrick ?: prevPure.trumpRevealedOnTrick,
+            mustPlayTrumpSeat = ui.trump.mustPlayRevealerSeat?.seatIndex,
+            currentTurnSeat = ui.activeTurnSeat?.seatIndex,
+            trickNumber = ui.trickNumber,
+            leadSuit = ui.leadSuit,
+            currentTrick = ui.currentTrickPlays.map { PlayedCard(seat = it.seat.seatIndex, card = it.card) },
+            trickWinnerSeat = ui.trickResolution?.winnerSeat?.seatIndex,
+            lastCompletedTrick = ui.lastCompletedTrick?.let { lt ->
+                PureCompletedTrick(
+                    trickNumber = lt.trickNumber,
+                    cards = lt.plays.map { PlayedCard(it.seat.seatIndex, it.card) },
+                    winnerSeat = lt.winnerSeat.seatIndex,
+                    winningTeam = if (lt.winningTeam == TeamId.X) 0 else 1,
+                )
+            },
+            tricksWon = (ui.roundTricksWon[TeamId.X] ?: 0) to (ui.roundTricksWon[TeamId.Y] ?: 0),
+            teamScores = (ui.cumulativePoints[TeamId.X] ?: 0) to (ui.cumulativePoints[TeamId.Y] ?: 0),
+            targetScore = ui.matchTargetScore,
+            winnerTeam = ui.matchWinnerTeam?.let { if (it == TeamId.X) 0 else 1 },
+            roundSeed = prevPure.roundSeed,
+            deckQueue = deck.toList(),
+            lastRoundSummary = prevPure.lastRoundSummary,
+            roundHistory = prevPure.roundHistory,
+            moveHistory = prevPure.moveHistory,
+        )
+    }
+
+    /**
+     * Maps a deterministically replayed `PureGameState` (from `DakPureEngine.replay(...)` in `< 1ms`)
+     * directly into `DakUiState` for instant 45-second reconnects and desync recovery.
+     */
+    private fun applyPureStateToUiStateInstant(
+        ui: DakUiState,
+        pure: PureGameState,
+        mySeat: SeatId,
+    ): DakUiState {
+        val uiPhase = when (pure.phase) {
+            PureGamePhase.DEAL_5, PureGamePhase.BIDDING -> GamePhase.BIDDING
+            PureGamePhase.SELECT_TRUMP -> GamePhase.HIDE_TRUMP
+            PureGamePhase.DEAL_8, PureGamePhase.PLAYING, PureGamePhase.TRICK_COMPLETE -> GamePhase.TRICK_PLAY
+            PureGamePhase.ROUND_OVER -> GamePhase.ROUND_SUMMARY
+            PureGamePhase.MATCH_OVER -> GamePhase.MATCH_OVER
+        }
+        val handsMap = SeatId.entries.associateWith { s ->
+            val raw = pure.hands[s.seatIndex].orEmpty()
+            if (s == mySeat) DakRulesAndAi.sortHand(raw) else raw
+        }
+        val bidsMap = pure.bidsBySeat.entries.associate { (seatIdx, rec) ->
+            val seat = SeatId.fromIndex(seatIdx)
+            seat to BidEntry(
+                seat = seat,
+                action = if (rec.isPass) BidActionType.PASS else BidActionType.BID,
+                amount = rec.amount,
+                isAutoSeven = rec.isForcedSeven,
+            )
+        }
+        val bidderSeat = pure.highestBidderSeat?.let { SeatId.fromIndex(it) }
+        val hiddenCardForUi = when {
+            pure.hiddenTrumpCard == null -> null
+            pure.isTrumpRevealed || bidderSeat == mySeat || ui.privateRoom.isHost -> pure.hiddenTrumpCard
+            else -> Card("hidden-masked", Suit.SPADES, 2)
+        }
+        val suitForUi = when {
+            pure.isTrumpRevealed || bidderSeat == mySeat || ui.privateRoom.isHost -> pure.trumpSuit
+            else -> null
+        }
+        val trumpState = TrumpState(
+            hiddenCard = hiddenCardForUi,
+            hiddenBy = bidderSeat,
+            isRevealed = pure.isTrumpRevealed,
+            revealedBy = pure.trumpRevealedBySeat?.let { SeatId.fromIndex(it) },
+            revealedOnTrick = pure.trumpRevealedOnTrick,
+            currentTrickNumber = pure.trickNumber.coerceAtLeast(1),
+            mustPlayRevealerSeat = pure.mustPlayTrumpSeat?.let { SeatId.fromIndex(it) },
+            revealStage = when {
+                pure.hiddenTrumpCard == null -> RevealStage.NONE
+                pure.isTrumpRevealed -> RevealStage.RETURNED
+                else -> RevealStage.HIDDEN
+            },
+            isAnimatingReveal = false,
+            cardInCenterSlot = pure.hiddenTrumpCard != null && !pure.isTrumpRevealed,
+            suit = suitForUi,
+        )
+        val centerCards = pure.currentTrick.associate { it.seat to it.card }
+        val plays = pure.currentTrick.map { TrickPlay(SeatId.fromIndex(it.seat), it.card) }
+        val dealer = SeatId.fromIndex(pure.dealerSeat)
+
+        return ui.copy(
+            phase = uiPhase,
+            roundNumber = pure.roundNumber,
+            dealerSeat = dealer,
+            biddingOrder = DakRulesAndAi.getOrderStartingRightOf(dealer),
+            hands = handsMap,
+            remainingDeckCount = pure.deckQueue.size,
+            bids = bidsMap,
+            highestBid = pure.highestBid,
+            highestBidder = bidderSeat,
+            currentBidderIndex = pure.bidTurnIndex,
+            currentBidderSeat = pure.biddingTurnSeat?.let { SeatId.fromIndex(it) },
+            activeTurnSeat = pure.currentTurnSeat?.let { SeatId.fromIndex(it) },
+            trump = trumpState,
+            trickNumber = pure.trickNumber,
+            leadSuit = pure.leadSuit,
+            centerTrickCards = centerCards,
+            currentTrickPlays = plays,
+            isTrickResolving = pure.phase == PureGamePhase.TRICK_COMPLETE,
+            roundTricksWon = mapOf(
+                TeamId.X to pure.tricksWon.first,
+                TeamId.Y to pure.tricksWon.second,
+            ),
+            cumulativePoints = mapOf(
+                TeamId.X to pure.teamScores.first,
+                TeamId.Y to pure.teamScores.second,
+            ),
+            matchWinnerTeam = pure.winnerTeam?.let { if (it == 0) TeamId.X else TeamId.Y },
+        )
+    }
+
+    /**
+     * Feeds an incoming compact `< 60B` `EngineAction` packet directly into `DakPureEngine.reduce(...)`
+     * on remote client devices and triggers animations, sound effects, and timers from `DomainEvent`s.
+     */
+    private fun applyRemoteEngineActionLive(action: EngineAction) {
+        pendingAckTimeoutJob?.cancel()
+        optimisticRollbackState = null
+        val currUi = _uiState.value
+
+        when (action) {
+            is EngineAction.StartRound -> {
+                clientAnimJob?.cancel()
+                val startWithScores = action.copy(
+                    targetScore = currUi.matchTargetScore,
+                    initialTeamScores = if (action.keepHistory) {
+                        (currUi.cumulativePoints[TeamId.X] ?: 0) to (currUi.cumulativePoints[TeamId.Y] ?: 0)
+                    } else {
+                        0 to 0
+                    },
+                )
+                val res = DakPureEngine.reduce(_pureState.value, startWithScores) as? EngineResult.Success ?: return
+                _pureState.value = res.newState
+                deckQueue = res.newState.deckQueue.toMutableList()
+                val started = res.domainEvents.filterIsInstance<DomainEvent.RoundStarted>().firstOrNull() ?: return
+
+                val dealer = SeatId.fromIndex(started.dealerSeat)
+                val order = DakRulesAndAi.getOrderStartingRightOf(dealer)
+                val mySeat = currUi.localSeat
+                val wave1BySeat = started.wave1Hands.mapKeys { SeatId.fromIndex(it.key) }
+
+                roundCardMemory.reset()
+                humanObserver.resetForNewRound()
+                if (!action.keepHistory) {
+                    hasRecordedCurrentMatchStats = false
+                }
+                val roomCode = currUi.privateRoom.roomCode
+                if (started.roundNumber == 1 && currUi.privateRoom.channel == PrivateChannel.ONLINE_ROOM && roomCode.length == 4) {
+                    prefsRepo.saveActiveOnlineSessionSync(
+                        roomCode = roomCode,
+                        playerId = localPlayerId,
+                        seat = mySeat,
+                        teamId = mySeat.team,
+                        isHost = false,
+                    )
+                }
+
+                _uiState.update { curr ->
+                    curr.copy(
+                        phase = GamePhase.DEALING_WAVE_1,
+                        matchMode = MatchMode.PRIVATE,
+                        roundNumber = started.roundNumber,
+                        dealerSeat = dealer,
+                        hands = SeatId.entries.associateWith { emptyList() },
+                        remainingDeckCount = 52,
+                        dealFlights = emptyList(),
+                        biddingOrder = order,
+                        currentBidderIndex = 0,
+                        currentBidderSeat = null,
+                        bids = emptyMap(),
+                        highestBid = null,
+                        highestBidder = null,
+                        activeTurnSeat = null,
+                        selectedCardId = null,
+                        trump = TrumpState(),
+                        trickNumber = 0,
+                        leadSuit = null,
+                        centerTrickCards = emptyMap(),
+                        currentTrickPlays = emptyList(),
+                        lastCompletedTrick = null,
+                        trickResolution = null,
+                        isTrickResolving = false,
+                        isWaitingForHostAck = false,
+                        pendingActionSeq = 0L,
+                        roundSummaryDeadlineMs = 0L,
+                        roundTricksWon = mapOf(TeamId.X to 0, TeamId.Y to 0),
+                        cumulativePoints = if (action.keepHistory) curr.cumulativePoints else mapOf(TeamId.X to 0, TeamId.Y to 0),
+                        roundHistory = if (action.keepHistory) curr.roundHistory else emptyList(),
+                        lastRoundScore = null,
+                        matchWinnerTeam = null,
+                        rematchRequestedBySeats = emptySet(),
+                        turnTimer = null,
+                        turnStartTimestamp = 0L,
+                        turnDeadlineEpochMs = 0L,
+                    )
+                }
+                ensureHostMigrationWatchdog()
+
+                clientAnimJob = viewModelScope.launch {
+                    order.forEachIndexed { seatIdx, seat ->
+                        val packet = wave1BySeat[seat].orEmpty()
+                        if (packet.isNotEmpty()) {
+                            val flight = DealFlight(
+                                id = "cdeal-${System.nanoTime()}-${seat.name}-5",
+                                toSeat = seat,
+                                spinDeg = if (seatIdx % 2 == 0) 18f else -18f,
+                            )
+                            sfx.playCardDeal()
+                            _uiState.update { s ->
+                                val nextHand = s.hands[seat].orEmpty() + packet
+                                s.copy(
+                                    hands = s.hands + (seat to if (seat == mySeat) DakRulesAndAi.sortHand(nextHand) else nextHand),
+                                    remainingDeckCount = (s.remainingDeckCount - packet.size).coerceAtLeast(32),
+                                    dealFlights = (s.dealFlights + flight).takeLast(6),
+                                )
+                            }
+                            delay(112L)
+                        }
+                    }
+                    delay(220L)
+                    val firstBidder = SeatId.fromIndex(started.firstBidderSeat)
+                    val timer = buildClientTurnTimer(firstBidder, GamePhase.BIDDING, "r${started.roundNumber}i0")
+                    _uiState.update {
+                        it.copy(
+                            phase = GamePhase.BIDDING,
+                            currentBidderIndex = 0,
+                            currentBidderSeat = firstBidder,
+                            activeTurnSeat = firstBidder,
+                            dealFlights = emptyList(),
+                            turnTimer = timer,
+                            turnStartTimestamp = timer?.turnStartTimestamp ?: 0L,
+                            turnDeadlineEpochMs = timer?.turnDeadlineEpochMs ?: 0L,
+                        )
+                    }
+                    if (firstBidder == mySeat) sfx.hapticTurnOrReveal()
+                    scheduleClientCountdownTicks(_uiState.value)
+                }
+            }
+
+            is EngineAction.PlaceBid -> {
+                if (_pureState.value.phase != PureGamePhase.BIDDING || _pureState.value.biddingTurnSeat != action.seat) {
+                    _pureState.value = syncPureStateFromUiState(currUi, _pureState.value.deckQueue)
+                        .copy(phase = PureGamePhase.BIDDING, biddingTurnSeat = action.seat)
+                }
+                val res = DakPureEngine.reduce(_pureState.value, action) as? EngineResult.Success
+                if (res != null) {
+                    _pureState.value = res.newState
+                }
+                applyAuthorityMoveLive(
+                    DakSyncCodec.AuthorityMove.Bid(
+                        seatIndex = action.seat,
+                        bid = action.bidAmount,
+                        seq = lastAppliedMoveSeq,
+                    ),
+                )
+            }
+
+            is EngineAction.PassBid -> {
+                if (_pureState.value.phase != PureGamePhase.BIDDING || _pureState.value.biddingTurnSeat != action.seat) {
+                    _pureState.value = syncPureStateFromUiState(currUi, _pureState.value.deckQueue)
+                        .copy(phase = PureGamePhase.BIDDING, biddingTurnSeat = action.seat)
+                }
+                val res = DakPureEngine.reduce(_pureState.value, action) as? EngineResult.Success
+                if (res != null) {
+                    _pureState.value = res.newState
+                }
+                applyAuthorityMoveLive(
+                    DakSyncCodec.AuthorityMove.Pass(
+                        seatIndex = action.seat,
+                        seq = lastAppliedMoveSeq,
+                    ),
+                )
+            }
+
+            is EngineAction.SelectTrump -> {
+                if (_pureState.value.phase != PureGamePhase.SELECT_TRUMP || _pureState.value.highestBidderSeat != action.seat) {
+                    _pureState.value = syncPureStateFromUiState(currUi, _pureState.value.deckQueue)
+                        .copy(phase = PureGamePhase.SELECT_TRUMP, highestBidderSeat = action.seat)
+                }
+                val res = DakPureEngine.reduce(_pureState.value, action) as? EngineResult.Success
+                if (res != null) {
+                    _pureState.value = res.newState
+                    val selected = res.domainEvents.filterIsInstance<DomainEvent.TrumpSelected>().firstOrNull()
+                    if (selected != null) {
+                        applyAuthorityMoveLive(
+                            DakSyncCodec.AuthorityMove.HideTrump(
+                                seatIndex = action.seat,
+                                seq = lastAppliedMoveSeq,
+                            ),
+                        )
+                        applyAuthorityMoveLive(
+                            DakSyncCodec.AuthorityMove.Wave23Deal(
+                                round = currUi.roundNumber,
+                                cards32 = selected.wave2And3Cards,
+                                seq = lastAppliedMoveSeq,
+                            ),
+                        )
+                        return
+                    }
+                }
+                applyAuthorityMoveLive(
+                    DakSyncCodec.AuthorityMove.HideTrump(
+                        seatIndex = action.seat,
+                        seq = lastAppliedMoveSeq,
+                    ),
+                )
+            }
+
+            is EngineAction.RevealTrump -> {
+                if (_pureState.value.phase != PureGamePhase.PLAYING || _pureState.value.currentTurnSeat != action.seat) {
+                    _pureState.value = syncPureStateFromUiState(currUi, _pureState.value.deckQueue)
+                        .copy(phase = PureGamePhase.PLAYING, currentTurnSeat = action.seat)
+                }
+                val res = DakPureEngine.reduce(_pureState.value, action) as? EngineResult.Success
+                val hiddenCard = if (res != null) {
+                    _pureState.value = res.newState
+                    res.domainEvents.filterIsInstance<DomainEvent.TrumpRevealed>().firstOrNull()?.hiddenCard
+                } else {
+                    _pureState.value.hiddenTrumpCard ?: currUi.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
+                }
+                if (hiddenCard != null) {
+                    applyAuthorityMoveLive(
+                        DakSyncCodec.AuthorityMove.ShowTrump(
+                            seatIndex = action.seat,
+                            hiddenCardCode = DakSyncCodec.encodeShortCardCode(hiddenCard),
+                            seq = lastAppliedMoveSeq,
+                        ),
+                    )
+                }
+            }
+
+            is EngineAction.PlayCard -> {
+                if (_pureState.value.phase != PureGamePhase.PLAYING || _pureState.value.currentTurnSeat != action.seat) {
+                    _pureState.value = syncPureStateFromUiState(currUi, _pureState.value.deckQueue)
+                        .copy(phase = PureGamePhase.PLAYING, currentTurnSeat = action.seat)
+                }
+                val res = DakPureEngine.reduce(_pureState.value, action) as? EngineResult.Success
+                if (res != null) {
+                    _pureState.value = res.newState
+                }
+                applyAuthorityMoveLive(
+                    DakSyncCodec.AuthorityMove.PlayCard(
+                        seatIndex = action.seat,
+                        cardCode = DakSyncCodec.encodeShortCardCode(action.card),
+                        isShowTrump = currUi.trump.mustPlayRevealerSeat?.seatIndex == action.seat,
+                        seq = lastAppliedMoveSeq,
+                    ),
+                )
+            }
+
+            is EngineAction.CollectTrick -> {
+                if (_pureState.value.phase == PureGamePhase.TRICK_COMPLETE) {
+                    val res = DakPureEngine.reduce(_pureState.value, EngineAction.CollectTrick) as? EngineResult.Success
+                    if (res != null) {
+                        _pureState.value = res.newState
+                        val autoReveal = res.domainEvents
+                            .filterIsInstance<DomainEvent.TrumpRevealed>()
+                            .firstOrNull { it.isAutoTrick13 }
+                        if (autoReveal != null) {
+                            applyAuthorityMoveLive(
+                                DakSyncCodec.AuthorityMove.ShowTrump(
+                                    seatIndex = autoReveal.revealedBySeat,
+                                    hiddenCardCode = DakSyncCodec.encodeShortCardCode(autoReveal.hiddenCard),
+                                    seq = lastAppliedMoveSeq,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Automatic Host Migration Watchdog (fires if Host disconnects or stalls > 5 seconds).
      */
     private fun ensureHostMigrationWatchdog() {
@@ -3291,20 +3794,50 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             viewModelScope.launch(bgCodecDispatcher) {
                 var workingState = _uiState.value
+                var workingPure = syncPureStateFromUiState(workingState, _pureState.value.deckQueue)
                 var maxSeq = lastAppliedMoveSeq
+                val engineReplayBatch = ArrayList<EngineAction>()
                 moves.forEach { (mSeq, mJson) ->
-                    val decoded = DakSyncCodec.decodeAuthorityMove(mJson)
-                    val seq = decoded?.seq?.takeIf { it > 0L } ?: mSeq
-                    if (seq > maxSeq && decoded != null) {
-                        workingState = foldMoveIntoStateInstant(workingState, decoded, workingState.localSeat)
-                        maxSeq = seq
+                    val engineDecoded = DakSyncCodec.decodeEngineAction(mJson)
+                    if (engineDecoded != null) {
+                        val (pktSeq, engineAction) = engineDecoded
+                        val seq = if (pktSeq > 0L) pktSeq else mSeq
+                        if (seq > maxSeq) {
+                            engineReplayBatch.add(engineAction)
+                            maxSeq = seq
+                        }
+                    } else {
+                        val decoded = DakSyncCodec.decodeAuthorityMove(mJson)
+                        val seq = decoded?.seq?.takeIf { it > 0L } ?: mSeq
+                        if (seq > maxSeq && decoded != null) {
+                            if (engineReplayBatch.isNotEmpty()) {
+                                val rep = DakPureEngine.replay(workingPure, engineReplayBatch)
+                                if (rep is EngineResult.Success) {
+                                    workingPure = rep.newState
+                                    workingState = applyPureStateToUiStateInstant(workingState, workingPure, workingState.localSeat)
+                                }
+                                engineReplayBatch.clear()
+                            }
+                            workingState = foldMoveIntoStateInstant(workingState, decoded, workingState.localSeat)
+                            workingPure = syncPureStateFromUiState(workingState, workingPure.deckQueue)
+                            maxSeq = seq
+                        }
                     }
+                }
+                if (engineReplayBatch.isNotEmpty()) {
+                    val rep = DakPureEngine.replay(workingPure, engineReplayBatch)
+                    if (rep is EngineResult.Success) {
+                        workingPure = rep.newState
+                        workingState = applyPureStateToUiStateInstant(workingState, workingPure, workingState.localSeat)
+                    }
+                    engineReplayBatch.clear()
                 }
                 if (!workingState.trump.isRevealed && !authorityHiddenTrumpCode.isNullOrBlank()) {
                     DakSyncCodec.decodeShortCardCode(authorityHiddenTrumpCode)?.let { hiddenCard ->
                         workingState = workingState.copy(
                             trump = workingState.trump.copy(hiddenCard = hiddenCard, suit = hiddenCard.suit)
                         )
+                        workingPure = workingPure.copy(hiddenTrumpCard = hiddenCard, trumpSuit = hiddenCard.suit)
                     }
                 }
 
@@ -3312,8 +3845,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 hostMoveSeq.set(maxSeq)
                 hostStateSeq.set(maxOf(hostStateSeq.get(), workingState.stateSeq))
 
-                if (workingState.phase in setOf(GamePhase.DEALING_WAVE_1, GamePhase.BIDDING, GamePhase.HIDE_TRUMP)) {
+                if (workingPure.deckQueue.isNotEmpty()) {
+                    deckQueue = workingPure.deckQueue.toMutableList()
+                } else if (workingState.phase in setOf(GamePhase.DEALING_WAVE_1, GamePhase.BIDDING, GamePhase.HIDE_TRUMP)) {
                     deckQueue = reconstructMissingDeck(workingState)
+                    workingPure = workingPure.copy(deckQueue = deckQueue.toList())
                 }
 
                 remoteHumanSeats.clear()
@@ -3344,6 +3880,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.Main.immediate) {
                     hostWatchdogJob?.cancel()
                     hostWatchdogJob = null
+                    _pureState.value = workingPure
                     _uiState.value = promoted
                     migrationInFlight = false
                     emitAuthorityMove(
@@ -3618,6 +4155,29 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Broadcasts a compact `< 60 byte` `EngineAction` packet (`SR`, `BID`, `PASS`, `TRUMP`, `SHOW`, `PLAY`, `COL`)
+     * to all connected Online Room or Nearby Bluetooth peers BEFORE local animation delays.
+     */
+    private fun emitEngineActionMove(action: EngineAction) {
+        if (!isActiveMultiplayerHost()) return
+        val room = _uiState.value.privateRoom
+        val seq = hostMoveSeq.incrementAndGet()
+        viewModelScope.launch(bgCodecDispatcher) {
+            val json = DakSyncCodec.encodeEngineAction(action, seq = seq)
+            when (room.channel) {
+                PrivateChannel.ONLINE_ROOM -> {
+                    if (room.roomCode.length == 4) {
+                        onlineRoomManager.appendMove(room.roomCode, seq, json)
+                    }
+                }
+                PrivateChannel.BLUETOOTH_NEARBY -> {
+                    nearbyBluetoothManager.broadcastJson(json)
+                }
+            }
+        }
+    }
+
     private fun emitAuthorityMove(move: DakSyncCodec.AuthorityMove) {
         if (!isActiveMultiplayerHost()) return
         val room = _uiState.value.privateRoom
@@ -3785,6 +4345,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     offlineResumePromptOpen = false,
                 )
                 _uiState.value = restoredState
+                _pureState.value = syncPureStateFromUiState(restoredState, deckQueue)
                 roundCardMemory.reset()
                 humanObserver.resetForNewRound()
                 restoredState.currentTrickPlays.forEach { play ->
@@ -4156,23 +4717,49 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        val freshDeck = DakRulesAndAi.createShuffledDeck(
-            previousHands = previousRoundHands,
-            dealerSeat = dealerSeat,
-        )
-        deckQueue = freshDeck.toMutableList()
-        previousRoundHands = DakRulesAndAi.previewPacketDealtHands(freshDeck, dealerSeat)
+        // Select a cryptographically unbiased seed, rejecting >= 9 identical cards from previousRoundHands
+        var chosenSeed = DeckEngine.generateSecureSeed()
+        var chosenDeck = DeckEngine.createDeterministicUnbiasedDeck(chosenSeed)
+        if (previousRoundHands.isNotEmpty()) {
+            for (attempt in 1..5) {
+                val preview = DakRulesAndAi.previewPacketDealtHands(chosenDeck, dealerSeat)
+                val highRepeat = preview.entries.any { (seat, hand) ->
+                    val prevIds = previousRoundHands[seat].orEmpty()
+                    prevIds.isNotEmpty() && hand.count { it.id in prevIds } >= 9
+                }
+                if (!highRepeat) break
+                chosenSeed = DeckEngine.generateSecureSeed()
+                chosenDeck = DeckEngine.createDeterministicUnbiasedDeck(chosenSeed)
+            }
+        }
+        previousRoundHands = DakRulesAndAi.previewPacketDealtHands(chosenDeck, dealerSeat)
             .mapValues { (_, cards) -> cards.map { it.id }.toSet() }
+
+        val currSnap = _uiState.value
+        val initialScores = if (keepHistory) {
+            (currSnap.cumulativePoints[TeamId.X] ?: 0) to (currSnap.cumulativePoints[TeamId.Y] ?: 0)
+        } else {
+            0 to 0
+        }
+        val startAction = EngineAction.StartRound(
+            seed = chosenSeed,
+            dealerSeat = dealerSeat.seatIndex,
+            roundNumber = roundNumber,
+            targetScore = currSnap.matchTargetScore,
+            initialTeamScores = initialScores,
+            keepHistory = keepHistory,
+        )
+        val startRes = DakPureEngine.reduce(_pureState.value, startAction) as? EngineResult.Success ?: return
+        _pureState.value = startRes.newState
+        val roundStartedEvent = startRes.domainEvents.filterIsInstance<DomainEvent.RoundStarted>().first()
+        deckQueue = startRes.newState.deckQueue.toMutableList()
+
         val biddingOrder = DakRulesAndAi.getOrderStartingRightOf(dealerSeat)
         val resolvedLocalSeat = if (mode == MatchMode.OFFLINE) SeatId.SOUTH else _uiState.value.localSeat
-
-        // Extract Wave 1 (5 cards x 4) immediately so `ROUND_DEAL` broadcasts at t=0ms BEFORE animations!
-        val wave1Map = LinkedHashMap<SeatId, List<Card>>(4)
-        for (s in biddingOrder) {
-            val take = 5.coerceAtMost(deckQueue.size)
-            val pkt = ArrayList<Card>(take)
-            repeat(take) { pkt.add(deckQueue.removeAt(0)) }
-            wave1Map[s] = pkt
+        val wave1Map = LinkedHashMap<SeatId, List<Card>>(4).apply {
+            for (s in biddingOrder) {
+                put(s, roundStartedEvent.wave1Hands[s.seatIndex].orEmpty())
+            }
         }
 
         _uiState.update { curr ->
@@ -4229,20 +4816,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             hostMoveSeq.set(0L)
             lastAppliedMoveSeq = 0L
-            emitAuthorityMove(
-                DakSyncCodec.AuthorityMove.RoundDeal(
-                    round = roundNumber,
-                    dealerIndex = dealerSeat.seatIndex,
-                    hostSeatIndex = resolvedLocalSeat.seatIndex,
-                    keepHistory = keepHistory,
-                    wave1BySeatIndex = wave1Map.mapKeys { it.key.seatIndex },
-                    playerNamesBySeatIndex = names.mapKeys { it.key.seatIndex },
-                    teamXName = teams[TeamId.X] ?: "Team X",
-                    teamYName = teams[TeamId.Y] ?: "Team Y",
-                    remoteHumanIndices = remoteHumanSeats.map { it.seatIndex }.toSet(),
-                    seq = hostMoveSeq.incrementAndGet(),
-                )
-            )
+            // Broadcast compact < 60B EngineAction.StartRound ("SR") packet BEFORE local deal animation
+            emitEngineActionMove(startAction)
         }
 
         // Phase 1: Animate dealing 5 cards per player starting to the right of Dealer
@@ -4251,7 +4826,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (mode == MatchMode.PRIVATE && _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM && _uiState.value.privateRoom.isHost) {
                 prefsRepo.saveHostDeckBackupSync(DakSyncCodec.encodeDeckList(deckQueue))
             }
-            val firstBidder = dealerSeat.nextRightSeat()
+            val firstBidder = SeatId.fromIndex(roundStartedEvent.firstBidderSeat)
             _uiState.update {
                 it.copy(
                     phase = GamePhase.BIDDING,
@@ -4329,7 +4904,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Submits a Bid (7..13) or Pass for `seat`.
+     * Submits a Bid (7..13) or Pass for `seat` through `DakPureEngine.reduce(...)`.
      * Enforces dealer-last order `(dealer + 1) % 4` -> ... -> `dealerSeat` and Forced-7 if first 3 pass.
      */
     fun submitBidAction(seat: SeatId, action: BidActionType, amount: Int? = null): Boolean {
@@ -4390,12 +4965,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         val curr = _uiState.value
         if (curr.phase != GamePhase.BIDDING) return false
-        val expectedSeat = curr.currentBidderSeat
-            ?: curr.biddingOrder.getOrNull(curr.currentBidderIndex)
-            ?: return false
-        if (seat != expectedSeat) return false
+        if (_pureState.value.phase != PureGamePhase.BIDDING) {
+            _pureState.value = syncPureStateFromUiState(curr, deckQueue)
+        }
 
-        val mustAutoSeven = (expectedSeat == curr.dealerSeat || curr.currentBidderIndex == 3) && curr.highestBid == null
+        val mustAutoSeven = DakPureEngine.isDealerForcedSeven(_pureState.value, seat.seatIndex) ||
+            ((seat == curr.dealerSeat || curr.currentBidderIndex == 3) && curr.highestBid == null)
         val resolvedAction = if (mustAutoSeven) BidActionType.BID else action
         val resolvedAmount = if (mustAutoSeven) {
             if (action == BidActionType.BID && amount != null && amount in 7..13) amount else 7
@@ -4403,25 +4978,26 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             amount
         }
 
-        if (resolvedAction == BidActionType.BID) {
+        val engineAction: EngineAction = if (resolvedAction == BidActionType.BID) {
             val bidVal = resolvedAmount ?: return false
-            if (bidVal !in 7..13) return false
-            if (curr.highestBid != null && bidVal <= curr.highestBid) return false
+            EngineAction.PlaceBid(seat = seat.seatIndex, bidAmount = bidVal)
+        } else {
+            EngineAction.PassBid(seat = seat.seatIndex)
         }
+
+        val res = DakPureEngine.reduce(_pureState.value, engineAction)
+        if (res is EngineResult.Rejected) return false
+        val success = res as EngineResult.Success
+        _pureState.value = success.newState
 
         sfx.playBidPop()
         if (seat == curr.localSeat) sfx.haptic(12)
         turnTimeoutJob?.cancel()
         countdownTickJob?.cancel()
 
-        // Emit compact move BEFORE local UI timers/delays
+        // Emit compact < 60B EngineAction ("BID" / "PASS") BEFORE local UI timers/delays
         if (isActiveMultiplayerHost()) {
-            val move = if (resolvedAction == BidActionType.BID && resolvedAmount != null) {
-                DakSyncCodec.AuthorityMove.Bid(seat.seatIndex, resolvedAmount, hostMoveSeq.incrementAndGet())
-            } else {
-                DakSyncCodec.AuthorityMove.Pass(seat.seatIndex, hostMoveSeq.incrementAndGet())
-            }
-            emitAuthorityMove(move)
+            emitEngineActionMove(engineAction)
         }
 
         val entry = BidEntry(
@@ -4431,13 +5007,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             isAutoSeven = mustAutoSeven && resolvedAmount == 7,
         )
 
-        val newHighestBid = if (resolvedAction == BidActionType.BID) resolvedAmount else curr.highestBid
-        val newHighestBidder = if (resolvedAction == BidActionType.BID) seat else curr.highestBidder
-        val nextIndex = curr.currentBidderIndex + 1
-
-        if (nextIndex >= 4) {
-            val winnerSeat = newHighestBidder ?: curr.dealerSeat
-            val finalBid = newHighestBid ?: 7
+        val biddingCompleted = success.domainEvents.filterIsInstance<DomainEvent.BiddingCompleted>().firstOrNull()
+        if (biddingCompleted != null) {
+            val winnerSeat = SeatId.fromIndex(biddingCompleted.highestBidderSeat)
+            val finalBid = biddingCompleted.highestBid
             humanObserver.observeWinningBid(
                 bidderSeat = winnerSeat,
                 bidAmount = finalBid,
@@ -4460,12 +5033,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
             autoSaveOfflineMatchAsync()
         } else {
-            val nextSeat = expectedSeat.nextRightSeat()
+            val nextSeatIdx = success.newState.biddingTurnSeat ?: seat.nextRightSeat().seatIndex
+            val nextSeat = SeatId.fromIndex(nextSeatIdx)
+            val nextIndex = success.newState.bidTurnIndex
             _uiState.update {
                 it.copy(
                     bids = it.bids + (seat to entry),
-                    highestBid = newHighestBid,
-                    highestBidder = newHighestBidder,
+                    highestBid = success.newState.highestBid,
+                    highestBidder = success.newState.highestBidderSeat?.let { idx -> SeatId.fromIndex(idx) },
                     currentBidderIndex = nextIndex,
                     currentBidderSeat = nextSeat,
                     activeTurnSeat = nextSeat,
@@ -4478,9 +5053,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Commits 1 card from the highest bidder's 5-card hand as Hidden Trump,
-     * applies symmetric Post-Bid Fair Trump Distribution Guard on the 32 undealt cards,
-     * broadcasts `HIDE` + `W23` moves immediately BEFORE delays, and animates Wave 2 (4) + Wave 3 (4).
+     * Commits 1 card from the highest bidder's 5-card hand as Hidden Trump via `DakPureEngine.reduce(SelectTrump)`,
+     * applies deterministic Post-Bid Fair Trump Distribution Guard on the 32 undealt cards,
+     * broadcasts `< 60B` `TRUMP` packet immediately BEFORE delays, and animates Wave 2 (4) + Wave 3 (4).
      */
     fun commitHiddenTrump(seat: SeatId, cardId: String): Boolean {
         if (isRemoteClient()) {
@@ -4521,60 +5096,64 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         val curr = _uiState.value
         if (curr.phase != GamePhase.HIDE_TRUMP || curr.highestBidder != seat) return false
-        val card = curr.hands[seat]?.firstOrNull { it.id == cardId } ?: return false
+        if (_pureState.value.phase != PureGamePhase.SELECT_TRUMP) {
+            _pureState.value = syncPureStateFromUiState(curr, deckQueue)
+        }
+        val card = _pureState.value.hands[seat.seatIndex]?.firstOrNull { it.id == cardId }
+            ?: curr.hands[seat]?.firstOrNull { it.id == cardId }
+            ?: return false
+
+        val selectAction = EngineAction.SelectTrump(
+            seat = seat.seatIndex,
+            suit = card.suit,
+            cardId = card.id,
+        )
+        val res = DakPureEngine.reduce(_pureState.value, selectAction)
+        if (res is EngineResult.Rejected) return false
+        val success = res as EngineResult.Success
+        _pureState.value = success.newState
+        val selectedEvent = success.domainEvents.filterIsInstance<DomainEvent.TrumpSelected>().first()
+        val guarded32 = selectedEvent.wave2And3Cards
+        deckQueue = guarded32.toMutableList()
 
         sfx.playTrumpHide()
         if (seat == curr.localSeat) sfx.haptic(16)
         turnTimeoutJob?.cancel()
         countdownTickJob?.cancel()
 
-        // Symmetric Post-Bid Fair Trump Distribution Guard on the remaining 32 undealt cards
-        val guarded32 = DeckEngine.dealRemaining32WithFairTrumpGuard(
-            undealt32Cards = deckQueue.toList(),
-            initialHandsWithHiddenIncluded = curr.hands,
-            bidderSeat = seat,
-            dealerSeat = curr.dealerSeat,
-            trumpSuit = card.suit,
-        )
-        deckQueue = guarded32.toMutableList()
-
-        // Broadcast HIDE + W23 BEFORE local animation delays
+        // Broadcast compact < 60B TRUMP packet BEFORE local animation delays
         if (isActiveMultiplayerHost()) {
             val room = curr.privateRoom
             if (room.channel == PrivateChannel.ONLINE_ROOM && room.roomCode.length == 4) {
                 onlineRoomManager.storeAuthorityHiddenTrump(
                     room.roomCode,
-                    DakSyncCodec.encodeShortCardCode(card),
+                    DakSyncCodec.encodeShortCardCode(selectedEvent.hiddenCard),
                 )
             }
-            emitAuthorityMove(
-                DakSyncCodec.AuthorityMove.HideTrump(
-                    seatIndex = seat.seatIndex,
-                    seq = hostMoveSeq.incrementAndGet(),
-                )
-            )
-            emitAuthorityMove(
-                DakSyncCodec.AuthorityMove.Wave23Deal(
-                    round = curr.roundNumber,
-                    cards32 = guarded32,
-                    seq = hostMoveSeq.incrementAndGet(),
+            emitEngineActionMove(
+                EngineAction.SelectTrump(
+                    seat = seat.seatIndex,
+                    suit = selectedEvent.trumpSuit,
+                    cardId = selectedEvent.hiddenCard.id,
                 )
             )
         }
 
         _uiState.update { prev ->
-            val remaining = prev.hands[seat].orEmpty().filterNot { it.id == cardId }
+            val remaining = prev.hands[seat].orEmpty().filterNot { it.id == selectedEvent.hiddenCard.id }
             prev.copy(
                 hands = prev.hands + (seat to if (seat == prev.localSeat) DakRulesAndAi.sortHand(remaining) else remaining),
                 trump = TrumpState(
-                    hiddenCard = card,
+                    hiddenCard = selectedEvent.hiddenCard,
                     hiddenBy = seat,
                     isRevealed = false,
                     revealedBy = null,
+                    revealedOnTrick = null,
+                    currentTrickNumber = 1,
                     revealStage = RevealStage.HIDDEN,
                     isAnimatingReveal = false,
                     cardInCenterSlot = true,
-                    suit = card.suit,
+                    suit = selectedEvent.trumpSuit,
                 ),
                 selectedCardId = null,
                 activeTurnSeat = null,
@@ -4599,8 +5178,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 prefsRepo.saveHostDeckBackupSync(DakSyncCodec.encodeDeckList(deckQueue))
             }
 
-            val bidder = _uiState.value.highestBidder ?: _uiState.value.dealerSeat
-            val firstLeader = bidder.nextRightSeat()
+            val firstLeader = SeatId.fromIndex(selectedEvent.firstLeaderSeat)
             _uiState.update {
                 it.copy(
                     phase = GamePhase.TRICK_PLAY,
@@ -4623,9 +5201,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Triggers Show Trump:
+     * Triggers Show Trump via `DakPureEngine.reduce(RevealTrump)`:
      * 1. Validates `triggeredBy` has 0 cards of `leadSuit` (unless auto-revealing at trick 13).
-     * 2. Immediately broadcasts `AuthorityMove.ShowTrump` BEFORE reveal animation delays.
+     * 2. Immediately broadcasts `< 60B` `SHOW` packet BEFORE reveal animation delays.
      * 3. Plays center 3D `rotationY` flip -> glide-back animation and returns hidden card to bidder's hand.
      */
     fun triggerShowTrump(triggeredBy: SeatId): Boolean {
@@ -4653,21 +5231,30 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         val curr = _uiState.value
         if (curr.phase != GamePhase.TRICK_PLAY) return false
-        val hiddenCard = curr.trump.hiddenCard ?: return false
-        val bidderSeat = curr.trump.hiddenBy ?: return false
+        val hiddenCard = curr.trump.hiddenCard ?: _pureState.value.hiddenTrumpCard ?: return false
+        val bidderSeat = curr.trump.hiddenBy ?: curr.highestBidder ?: return false
         if (curr.trump.isRevealed) return false
 
         val isTrick13AutoReveal = curr.trickNumber == 13 && curr.leadSuit == null
         if (!isTrick13AutoReveal) {
-            if (curr.activeTurnSeat != triggeredBy) return false
-            val hand = curr.hands[triggeredBy].orEmpty()
-            if (!DakRulesAndAi.canTriggerShowTrump(hand, curr.leadSuit, curr.trump)) return false
+            if (_pureState.value.phase != PureGamePhase.PLAYING) {
+                _pureState.value = syncPureStateFromUiState(curr, deckQueue)
+            }
+            val revealAction = EngineAction.RevealTrump(seat = triggeredBy.seatIndex)
+            val res = DakPureEngine.reduce(_pureState.value, revealAction)
+            if (res is EngineResult.Rejected) return false
+            _pureState.value = (res as EngineResult.Success).newState
+
             roundCardMemory.recordShowTrumpVoid(triggeredBy, curr.leadSuit)
             humanObserver.observeTrumpReveal(
                 revealerSeat = triggeredBy,
                 trickNumber = curr.trickNumber.coerceAtLeast(1),
                 isHumanSeat = isHumanSeat(triggeredBy, curr),
             )
+            // Emit compact < 60B SHOW packet BEFORE 620ms flip + 360ms glide-back animations
+            if (isActiveMultiplayerHost()) {
+                emitEngineActionMove(revealAction)
+            }
         }
 
         sfx.playTrumpReveal()
@@ -4676,23 +5263,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         countdownTickJob?.cancel()
         aiJob?.cancel()
 
-        // Emit compact SHOW move BEFORE 620ms flip + 360ms glide-back animations
-        if (isActiveMultiplayerHost()) {
-            emitAuthorityMove(
-                DakSyncCodec.AuthorityMove.ShowTrump(
-                    seatIndex = triggeredBy.seatIndex,
-                    hiddenCardCode = DakSyncCodec.encodeShortCardCode(hiddenCard),
-                    seq = hostMoveSeq.incrementAndGet(),
-                )
-            )
-        }
-
+        val trickNo = curr.trickNumber.coerceAtLeast(1)
         _uiState.update { prev ->
             prev.copy(
                 selectedCardId = null,
                 trump = prev.trump.copy(
                     isRevealed = true,
                     revealedBy = triggeredBy,
+                    revealedOnTrick = _pureState.value.trumpRevealedOnTrick ?: trickNo,
+                    currentTrickNumber = trickNo,
                     mustPlayRevealerSeat = if (isTrick13AutoReveal) null else triggeredBy,
                     revealStage = RevealStage.FLIPPING,
                     isAnimatingReveal = true,
@@ -4819,25 +5398,30 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             seat.seatIndex in curr.centerTrickCards
         ) return false
 
+        if (_pureState.value.phase != PureGamePhase.PLAYING || _pureState.value.currentTurnSeat != seat.seatIndex) {
+            _pureState.value = syncPureStateFromUiState(curr, deckQueue)
+        }
         val seatHand = curr.hands[seat].orEmpty()
-        val legal = DakRulesAndAi.getLegalCards(seatHand, curr.leadSuit, curr.trump, seat)
-        val card = legal.firstOrNull { it.id == cardId } ?: return false
+        val candidateCard = _pureState.value.hands[seat.seatIndex]?.firstOrNull { it.id == cardId }
+            ?: seatHand.firstOrNull { it.id == cardId }
+            ?: return false
+
+        val playAction = EngineAction.PlayCard(seat = seat.seatIndex, card = candidateCard)
+        val res = DakPureEngine.reduce(_pureState.value, playAction)
+        if (res is EngineResult.Rejected) return false
+        val success = res as EngineResult.Success
+        _pureState.value = success.newState
+        val cardPlayedEvent = success.domainEvents.filterIsInstance<DomainEvent.CardPlayed>().first()
+        val card = cardPlayedEvent.card
 
         sfx.playCardTap()
         if (seat == curr.localSeat) sfx.haptic(12)
         turnTimeoutJob?.cancel()
         countdownTickJob?.cancel()
 
-        // Emit compact <40B PLAY move BEFORE any 900ms / 380ms trick sweep delays
+        // Emit compact < 60B PLAY EngineAction BEFORE any 900ms / 380ms trick sweep delays
         if (isActiveMultiplayerHost()) {
-            emitAuthorityMove(
-                DakSyncCodec.AuthorityMove.PlayCard(
-                    seatIndex = seat.seatIndex,
-                    cardCode = DakSyncCodec.encodeShortCardCode(card),
-                    isShowTrump = curr.trump.mustPlayRevealerSeat == seat,
-                    seq = hostMoveSeq.incrementAndGet(),
-                )
-            )
+            emitEngineActionMove(EngineAction.PlayCard(seat = seat.seatIndex, card = card))
         }
 
         if (curr.currentTrickPlays.isEmpty()) {
@@ -4853,11 +5437,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         val nextCenterCards = curr.centerTrickCards + (seat.seatIndex to card)
         val nextPlays = curr.currentTrickPlays.filterNot { it.seat == seat } + TrickPlay(seat = seat, card = card)
-        val nextLeadSuit = curr.leadSuit ?: card.suit
+        val nextLeadSuit = cardPlayedEvent.leadSuit
         val updatedHand = seatHand.filterNot { it.id == card.id }
 
-        if (nextCenterCards.size < 4) {
-            val nextSeat = seat.nextRightSeat()
+        val trickCompletedEvent = success.domainEvents.filterIsInstance<DomainEvent.TrickCompleted>().firstOrNull()
+        if (trickCompletedEvent == null) {
+            val nextSeat = SeatId.fromIndex(cardPlayedEvent.nextTurnSeat ?: seat.nextRightSeat().seatIndex)
             _uiState.update { prev ->
                 prev.copy(
                     hands = prev.hands + (seat to updatedHand),
@@ -4866,22 +5451,27 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     currentTrickPlays = nextPlays,
                     activeTurnSeat = nextSeat,
                     selectedCardId = null,
-                    trump = prev.trump.copy(mustPlayRevealerSeat = null),
+                    trump = prev.trump.copy(
+                        mustPlayRevealerSeat = null,
+                        currentTrickNumber = prev.trickNumber.coerceAtLeast(1),
+                    ),
                 )
             }
             activateTurnTimerAndAi()
             autoSaveOfflineMatchAsync()
         } else {
-            val activeTrumpSuit = if (curr.trump.isRevealed) (curr.trump.suit ?: curr.trump.hiddenCard?.suit) else null
-            val winnerPlay = DakRulesAndAi.determineTrickWinner(nextPlays, activeTrumpSuit)
-                ?: nextPlays.first()
-            val winningTeam = winnerPlay.seat.team
+            val winnerSeat = SeatId.fromIndex(trickCompletedEvent.winnerSeat)
+            val winningTeam = if (trickCompletedEvent.winningTeam == 0) TeamId.X else TeamId.Y
+            val winningCardId = trickCompletedEvent.trickCards
+                .firstOrNull { it.seat == trickCompletedEvent.winnerSeat }?.card?.id ?: card.id
             humanObserver.observeTrickWon(winningTeam)
 
             sfx.playTrickWin()
             _uiState.update { prev ->
-                val newTricksWon = prev.roundTricksWon +
-                    (winningTeam to ((prev.roundTricksWon[winningTeam] ?: 0) + 1))
+                val newTricksWon = mapOf(
+                    TeamId.X to trickCompletedEvent.tricksWon.first,
+                    TeamId.Y to trickCompletedEvent.tricksWon.second,
+                )
                 prev.copy(
                     hands = prev.hands + (seat to updatedHand),
                     leadSuit = nextLeadSuit,
@@ -4896,15 +5486,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     roundTricksWon = newTricksWon,
                     trump = prev.trump.copy(mustPlayRevealerSeat = null),
                     trickResolution = TrickResolution(
-                        winnerSeat = winnerPlay.seat,
+                        winnerSeat = winnerSeat,
                         winningTeam = winningTeam,
-                        winningCardId = winnerPlay.card.id,
+                        winningCardId = winningCardId,
                         sweeping = false,
                     ),
                 )
             }
 
-            maybeTriggerBotReaction(winnerPlay.seat)
+            maybeTriggerBotReaction(winnerSeat)
 
             matchJob = viewModelScope.launch {
                 delay(900L)
@@ -4918,39 +5508,84 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val completed = LastCompletedTrick(
                     trickNumber = snapshot.trickNumber,
                     plays = nextPlays,
-                    winnerSeat = winnerPlay.seat,
+                    winnerSeat = winnerSeat,
                     winningTeam = winningTeam,
                 )
 
-                if (snapshot.trickNumber >= 13) {
-                    finishRound(completed)
-                } else {
-                    val nextTrick = snapshot.trickNumber + 1
-                    _uiState.update { prev ->
-                        prev.copy(
-                            centerTrickCards = emptyMap(),
-                            currentTrickPlays = emptyList(),
-                            leadSuit = null,
-                            lastCompletedTrick = completed,
-                            trickResolution = null,
-                        )
+                val collectRes = DakPureEngine.reduce(_pureState.value, EngineAction.CollectTrick)
+                if (collectRes is EngineResult.Success) {
+                    _pureState.value = collectRes.newState
+                    if (isActiveMultiplayerHost()) {
+                        emitEngineActionMove(EngineAction.CollectTrick)
                     }
-                    delay(20L)
-                    _uiState.update { prev ->
-                        prev.copy(
-                            trickNumber = nextTrick,
-                            isTrickResolving = false,
-                            activeTurnSeat = winnerPlay.seat,
-                        )
-                    }
-
-                    val post = _uiState.value
-                    if (nextTrick == 13 && !post.trump.isRevealed && post.trump.hiddenCard != null) {
-                        triggerShowTrump(post.trump.hiddenBy ?: winnerPlay.seat)
+                    val roundEnded = collectRes.domainEvents.filterIsInstance<DomainEvent.RoundEnded>().firstOrNull()
+                    if (roundEnded != null || snapshot.trickNumber >= 13) {
+                        finishRound(completed, pureRoundEnded = roundEnded)
                     } else {
-                        activateTurnTimerAndAi()
-                        broadcastAuthoritativeStateIfNeeded()
-                        autoSaveOfflineMatchAsync()
+                        val collected = collectRes.domainEvents.filterIsInstance<DomainEvent.TrickCollected>().firstOrNull()
+                        val nextTrick = collected?.nextTrickNumber ?: (snapshot.trickNumber + 1)
+                        val autoReveal = collectRes.domainEvents
+                            .filterIsInstance<DomainEvent.TrumpRevealed>()
+                            .firstOrNull { it.isAutoTrick13 }
+                        _uiState.update { prev ->
+                            prev.copy(
+                                centerTrickCards = emptyMap(),
+                                currentTrickPlays = emptyList(),
+                                leadSuit = null,
+                                lastCompletedTrick = completed,
+                                trickResolution = null,
+                            )
+                        }
+                        delay(20L)
+                        _uiState.update { prev ->
+                            prev.copy(
+                                trickNumber = nextTrick,
+                                isTrickResolving = false,
+                                activeTurnSeat = winnerSeat,
+                                trump = prev.trump.copy(currentTrickNumber = nextTrick),
+                            )
+                        }
+
+                        val post = _uiState.value
+                        if (autoReveal != null || (nextTrick == 13 && !post.trump.isRevealed && post.trump.hiddenCard != null)) {
+                            triggerShowTrump(post.trump.hiddenBy ?: winnerSeat)
+                        } else {
+                            activateTurnTimerAndAi()
+                            broadcastAuthoritativeStateIfNeeded()
+                            autoSaveOfflineMatchAsync()
+                        }
+                    }
+                } else {
+                    if (snapshot.trickNumber >= 13) {
+                        finishRound(completed)
+                    } else {
+                        val nextTrick = snapshot.trickNumber + 1
+                        _uiState.update { prev ->
+                            prev.copy(
+                                centerTrickCards = emptyMap(),
+                                currentTrickPlays = emptyList(),
+                                leadSuit = null,
+                                lastCompletedTrick = completed,
+                                trickResolution = null,
+                            )
+                        }
+                        delay(20L)
+                        _uiState.update { prev ->
+                            prev.copy(
+                                trickNumber = nextTrick,
+                                isTrickResolving = false,
+                                activeTurnSeat = winnerSeat,
+                                trump = prev.trump.copy(currentTrickNumber = nextTrick),
+                            )
+                        }
+                        val post = _uiState.value
+                        if (nextTrick == 13 && !post.trump.isRevealed && post.trump.hiddenCard != null) {
+                            triggerShowTrump(post.trump.hiddenBy ?: winnerSeat)
+                        } else {
+                            activateTurnTimerAndAi()
+                            broadcastAuthoritativeStateIfNeeded()
+                            autoSaveOfflineMatchAsync()
+                        }
                     }
                 }
             }
@@ -4958,23 +5593,42 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         return true
     }
 
-    private fun finishRound(lastTrick: LastCompletedTrick) {
+    private fun finishRound(
+        lastTrick: LastCompletedTrick,
+        pureRoundEnded: DomainEvent.RoundEnded? = null,
+    ) {
         val snap = _uiState.value
         val callingTeam = snap.highestBidder?.team ?: TeamId.X
         val bid = snap.highestBid ?: 7
         val tricksX = snap.roundTricksWon[TeamId.X] ?: 0
         val tricksY = snap.roundTricksWon[TeamId.Y] ?: 0
 
-        val result = DakRulesAndAi.calculateRoundScore(
-            callingTeam = callingTeam,
-            bid = bid,
-            tricksWonX = tricksX,
-            tricksWonY = tricksY,
-            trumpSuit = snap.trump.suit,
-        )
+        val result = if (pureRoundEnded != null) {
+            val s = pureRoundEnded.summary
+            RoundScoreResult(
+                callingTeam = if (s.callingTeam == 0) TeamId.X else TeamId.Y,
+                oppositeTeam = if (s.oppositeTeam == 0) TeamId.X else TeamId.Y,
+                bid = s.bid,
+                callingTricks = s.callingTricks,
+                oppositeTricks = s.oppositeTricks,
+                deltaX = s.deltaTeam0,
+                deltaY = s.deltaTeam1,
+                trumpSuit = s.trumpSuit,
+            )
+        } else {
+            DakRulesAndAi.calculateRoundScore(
+                callingTeam = callingTeam,
+                bid = bid,
+                tricksWonX = tricksX,
+                tricksWonY = tricksY,
+                trumpSuit = snap.trump.suit,
+            )
+        }
 
-        val newPointsX = (snap.cumulativePoints[TeamId.X] ?: 0) + result.deltaX
-        val newPointsY = (snap.cumulativePoints[TeamId.Y] ?: 0) + result.deltaY
+        val newPointsX = pureRoundEnded?.teamScores?.first
+            ?: ((snap.cumulativePoints[TeamId.X] ?: 0) + result.deltaX)
+        val newPointsY = pureRoundEnded?.teamScores?.second
+            ?: ((snap.cumulativePoints[TeamId.Y] ?: 0) + result.deltaY)
 
         val entry = RoundHistoryEntry(
             roundNumber = snap.roundNumber,
@@ -5124,6 +5778,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         return seat !in remoteHumanSeats && seat !in state.remoteHumanSeats
     }
 
+    private fun dispatchChosenBotAction(activeSeat: SeatId, action: EngineAction?) {
+        when (action) {
+            is EngineAction.PlaceBid -> submitBidAction(activeSeat, BidActionType.BID, action.bidAmount)
+            is EngineAction.PassBid -> submitBidAction(activeSeat, BidActionType.PASS)
+            is EngineAction.SelectTrump -> {
+                val cid = action.cardId
+                    ?: _pureState.value.hands[activeSeat.seatIndex]
+                        ?.filter { it.suit == action.suit }
+                        ?.minByOrNull { it.rank }
+                        ?.id
+                    ?: _uiState.value.hands[activeSeat]?.firstOrNull()?.id
+                if (cid != null) commitHiddenTrump(activeSeat, cid)
+            }
+            is EngineAction.RevealTrump -> triggerShowTrump(activeSeat)
+            is EngineAction.PlayCard -> playCard(activeSeat, action.card.id)
+            else -> Unit
+        }
+    }
+
     private fun activateTurnTimerAndAi(durationMs: Long = 20_000L) {
         turnTimeoutJob?.cancel()
         countdownTickJob?.cancel()
@@ -5172,27 +5845,38 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             delay(durationMs)
             val snap = _uiState.value
             if (snap.isPaused || snap.activeTurnSeat != activeSeat) return@launch
-            when (snap.phase) {
-                GamePhase.BIDDING -> {
-                    val mustAutoSeven = (activeSeat == snap.dealerSeat || snap.currentBidderIndex == 3) && snap.highestBid == null
-                    if (mustAutoSeven) submitBidAction(activeSeat, BidActionType.BID, 7)
-                    else submitBidAction(activeSeat, BidActionType.PASS)
+            val pureSnap = syncPureStateFromUiState(snap, deckQueue)
+            _pureState.value = pureSnap
+            val memSnap = roundCardMemory.snapshot()
+            val profile = aiLearningProfile
+            val action = withContext(Dispatchers.Default) {
+                DakBotAi.chooseEngineAction(
+                    state = pureSnap,
+                    botSeat = activeSeat.seatIndex,
+                    memory = memSnap,
+                    profile = profile,
+                )
+            }
+            if (action != null) {
+                dispatchChosenBotAction(activeSeat, action)
+            } else {
+                when (snap.phase) {
+                    GamePhase.BIDDING -> {
+                        val mustAutoSeven = DakPureEngine.isDealerForcedSeven(pureSnap, activeSeat.seatIndex)
+                        if (mustAutoSeven) submitBidAction(activeSeat, BidActionType.BID, 7)
+                        else submitBidAction(activeSeat, BidActionType.PASS)
+                    }
+                    GamePhase.HIDE_TRUMP -> {
+                        val hand = snap.hands[activeSeat].orEmpty()
+                        val chosen = DakRulesAndAi.chooseAiHiddenTrumpCard(hand) ?: hand.firstOrNull()
+                        if (chosen != null) commitHiddenTrump(activeSeat, chosen.id)
+                    }
+                    GamePhase.TRICK_PLAY -> {
+                        val legal = DakPureEngine.getLegalPlayableCards(pureSnap, activeSeat.seatIndex)
+                        if (legal.isNotEmpty()) playCard(activeSeat, legal.first().id)
+                    }
+                    else -> Unit
                 }
-                GamePhase.HIDE_TRUMP -> {
-                    val hand = snap.hands[activeSeat].orEmpty()
-                    val chosen = DakRulesAndAi.chooseAiHiddenTrumpCard(hand) ?: hand.firstOrNull()
-                    if (chosen != null) commitHiddenTrump(activeSeat, chosen.id)
-                }
-                GamePhase.TRICK_PLAY -> {
-                    val legal = DakRulesAndAi.getLegalCards(
-                        hand = snap.hands[activeSeat].orEmpty(),
-                        leadSuit = snap.leadSuit,
-                        trump = snap.trump,
-                        seat = activeSeat,
-                    )
-                    if (legal.isNotEmpty()) playCard(activeSeat, legal.first().id)
-                }
-                else -> Unit
             }
         }
 
@@ -5208,62 +5892,27 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val snap = _uiState.value
                 if (snap.isPaused || snap.activeTurnSeat != activeSeat) return@launch
 
-                when (snap.phase) {
-                    GamePhase.BIDDING -> {
-                        val mustAutoSeven = (activeSeat == snap.dealerSeat || snap.currentBidderIndex == 3) && snap.highestBid == null
-                        val hand = snap.hands[activeSeat].orEmpty()
-                        val highestBid = snap.highestBid
-                        val profile = aiLearningProfile
-                        val decision = withContext(Dispatchers.Default) {
-                            DakRulesAndAi.computeAiBidDecision(
-                                hand = hand,
-                                highestBid = highestBid,
-                                mustAutoSeven = mustAutoSeven,
-                                profile = profile,
-                            )
-                        }
-                        submitBidAction(activeSeat, decision.action, decision.amount)
-                    }
-                    GamePhase.HIDE_TRUMP -> {
-                        val hand = snap.hands[activeSeat].orEmpty()
-                        val chosen = DakRulesAndAi.chooseAiHiddenTrumpCard(hand) ?: hand.firstOrNull()
-                        if (chosen != null) commitHiddenTrump(activeSeat, chosen.id)
-                    }
-                    GamePhase.TRICK_PLAY -> {
-                        val hand = snap.hands[activeSeat].orEmpty()
-                        val trickPlays = snap.currentTrickPlays
-                        val leadSuit = snap.leadSuit
-                        val trump = snap.trump
-                        val callingTeam = snap.highestBidder?.team
-                        val trickNo = snap.trickNumber.coerceAtLeast(1)
-                        val memSnap = roundCardMemory.snapshot()
-                        val profile = aiLearningProfile
-                        val bidAmt = snap.highestBid
-                        val bidder = snap.highestBidder
-                        val tricksWon = snap.roundTricksWon
-                        val decision = withContext(Dispatchers.Default) {
-                            DakRulesAndAi.computeAiTrickDecision(
-                                seat = activeSeat,
-                                hand = hand,
-                                currentTrickPlays = trickPlays,
-                                leadSuit = leadSuit,
-                                trump = trump,
-                                callingTeam = callingTeam,
-                                trickNumber = trickNo,
-                                memory = memSnap,
-                                profile = profile,
-                                bidAmount = bidAmt,
-                                bidderSeat = bidder,
-                                roundTricksWon = tricksWon,
-                            )
-                        }
-                        when (decision) {
-                            DakRulesAndAi.AiTrickDecision.ShowTrump -> triggerShowTrump(activeSeat)
-                            is DakRulesAndAi.AiTrickDecision.PlayCard -> playCard(activeSeat, decision.card.id)
-                        }
-                    }
-                    else -> Unit
+                val pureSnap = if (
+                    (_pureState.value.phase == PureGamePhase.BIDDING && snap.phase == GamePhase.BIDDING && _pureState.value.biddingTurnSeat == activeSeat.seatIndex) ||
+                    (_pureState.value.phase == PureGamePhase.SELECT_TRUMP && snap.phase == GamePhase.HIDE_TRUMP && _pureState.value.highestBidderSeat == activeSeat.seatIndex) ||
+                    (_pureState.value.phase == PureGamePhase.PLAYING && snap.phase == GamePhase.TRICK_PLAY && _pureState.value.currentTurnSeat == activeSeat.seatIndex)
+                ) {
+                    _pureState.value
+                } else {
+                    syncPureStateFromUiState(snap, deckQueue).also { _pureState.value = it }
                 }
+
+                val memSnap = roundCardMemory.snapshot()
+                val profile = aiLearningProfile
+                val chosenAction = withContext(Dispatchers.Default) {
+                    DakBotAi.chooseEngineAction(
+                        state = pureSnap,
+                        botSeat = activeSeat.seatIndex,
+                        memory = memSnap,
+                        profile = profile,
+                    )
+                }
+                dispatchChosenBotAction(activeSeat, chosenAction)
             }
         }
     }
