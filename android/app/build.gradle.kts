@@ -16,7 +16,7 @@ android {
         applicationId = "com.barshon.dak"
         minSdk = 26
         targetSdk = 36
-        versionCode = 13
+        versionCode = 14
         versionName = "1.0.0"
 
         vectorDrawables {
@@ -73,6 +73,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {
@@ -102,10 +103,15 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
 
-    // Firebase BoM, Analytics & Realtime Database for Online Room (4-Digit Code) multiplayer
+    // Firebase BoM, Analytics, Realtime Database, Cloud Messaging & Remote Config
     implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
     implementation("com.google.firebase:firebase-analytics")
     implementation("com.google.firebase:firebase-database")
+    implementation("com.google.firebase:firebase-messaging")
+    implementation("com.google.firebase:firebase-config")
+
+    // Google Play In-App Updates API (Immediate & Flexible updates)
+    implementation("com.google.android.play:app-update-ktx:2.1.0")
 
     // Google Nearby Connections for 1-Tap Offline Bluetooth / Nearby (P2P_STAR) multiplayer
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
