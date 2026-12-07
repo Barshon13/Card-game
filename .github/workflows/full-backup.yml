@@ -1,0 +1,48 @@
+name: Full Codebase & Keystore Backup
+
+on:
+  workflow_dispatch:
+
+jobs:
+  master-backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Full Codebase
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bundle Codebase & Signing Keys
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p DAK_Master_Backup/codebase
+          mkdir -p DAK_Master_Backup/signing_keys
+
+          # Export complete repository files including .github workflows
+          git archive --format=tar HEAD | tar -x -C DAK_Master_Backup/codebase
+
+          # Decode release keystore and google-services.json
+          echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > DAK_Master_Backup/signing_keys/release-keystore.jks
+          printf '%s\n' "$GOOGLE_SERVICES_JSON" > DAK_Master_Backup/signing_keys/google-services.json
+
+          # Save keystore credentials
+          cat << EOF > DAK_Master_Backup/signing_keys/credentials.txt
+          KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD
+          KEY_ALIAS=$KEY_ALIAS
+          KEY_PASSWORD=$KEY_PASSWORD
+          EOF
+
+          # Create password-protected master archive
+          zip -P "DakMaster2026" -r DAK_Full_Master_Backup.zip DAK_Master_Backup
+
+      - name: Upload Master Backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: DAK_Full_Master_Backup
+          path: DAK_Full_Master_Backup.zip
+          retention-days: 1
