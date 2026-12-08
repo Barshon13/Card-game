@@ -11,7 +11,6 @@ import com.barshon.dak.BuildConfig
 import com.barshon.dak.audio.SoundHapticsManager
 import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.data.DakPreferencesRepository
-import com.barshon.dak.network.DakMultiplayerService
 import com.barshon.dak.network.DakSyncCodec
 import com.barshon.dak.network.NearbyBluetoothManager
 import com.barshon.dak.network.OnlineRoomManager
@@ -214,7 +213,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             },
             onPeerConnected = { _, peerName ->
                 val room = _uiState.value.privateRoom
-                DakMultiplayerService.start(getApplication())
                 if (room.isHost) {
                     val count = nearbyBluetoothManager.connectedCount
                     _uiState.update { curr ->
@@ -305,7 +303,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         broadcastPeerLobbySync()
                     }
                 } else {
-                    DakMultiplayerService.stop(getApplication())
                     _uiState.update { curr ->
                         curr.copy(
                             privateRoom = curr.privateRoom.copy(
@@ -1226,7 +1223,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             teamXName = room.teamXName,
             teamYName = room.teamYName,
             onCreated = { code ->
-                DakMultiplayerService.start(getApplication())
                 prefsRepo.saveActiveOnlineSessionSync(
                     roomCode = code,
                     playerId = localPlayerId,
@@ -1307,7 +1303,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             playerName = playerName,
             avatarBase64 = localAvatarB64,
             onJoined = { assignedSeat, hostSeat, hostId ->
-                DakMultiplayerService.start(getApplication())
                 val isActualHost = hostId == localPlayerId
                 playerIdBySeat[assignedSeat] = localPlayerId
                 localAvatarB64?.takeIf { it.isNotBlank() }?.let { avatarCache[localPlayerId] = it }
@@ -1396,7 +1391,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
 
         nearbyBluetoothManager.startHosting(hostName = hostName) {
-            DakMultiplayerService.start(getApplication())
             val (seats, bots) = buildInitialHostSeats(SeatId.SOUTH, hostName, format, emptyMap())
             val presence = seats.keys.associateWith { true }
             _uiState.update { state ->
@@ -1496,7 +1490,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun disconnectPrivateRoom(keepInputs: Boolean = false) {
-        DakMultiplayerService.stop(getApplication())
         hostWatchdogJob?.cancel()
         hostWatchdogJob = null
         disconnectGraceJobs.values.forEach { it.cancel() }
@@ -1616,7 +1609,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handleMatchDismissed(reason: String) {
-        DakMultiplayerService.stop(getApplication())
         viewModelScope.launch {
             prefsRepo.clearActiveOnlineSession()
             cancelActiveJobs()
@@ -1767,7 +1759,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             playerName = playerName,
             avatarBase64 = _uiState.value.localAvatarBase64,
         ) { payload ->
-            DakMultiplayerService.start(getApplication())
             viewModelScope.launch(bgCodecDispatcher) {
                 remoteHumanSeats.clear()
                 lastBroadcastHandSigBySeat.clear()
@@ -2242,7 +2233,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val msg = DakSyncCodec.decodeVersionMismatch(json)
                     ?: "App version mismatch with Host. Please tap Update App to update DAK on Google Play."
                 nearbyBluetoothManager.stopAll()
-                DakMultiplayerService.stop(getApplication())
                 handleVersionMismatch(msg)
             }
             "LOBBY_SYNC" -> {
@@ -2254,7 +2244,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         "Host is running an older version of DAK (v${payload.appVersionCode} vs your v${BuildConfig.VERSION_CODE}). All players must update the app on Google Play."
                     }
                     nearbyBluetoothManager.stopAll()
-                    DakMultiplayerService.stop(getApplication())
                     handleVersionMismatch(msg)
                     return
                 }
@@ -4647,9 +4636,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val room = curr.privateRoom
         val mySeat = room.localSeat
         val myName = curr.localPlayerName.trim()
-        if (room.isConnected) {
-            DakMultiplayerService.start(getApplication())
-        }
         if (room.channel == PrivateChannel.ONLINE_ROOM && room.isHost && room.isConnected && room.roomCode.length == 4) {
             prefsRepo.saveActiveOnlineSessionSync(
                 roomCode = room.roomCode,
@@ -4802,7 +4788,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     fun returnToHome() {
         sfx.haptic(10)
-        DakMultiplayerService.stop(getApplication())
         cancelActiveJobs()
         hostWatchdogJob?.cancel()
         hostWatchdogJob = null
@@ -6190,7 +6175,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
-        DakMultiplayerService.stop(getApplication())
         cancelActiveJobs()
         hostWatchdogJob?.cancel()
         onlineRoomManager.disconnect()
