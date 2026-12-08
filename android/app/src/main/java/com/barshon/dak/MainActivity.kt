@@ -329,31 +329,43 @@ fun DakGameRoot(
                         onSelectOffline = { viewModel.onHomeOfflineClicked() },
                     )
                 } else {
-                    val onBackCb = remember(viewModel) { { viewModel.onTableBackPressed() } }
-                    val onOpenRulesCb = remember { { rulesOpen = true } }
-                    val onOpenPauseCb = remember(viewModel) { { viewModel.pauseOfflineMatch() } }
-                    val onOpenSettingsCb = remember { { settingsOpen = true } }
-                    val onOpenScoreboardCb = remember { { scoreboardOpen = true } }
-                    val onBidCb = remember(viewModel, state.localSeat) {
-                        { amount: Int -> viewModel.submitBidAction(state.localSeat, BidActionType.BID, amount); Unit }
+                    val onBackCb: () -> Unit = remember(viewModel) { { viewModel.onTableBackPressed() } }
+                    val onOpenRulesCb: () -> Unit = remember { { rulesOpen = true } }
+                    val onOpenPauseCb: () -> Unit = remember(viewModel) { { viewModel.pauseOfflineMatch() } }
+                    val onOpenSettingsCb: () -> Unit = remember { { settingsOpen = true } }
+                    val onOpenScoreboardCb: () -> Unit = remember { { scoreboardOpen = true } }
+                    val onBidCb: (Int) -> Unit = remember(viewModel, state.localSeat) {
+                        { amount: Int ->
+                            viewModel.submitBidAction(state.localSeat, BidActionType.BID, amount)
+                            Unit
+                        }
                     }
-                    val onPassCb = remember(viewModel, state.localSeat) {
-                        { viewModel.submitBidAction(state.localSeat, BidActionType.PASS); Unit }
+                    val onPassCb: () -> Unit = remember(viewModel, state.localSeat) {
+                        {
+                            viewModel.submitBidAction(state.localSeat, BidActionType.PASS)
+                            Unit
+                        }
                     }
-                    val onCardTapCb = remember(viewModel) {
+                    val onCardTapCb: (Card) -> Unit = remember(viewModel) {
                         { card: Card -> viewModel.onHumanCardTap(card) }
                     }
-                    val onCardSwipePlayCb = remember(viewModel) {
+                    val onCardSwipePlayCb: (Card) -> Unit = remember(viewModel) {
                         { card: Card -> viewModel.onHumanCardSwipePlay(card) }
                     }
-                    val onShowTrumpCb = remember(viewModel, state.localSeat) {
-                        { viewModel.triggerShowTrump(state.localSeat); Unit }
+                    val onShowTrumpCb: () -> Unit = remember(viewModel, state.localSeat) {
+                        {
+                            viewModel.triggerShowTrump(state.localSeat)
+                            Unit
+                        }
                     }
-                    val onSendQuickChatCb = remember(viewModel) {
+                    val onSendQuickChatCb: (String) -> Unit = remember(viewModel) {
                         { text: String -> viewModel.sendQuickChat(text) }
                     }
-                    val onRewardedOfflineUndoCb = remember(viewModel) {
-                        { viewModel.performOfflineRewardedUndo() }
+                    val onRewardedOfflineUndoCb: () -> Unit = remember(viewModel) {
+                        {
+                            viewModel.performOfflineRewardedUndo()
+                            Unit
+                        }
                     }
                     GameTableScreen(
                         state = state,
