@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import com.barshon.dak.engine.AudioTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,96 +23,244 @@ typealias SoundHapticsManager = DakSoundEngine
 
 /**
  * Pure native procedural PCM audio & haptic feedback engine (zero external MP3/WAV assets required).
- * Synthesizes crisp card swishes, snaps, chimes, sweeps, countdown ticks, and Victory fanfare.
+ * Synthesizes crisp card swishes, snaps, chimes, sweeps, countdown ticks, and Victory fanfare
+ * across 3 selectable procedural Audio Themes: Classic Casino, Zen Wood, and Modern Minimalist.
  */
 class DakSoundEngine(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile var soundEnabled: Boolean = true
     @Volatile var vibrationEnabled: Boolean = true
+    @Volatile var audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO
+
+    fun playAudioThemePreview() {
+        if (!soundEnabled) return
+        scope.launch {
+            playCardDeal()
+            delay(120L)
+            playTrickWin()
+        }
+    }
 
     fun playCardTap() {
         if (!soundEnabled) return
-        playPcmAsync(durationMs = 42) { sampleRate, n ->
-            val rng = Random(7)
-            ShortArray(n) { i ->
-                val t = i.toDouble() / sampleRate
-                val env = exp(-t * 95.0)
-                val freq = 960.0 - 520.0 * (i.toDouble() / n)
-                val body = sin(2.0 * PI * freq * t) * 0.72
-                val crisp = (rng.nextDouble() * 2.0 - 1.0) * exp(-t * 170.0) * 0.35
-                ((body + crisp) * env * 0.28 * Short.MAX_VALUE).toInt()
-                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    .toShort()
+        when (audioTheme) {
+            AudioTheme.CLASSIC_CASINO -> playPcmAsync(durationMs = 42) { sampleRate, n ->
+                val rng = Random(7)
+                ShortArray(n) { i ->
+                    val t = i.toDouble() / sampleRate
+                    val env = exp(-t * 95.0)
+                    val freq = 960.0 - 520.0 * (i.toDouble() / n)
+                    val body = sin(2.0 * PI * freq * t) * 0.72
+                    val crisp = (rng.nextDouble() * 2.0 - 1.0) * exp(-t * 170.0) * 0.35
+                    ((body + crisp) * env * 0.28 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            }
+            AudioTheme.ZEN_WOOD -> playPcmAsync(durationMs = 54) { sampleRate, n ->
+                ShortArray(n) { i ->
+                    val t = i.toDouble() / sampleRate
+                    val env = exp(-t * 62.0)
+                    // Resonant hollow woodblock knock (fundamental + warm 2.75x woody overtone)
+                    val fundamental = sin(2.0 * PI * (430.0 - 95.0 * (i.toDouble() / n)) * t) * 0.78
+                    val overtone = sin(2.0 * PI * 1180.0 * t) * exp(-t * 145.0) * 0.26
+                    ((fundamental + overtone) * env * 0.27 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            }
+            AudioTheme.MODERN_MINIMALIST -> playPcmAsync(durationMs = 26) { sampleRate, n ->
+                ShortArray(n) { i ->
+                    val t = i.toDouble() / sampleRate
+                    val env = exp(-t * 175.0)
+                    // Clean glassy micro-click
+                    val ping = sin(2.0 * PI * (1380.0 - 220.0 * (i.toDouble() / n)) * t) * 0.85
+                    val sheen = sin(2.0 * PI * 2760.0 * t) * exp(-t * 240.0) * 0.15
+                    ((ping + sheen) * env * 0.21 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
             }
         }
     }
 
     fun playCardDeal() {
         if (!soundEnabled) return
-        playPcmAsync(durationMs = 56) { sampleRate, n ->
-            val rng = Random(13)
-            var lp = 0.0
-            ShortArray(n) { i ->
-                val t = i.toDouble() / sampleRate
-                val attack = (t / 0.008).coerceAtMost(1.0)
-                val env = attack * exp(-t * 58.0)
-                val white = rng.nextDouble() * 2.0 - 1.0
-                lp = lp * 0.58 + white * 0.42
-                val whisper = sin(2.0 * PI * (360.0 + 180.0 * (i.toDouble() / n)) * t) * 0.25
-                ((lp * 0.75 + whisper) * env * 0.24 * Short.MAX_VALUE).toInt()
-                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    .toShort()
+        when (audioTheme) {
+            AudioTheme.CLASSIC_CASINO -> playPcmAsync(durationMs = 56) { sampleRate, n ->
+                val rng = Random(13)
+                var lp = 0.0
+                ShortArray(n) { i ->
+                    val t = i.toDouble() / sampleRate
+                    val attack = (t / 0.008).coerceAtMost(1.0)
+                    val env = attack * exp(-t * 58.0)
+                    val white = rng.nextDouble() * 2.0 - 1.0
+                    lp = lp * 0.58 + white * 0.42
+                    val whisper = sin(2.0 * PI * (360.0 + 180.0 * (i.toDouble() / n)) * t) * 0.25
+                    ((lp * 0.75 + whisper) * env * 0.24 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            }
+            AudioTheme.ZEN_WOOD -> playPcmAsync(durationMs = 68) { sampleRate, n ->
+                val rng = Random(17)
+                var lp = 0.0
+                ShortArray(n) { i ->
+                    val p = i.toDouble() / n
+                    val t = i.toDouble() / sampleRate
+                    val attack = (t / 0.010).coerceAtMost(1.0)
+                    val env = attack * exp(-t * 46.0)
+                    // Soft warm wooden slide + gentle bamboo resonance
+                    val white = rng.nextDouble() * 2.0 - 1.0
+                    lp = lp * 0.78 + white * 0.22
+                    val bamboo = sin(2.0 * PI * (295.0 + 85.0 * p) * t) * 0.48
+                    val knock = sin(2.0 * PI * 590.0 * t) * exp(-t * 110.0) * 0.18
+                    ((lp * 0.45 + bamboo + knock) * env * 0.24 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            }
+            AudioTheme.MODERN_MINIMALIST -> playPcmAsync(durationMs = 40) { sampleRate, n ->
+                val rng = Random(23)
+                var lp = 0.0
+                ShortArray(n) { i ->
+                    val p = i.toDouble() / n
+                    val t = i.toDouble() / sampleRate
+                    val attack = (t / 0.005).coerceAtMost(1.0)
+                    val env = attack * exp(-t * 88.0)
+                    // Crisp airy UI flick with subtle high shimmer
+                    val white = rng.nextDouble() * 2.0 - 1.0
+                    lp = lp * 0.42 + white * 0.58
+                    val airTone = sin(2.0 * PI * (720.0 + 340.0 * p) * t) * 0.34
+                    ((lp * 0.46 + airTone) * env * 0.19 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
             }
         }
     }
 
-    fun playBidPop() = playChord(doubleArrayOf(523.25, 659.25), durationMs = 70, volume = 0.22f)
+    fun playBidPop() = when (audioTheme) {
+        AudioTheme.CLASSIC_CASINO -> playChord(doubleArrayOf(523.25, 659.25), durationMs = 70, volume = 0.22f)
+        AudioTheme.ZEN_WOOD -> playChord(doubleArrayOf(392.0, 587.33), durationMs = 88, volume = 0.21f)
+        AudioTheme.MODERN_MINIMALIST -> playChord(doubleArrayOf(659.25, 987.77), durationMs = 52, volume = 0.17f)
+    }
 
-    fun playTrumpHide() = playChord(doubleArrayOf(392.0, 523.25), durationMs = 115, volume = 0.22f)
+    fun playTrumpHide() = when (audioTheme) {
+        AudioTheme.CLASSIC_CASINO -> playChord(doubleArrayOf(392.0, 523.25), durationMs = 115, volume = 0.22f)
+        AudioTheme.ZEN_WOOD -> playChord(doubleArrayOf(329.63, 440.0), durationMs = 135, volume = 0.21f)
+        AudioTheme.MODERN_MINIMALIST -> playChord(doubleArrayOf(523.25, 783.99), durationMs = 85, volume = 0.17f)
+    }
 
     fun playTrumpReveal() {
         if (!soundEnabled) return
-        playSequenceAsync(
-            notes = listOf(
-                523.25 to 90,
-                659.25 to 90,
-                783.99 to 110,
-                1046.50 to 210,
-            ),
-            stepOverlapMs = 35,
-            volume = 0.25f,
-        )
+        when (audioTheme) {
+            AudioTheme.CLASSIC_CASINO -> playSequenceAsync(
+                notes = listOf(
+                    523.25 to 90,
+                    659.25 to 90,
+                    783.99 to 110,
+                    1046.50 to 210,
+                ),
+                stepOverlapMs = 35,
+                volume = 0.25f,
+            )
+            AudioTheme.ZEN_WOOD -> playSequenceAsync(
+                notes = listOf(
+                    392.00 to 105,
+                    440.00 to 105,
+                    587.33 to 125,
+                    783.99 to 230,
+                ),
+                stepOverlapMs = 40,
+                volume = 0.23f,
+            )
+            AudioTheme.MODERN_MINIMALIST -> playSequenceAsync(
+                notes = listOf(
+                    659.25 to 68,
+                    880.00 to 72,
+                    1318.51 to 170,
+                ),
+                stepOverlapMs = 28,
+                volume = 0.19f,
+            )
+        }
     }
 
-    fun playTrickWin() = playChord(doubleArrayOf(587.33, 880.0), durationMs = 140, volume = 0.23f)
+    fun playTrickWin() = when (audioTheme) {
+        AudioTheme.CLASSIC_CASINO -> playChord(doubleArrayOf(587.33, 880.0), durationMs = 140, volume = 0.23f)
+        AudioTheme.ZEN_WOOD -> playSequenceAsync(
+            notes = listOf(440.00 to 85, 587.33 to 135),
+            stepOverlapMs = 35,
+            volume = 0.22f,
+        )
+        AudioTheme.MODERN_MINIMALIST -> playChord(doubleArrayOf(783.99, 1174.66), durationMs = 95, volume = 0.18f)
+    }
 
     fun playTrickSweep() {
         if (!soundEnabled) return
-        playPcmAsync(durationMs = 160) { sampleRate, n ->
-            val rng = Random(29)
-            var lp = 0.0
-            ShortArray(n) { i ->
-                val p = i.toDouble() / n
-                val t = i.toDouble() / sampleRate
-                val env = sin(PI * p).coerceAtLeast(0.0) * exp(-t * 9.0)
-                val white = rng.nextDouble() * 2.0 - 1.0
-                lp = lp * 0.65 + white * 0.35
-                val glide = sin(2.0 * PI * (480.0 - 200.0 * p) * t) * 0.35
-                ((lp * 0.65 + glide) * env * 0.24 * Short.MAX_VALUE).toInt()
-                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    .toShort()
+        when (audioTheme) {
+            AudioTheme.CLASSIC_CASINO -> playPcmAsync(durationMs = 160) { sampleRate, n ->
+                val rng = Random(29)
+                var lp = 0.0
+                ShortArray(n) { i ->
+                    val p = i.toDouble() / n
+                    val t = i.toDouble() / sampleRate
+                    val env = sin(PI * p).coerceAtLeast(0.0) * exp(-t * 9.0)
+                    val white = rng.nextDouble() * 2.0 - 1.0
+                    lp = lp * 0.65 + white * 0.35
+                    val glide = sin(2.0 * PI * (480.0 - 200.0 * p) * t) * 0.35
+                    ((lp * 0.65 + glide) * env * 0.24 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            }
+            AudioTheme.ZEN_WOOD -> playPcmAsync(durationMs = 185) { sampleRate, n ->
+                val rng = Random(31)
+                var lp = 0.0
+                ShortArray(n) { i ->
+                    val p = i.toDouble() / n
+                    val t = i.toDouble() / sampleRate
+                    val env = sin(PI * p).coerceAtLeast(0.0) * exp(-t * 7.5)
+                    val white = rng.nextDouble() * 2.0 - 1.0
+                    lp = lp * 0.82 + white * 0.18
+                    val warmSweep = sin(2.0 * PI * (330.0 - 110.0 * p) * t) * 0.55
+                    ((lp * 0.45 + warmSweep) * env * 0.23 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            }
+            AudioTheme.MODERN_MINIMALIST -> playPcmAsync(durationMs = 110) { sampleRate, n ->
+                val rng = Random(37)
+                var lp = 0.0
+                ShortArray(n) { i ->
+                    val p = i.toDouble() / n
+                    val t = i.toDouble() / sampleRate
+                    val env = sin(PI * p).coerceAtLeast(0.0) * exp(-t * 13.0)
+                    val white = rng.nextDouble() * 2.0 - 1.0
+                    lp = lp * 0.50 + white * 0.50
+                    val softWhoosh = sin(2.0 * PI * (640.0 - 260.0 * p) * t) * 0.40
+                    ((lp * 0.42 + softWhoosh) * env * 0.17 * Short.MAX_VALUE).toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
             }
         }
     }
 
     fun playCountdownTick() {
         if (!soundEnabled) return
+        val baseFreq = when (audioTheme) {
+            AudioTheme.CLASSIC_CASINO -> 980.0
+            AudioTheme.ZEN_WOOD -> 660.0
+            AudioTheme.MODERN_MINIMALIST -> 1240.0
+        }
         playPcmAsync(durationMs = 28) { sampleRate, n ->
             ShortArray(n) { i ->
                 val t = i.toDouble() / sampleRate
                 val env = exp(-t * 140.0)
-                val sample = sin(2.0 * PI * 980.0 * t) * env * 0.16 * Short.MAX_VALUE
+                val sample = sin(2.0 * PI * baseFreq * t) * env * 0.16 * Short.MAX_VALUE
                 sample.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             }
         }

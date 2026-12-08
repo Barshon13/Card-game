@@ -125,6 +125,16 @@ enum class TableTheme(
     GOLDEN_VIP("Golden VIP", true),
 }
 
+enum class AudioTheme(
+    val displayName: String,
+    val shortLabel: String,
+    val description: String,
+) {
+    CLASSIC_CASINO("Classic Casino", "Classic", "Crisp linen card snaps & warm casino chimes"),
+    ZEN_WOOD("Zen Wood", "Zen Wood", "Warm hollow wood taps & soft bamboo chimes"),
+    MODERN_MINIMALIST("Modern Minimalist", "Minimal", "Clean subtle clicks & airy glass tones"),
+}
+
 @Immutable
 data class BidEntry(
     val seat: SeatId,
@@ -314,6 +324,7 @@ data class DakUiState(
     val matchTargetScore: Int = 50,
     val soundEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
+    val audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO,
     val hands: Map<SeatId, List<Card>> = mapOf(
         SeatId.SOUTH to emptyList(),
         SeatId.WEST to emptyList(),

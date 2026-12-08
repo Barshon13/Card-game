@@ -61,6 +61,7 @@ import com.barshon.dak.ui.components.ProfileModal
 import com.barshon.dak.ui.components.RulesModal
 import com.barshon.dak.ui.components.ScoreboardModal
 import com.barshon.dak.ui.components.SettingsModal
+import com.barshon.dak.ui.components.TableThemeModal
 import com.barshon.dak.ui.screens.GameTableScreen
 import com.barshon.dak.ui.screens.HomeScreen
 import com.barshon.dak.ui.screens.LaunchWelcomeScreen
@@ -253,6 +254,7 @@ fun DakGameRoot(
     var profileOpen by remember { mutableStateOf(false) }
     var rulesOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var tableThemesOpen by remember { mutableStateOf(false) }
     var privateLobbyOpen by remember { mutableStateOf(false) }
     var scoreboardOpen by remember { mutableStateOf(false) }
 
@@ -313,11 +315,14 @@ fun DakGameRoot(
                         avatarIndex = state.avatarIndex,
                         localAvatarBase64 = state.localAvatarBase64,
                         savedScore = state.cumulativePoints[TeamId.X] ?: 0,
+                        activeTableTheme = state.activeTableTheme,
+                        unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
                         remoteAd = remoteAd,
                         remoteAdBitmap = remoteAdBitmap,
                         onOpenProfile = { profileOpen = true },
                         onOpenRules = { rulesOpen = true },
                         onOpenSettings = { settingsOpen = true },
+                        onOpenTableThemes = { tableThemesOpen = true },
                         onSelectPrivate = {
                             privateLobbyOpen = true
                         },
@@ -377,12 +382,18 @@ fun DakGameRoot(
                 SettingsModal(
                     soundEnabled = state.soundEnabled,
                     vibrationEnabled = state.vibrationEnabled,
+                    audioTheme = state.audioTheme,
                     matchTargetScore = state.matchTargetScore,
                     teamXName = state.teamNames[TeamId.X] ?: "Team X",
                     teamYName = state.teamNames[TeamId.Y] ?: "Team Y",
                     selectedTableTheme = state.activeTableTheme,
                     unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
                     rewardedThemeEnabled = remoteAd.rewardedThemeEnabled,
+                    onSelectAudioTheme = { theme -> viewModel.updateAudioTheme(theme) },
+                    onOpenTableThemes = {
+                        settingsOpen = false
+                        tableThemesOpen = true
+                    },
                     onSelectTableTheme = { theme -> viewModel.selectTableTheme(theme) },
                     onUnlockTableTheme = { theme -> viewModel.unlockTableThemeFor24Hours(theme) },
                     onAudioToggle = { sound, vib ->
@@ -393,6 +404,17 @@ fun DakGameRoot(
                     },
                     onResetMatch = { viewModel.resetMatch() },
                     onDismiss = { settingsOpen = false },
+                )
+            }
+
+            if (tableThemesOpen) {
+                TableThemeModal(
+                    selectedTableTheme = state.activeTableTheme,
+                    unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
+                    rewardedThemeEnabled = remoteAd.rewardedThemeEnabled,
+                    onSelectTableTheme = { theme -> viewModel.selectTableTheme(theme) },
+                    onUnlockTableTheme = { theme -> viewModel.unlockTableThemeFor24Hours(theme) },
+                    onDismiss = { tableThemesOpen = false },
                 )
             }
 

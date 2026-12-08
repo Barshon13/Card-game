@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.barshon.dak.engine.AiLearningProfile
+import com.barshon.dak.engine.AudioTheme
 import com.barshon.dak.engine.SavedOnlineSession
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.TableTheme
@@ -31,6 +32,7 @@ data class DakUserPrefs(
     val roundsPlayed: Int = 0,
     val soundEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
+    val audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO,
     val matchTargetScore: Int = 50,
     val teamXName: String = "Team X",
     val teamYName: String = "Team Y",
@@ -75,6 +77,7 @@ class DakPreferencesRepository(private val context: Context) {
         val ROUNDS_PLAYED = intPreferencesKey("rounds_played")
         val SOUND_ENABLED = booleanPreferencesKey("sound_enabled")
         val VIBRATION_ENABLED = booleanPreferencesKey("vibration_enabled")
+        val AUDIO_THEME = stringPreferencesKey("audio_theme")
         val MATCH_TARGET = intPreferencesKey("match_target_score")
         val TEAM_X_NAME = stringPreferencesKey("team_x_name")
         val TEAM_Y_NAME = stringPreferencesKey("team_y_name")
@@ -119,6 +122,9 @@ class DakPreferencesRepository(private val context: Context) {
         val savedTheme = p[Keys.SELECTED_TABLE_THEME]
             ?.let { runCatching { TableTheme.valueOf(it) }.getOrNull() }
             ?: TableTheme.EMERALD
+        val savedAudioTheme = p[Keys.AUDIO_THEME]
+            ?.let { runCatching { AudioTheme.valueOf(it) }.getOrNull() }
+            ?: AudioTheme.CLASSIC_CASINO
         val unlockedThemes = parseUnlockedThemesJson(p[Keys.UNLOCKED_THEMES_JSON])
         val partnerCounts = parsePartnerMatchCountsJson(p[Keys.PARTNER_MATCH_COUNTS_JSON])
 
@@ -131,6 +137,7 @@ class DakPreferencesRepository(private val context: Context) {
             roundsPlayed = p[Keys.ROUNDS_PLAYED] ?: 0,
             soundEnabled = p[Keys.SOUND_ENABLED] ?: true,
             vibrationEnabled = p[Keys.VIBRATION_ENABLED] ?: true,
+            audioTheme = savedAudioTheme,
             matchTargetScore = p[Keys.MATCH_TARGET] ?: 50,
             teamXName = p[Keys.TEAM_X_NAME]?.takeIf { it.isNotBlank() } ?: "Team X",
             teamYName = p[Keys.TEAM_Y_NAME]?.takeIf { it.isNotBlank() } ?: "Team Y",
@@ -288,6 +295,12 @@ class DakPreferencesRepository(private val context: Context) {
             prefs[Keys.MATCH_TARGET] = matchTargetScore
             prefs[Keys.TEAM_X_NAME] = teamXName.trim().take(14).ifEmpty { "Team X" }
             prefs[Keys.TEAM_Y_NAME] = teamYName.trim().take(14).ifEmpty { "Team Y" }
+        }
+    }
+
+    suspend fun saveAudioTheme(theme: AudioTheme) {
+        context.dakDataStore.edit { prefs ->
+            prefs[Keys.AUDIO_THEME] = theme.name
         }
     }
 

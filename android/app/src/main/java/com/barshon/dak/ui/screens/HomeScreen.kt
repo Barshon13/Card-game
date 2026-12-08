@@ -70,15 +70,18 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.Suit
+import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.ui.components.AdMobBannerBar
 import com.barshon.dak.ui.components.AvatarPortrait
+import com.barshon.dak.ui.components.MiniTableThemeSwatch
 import com.barshon.dak.ui.components.SponsorAdBanner
 import com.barshon.dak.ui.components.drawSuitPath
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
 import com.barshon.dak.ui.theme.dakPressScale
+import kotlin.math.ceil
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -96,11 +99,14 @@ fun HomeScreen(
     avatarIndex: Int,
     localAvatarBase64: String? = null,
     savedScore: Int,
+    activeTableTheme: TableTheme = TableTheme.EMERALD,
+    unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
     remoteAdBitmap: Bitmap? = null,
     onOpenProfile: () -> Unit,
     onOpenRules: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenTableThemes: () -> Unit = {},
     onSelectPrivate: () -> Unit,
     onSelectOffline: () -> Unit,
 ) {
@@ -141,6 +147,7 @@ fun HomeScreen(
     val bannerAnim = remember { Animatable(0f) }
     val card1Anim = remember { Animatable(0f) }
     val card2Anim = remember { Animatable(0f) }
+    val card3Anim = remember { Animatable(0f) }
     LaunchedEffect(Unit) {
         launch {
             delay(30L)
@@ -159,6 +166,13 @@ fun HomeScreen(
         launch {
             delay(175L)
             card2Anim.animateTo(
+                1f,
+                spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+            )
+        }
+        launch {
+            delay(245L)
+            card3Anim.animateTo(
                 1f,
                 spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
             )
@@ -203,13 +217,22 @@ fun HomeScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
             val isCompactHeight = maxHeight < 340.dp
-            val cardWidth = ((maxWidth - 72.dp) / 2f).coerceIn(148.dp, 202.dp)
+            val availableRowWidth = (maxWidth - 36.dp).coerceAtLeast(360.dp)
+            val cardWidth = ((availableRowWidth - 28.dp) * 0.355f).coerceIn(124.dp, 186.dp)
+            val themeCardWidth = ((availableRowWidth - 28.dp) * 0.29f).coerceIn(114.dp, 162.dp)
             val cardHeight = if (showHomeAd || isCompactHeight) {
                 (maxHeight * 0.29f).coerceIn(92.dp, 114.dp)
             } else {
                 (maxHeight * 0.34f).coerceIn(104.dp, 124.dp)
             }
             val titleFontSize = if (isCompactHeight || showHomeAd) 34.sp else 42.sp
+            val nowMs = System.currentTimeMillis()
+            val activeThemeExpMs = unlockedThemeExpiresAtEpochMs[activeTableTheme] ?: 0L
+            val activeThemeHoursLeft = if (activeTableTheme.isPremium && activeThemeExpMs > nowMs) {
+                ((activeThemeExpMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
+            } else {
+                0
+            }
 
             // Top-Left: Profile Avatar + Score (persisted via DataStore)
             Row(
@@ -373,7 +396,7 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(if (showHomeAd || isCompactHeight) 10.dp else 14.dp))
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
@@ -434,6 +457,24 @@ fun HomeScreen(
                             ),
                             iconRingColor = DakColors.GoldBright,
                             onClick = onSelectOffline,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier.graphicsLayer {
+                            val p = card3Anim.value
+                            alpha = p.coerceIn(0f, 1f)
+                            translationY = (1f - p) * 22.dp.toPx()
+                            val s = 0.92f + 0.08f * p
+                            scaleX = s
+                            scaleY = s
+                        }
+                    ) {
+                        TableThemeQuickCard(
+                            activeTheme = activeTableTheme,
+                            activeVipHoursLeft = activeThemeHoursLeft,
+                            cardWidth = themeCardWidth,
+                            cardHeight = cardHeight,
+                            onClick = onOpenTableThemes,
                         )
                     }
                 }
@@ -557,6 +598,112 @@ private fun ModeSelectCard(
                 color = Color.White.copy(alpha = 0.80f),
                 fontFamily = FontFamily.SansSerif,
                 fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TableThemeQuickCard(
+    activeTheme: TableTheme,
+    activeVipHoursLeft: Int,
+    cardWidth: Dp,
+    cardHeight: Dp,
+    onClick: () -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val compactCard = cardHeight < 112.dp
+    val isVipActive = activeTheme.isPremium && activeVipHoursLeft > 0
+    val badgeLabel = if (isVipActive) "VIP • ${activeVipHoursLeft}h" else "VIP 🎬"
+
+    Box(
+        modifier = Modifier
+            .dakPressScale(interactionSource, pressedScale = 0.96f)
+            .width(cardWidth)
+            .height(cardHeight)
+            .shadow(14.dp, RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(22.dp))
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF4B2809), Color(0xFF231104))
+                )
+            )
+            .border(
+                width = 1.6.dp,
+                brush = Brush.linearGradient(
+                    listOf(
+                        DakColors.GoldBright.copy(alpha = 0.95f),
+                        DakColors.GoldWarm.copy(alpha = 0.65f),
+                        DakColors.GoldSoft.copy(alpha = 0.92f),
+                    )
+                ),
+                shape = RoundedCornerShape(22.dp),
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        // Subtle VIP / 24h Timer Pill at top-right
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (isVipActive) Color(0xCC064E3B) else Color(0xCC1E1004))
+                .border(
+                    width = 0.9.dp,
+                    color = if (isVipActive) DakColors.PositiveGreen.copy(alpha = 0.85f) else DakColors.GoldBright.copy(alpha = 0.8f),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = badgeLabel,
+                color = if (isVipActive) Color(0xFF86EFAC) else DakColors.GoldBright,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Black,
+                maxLines = 1,
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(top = if (compactCard) 8.dp else 10.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(if (compactCard) 34.dp else 40.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.30f))
+                    .border(1.1.dp, DakColors.GoldBright.copy(alpha = 0.78f), CircleShape),
+            ) {
+                MiniTableThemeSwatch(theme = activeTheme)
+            }
+            Spacer(modifier = Modifier.height(if (compactCard) 4.dp else 6.dp))
+            Text(
+                text = "TABLE THEMES",
+                color = DakColors.GoldBright,
+                fontFamily = FontFamily.SansSerif,
+                fontSize = if (compactCard) 11.5.sp else 12.5.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 0.9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = activeTheme.displayName,
+                color = Color(0xFFFFF6DC).copy(alpha = 0.88f),
+                fontFamily = FontFamily.SansSerif,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

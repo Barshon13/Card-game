@@ -52,6 +52,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -108,6 +109,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.barshon.dak.data.AvatarStorage
+import com.barshon.dak.engine.AudioTheme
 import com.barshon.dak.engine.NearbyDiscoveredHost
 import com.barshon.dak.engine.PrivateChannel
 import com.barshon.dak.engine.PrivateFormat
@@ -1021,12 +1023,15 @@ private fun PrivacyAdSettingsRow(onClick: () -> Unit) {
 fun SettingsModal(
     soundEnabled: Boolean,
     vibrationEnabled: Boolean,
+    audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO,
     matchTargetScore: Int,
     teamXName: String,
     teamYName: String,
     selectedTableTheme: TableTheme = TableTheme.EMERALD,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     rewardedThemeEnabled: Boolean = true,
+    onSelectAudioTheme: (AudioTheme) -> Unit = {},
+    onOpenTableThemes: () -> Unit = {},
     onSelectTableTheme: (TableTheme) -> Unit = {},
     onUnlockTableTheme: (TableTheme) -> Unit = {},
     onAudioToggle: (Boolean, Boolean) -> Unit = { _, _ -> },
@@ -1039,6 +1044,7 @@ fun SettingsModal(
     val privacyOptionsRequired by ConsentManager.isPrivacyOptionsRequiredState.collectAsStateWithLifecycle()
     var sound by remember(soundEnabled) { mutableStateOf(soundEnabled) }
     var vib by remember(vibrationEnabled) { mutableStateOf(vibrationEnabled) }
+    var selectedAudioTheme by remember(audioTheme) { mutableStateOf(audioTheme) }
     var target by remember(matchTargetScore) { mutableIntStateOf(matchTargetScore) }
     var teamX by remember(teamXName) { mutableStateOf(teamXName) }
     var teamY by remember(teamYName) { mutableStateOf(teamYName) }
@@ -1106,6 +1112,62 @@ fun SettingsModal(
                 )
             }
 
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Audio Theme", color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (sound) selectedAudioTheme.displayName else "${selectedAudioTheme.displayName} • Muted",
+                        color = if (sound) DakColors.GoldSoft else Color(0xFF94A3B8),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    AudioTheme.entries.forEach { themeOption ->
+                        val active = selectedAudioTheme == themeOption
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) DakColors.GoldBright else Color(0xFF051B11))
+                                .border(
+                                    width = if (active) 1.2.dp else 1.dp,
+                                    color = if (active) DakColors.GoldSoft else Color.White.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(8.dp),
+                                )
+                                .clickable {
+                                    selectedAudioTheme = themeOption
+                                    onSelectAudioTheme(themeOption)
+                                }
+                                .padding(horizontal = 4.dp),
+                        ) {
+                            Text(
+                                text = themeOption.displayName,
+                                color = if (active) Color(0xFF261403) else Color.White,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Black,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = selectedAudioTheme.description,
+                    color = Color(0xFFA8CCB9).copy(alpha = if (sound) 0.85f else 0.55f),
+                    fontSize = 9.5.sp,
+                    lineHeight = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
             Text("Match Target Score", color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 listOf(30 to "30", 50 to "50", 100 to "100", 0 to "∞").forEach { (value, label) ->
@@ -1158,33 +1220,172 @@ fun SettingsModal(
                 )
             }
 
-            var previewTableTheme by remember(selectedTableTheme) { mutableStateOf(selectedTableTheme) }
             val nowMs = System.currentTimeMillis()
-            val previewExpMs = unlockedThemeExpiresAtEpochMs[previewTableTheme] ?: 0L
-            val isPreviewUnlocked = !previewTableTheme.isPremium || previewExpMs > nowMs
-            val isPreviewActive = selectedTableTheme == previewTableTheme && isPreviewUnlocked
-            val previewHoursLeft = if (previewTableTheme.isPremium && previewExpMs > nowMs) {
-                ((previewExpMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
+            val activeThemeExpMs = unlockedThemeExpiresAtEpochMs[selectedTableTheme] ?: 0L
+            val activeThemeHoursLeft = if (selectedTableTheme.isPremium && activeThemeExpMs > nowMs) {
+                ((activeThemeExpMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
             } else {
                 0
             }
+            val themeStatusText = when {
+                selectedTableTheme.isPremium && activeThemeHoursLeft > 0 ->
+                    "VIP Active • ${activeThemeHoursLeft}h remaining"
+                rewardedThemeEnabled ->
+                    "24h VIP Unlock • Tap to preview"
+                else ->
+                    "Tap to switch table felt"
+            }
 
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF072317))
+                    .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenTableThemes)
+                    .padding(horizontal = 11.dp, vertical = 9.dp),
+            ) {
+                MiniTableThemeSwatch(theme = selectedTableTheme)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Table Theme • ${selectedTableTheme.displayName}",
+                        color = DakColors.GoldSoft,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = themeStatusText,
+                        color = Color(0xFFA8CCB9),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = if (selectedTableTheme.isPremium && activeThemeHoursLeft > 0) "VIP" else "VIP 🎬",
+                        color = DakColors.GoldBright,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = "Open Table Themes",
+                        tint = DakColors.GoldSoft,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            if (privacyOptionsRequired || ConsentManager.isPrivacyOptionsRequired(context)) {
+                PrivacyAdSettingsRow(
+                    onClick = {
+                        if (hostActivity != null) {
+                            ConsentManager.showPrivacyOptionsForm(hostActivity)
+                        }
+                    }
+                )
+            }
+
+            PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        onResetMatch()
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7F1D1D), contentColor = Color.White),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Reset Match", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = {
+                        onSave(sound, vib, target, teamX, teamY)
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Save", fontSize = 12.sp, fontWeight = FontWeight.Black)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TableThemeModal(
+    selectedTableTheme: TableTheme,
+    unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
+    rewardedThemeEnabled: Boolean = true,
+    onSelectTableTheme: (TableTheme) -> Unit,
+    onUnlockTableTheme: (TableTheme) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val hostActivity = context as? Activity
+    var previewTableTheme by remember(selectedTableTheme) { mutableStateOf(selectedTableTheme) }
+    val nowMs = System.currentTimeMillis()
+    val previewExpMs = unlockedThemeExpiresAtEpochMs[previewTableTheme] ?: 0L
+    val isPreviewUnlocked = !previewTableTheme.isPremium || previewExpMs > nowMs
+    val isPreviewActive = selectedTableTheme == previewTableTheme && isPreviewUnlocked
+    val previewHoursLeft = if (previewTableTheme.isPremium && previewExpMs > nowMs) {
+        ((previewExpMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
+    } else {
+        0
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 460.dp)
+                .heightIn(max = 336.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.78f), RoundedCornerShape(20.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    text = "Table Theme (24h VIP Unlock)",
-                    color = Color(0xFFA8CCB9),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "Tap any theme to preview",
-                    color = DakColors.GoldSoft,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.SemiBold,
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = "Table Theme (24h VIP Unlock)",
+                        color = DakColors.GoldBright,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                    Text(
+                        text = "Tap any theme to preview on a live table",
+                        color = Color(0xFFA8CCB9),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
                 )
             }
 
@@ -1316,41 +1517,6 @@ fun SettingsModal(
                     }
                 }
             }
-
-            if (privacyOptionsRequired || ConsentManager.isPrivacyOptionsRequired(context)) {
-                PrivacyAdSettingsRow(
-                    onClick = {
-                        if (hostActivity != null) {
-                            ConsentManager.showPrivacyOptionsForm(hostActivity)
-                        }
-                    }
-                )
-            }
-
-            PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                    onClick = {
-                        onResetMatch()
-                        onDismiss()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7F1D1D), contentColor = Color.White),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Reset Match", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                }
-                Button(
-                    onClick = {
-                        onSave(sound, vib, target, teamX, teamY)
-                        onDismiss()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Save", fontSize = 12.sp, fontWeight = FontWeight.Black)
-                }
-            }
         }
     }
 }
@@ -1370,7 +1536,7 @@ private fun tableThemeAestheticNote(theme: TableTheme): String = when (theme) {
 }
 
 @Composable
-private fun MiniTableThemeSwatch(
+fun MiniTableThemeSwatch(
     theme: TableTheme,
     modifier: Modifier = Modifier,
 ) {

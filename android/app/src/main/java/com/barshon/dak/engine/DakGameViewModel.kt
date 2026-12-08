@@ -380,6 +380,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             prefsRepo.prefsFlow.collect { prefs ->
                 sfx.soundEnabled = prefs.soundEnabled
                 sfx.vibrationEnabled = prefs.vibrationEnabled
+                sfx.audioTheme = prefs.audioTheme
                 aiLearningProfile = prefs.aiLearningProfile
                 _uiState.update { curr ->
                     val realName = prefs.playerName.trim()
@@ -417,6 +418,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         matchTargetScore = prefs.matchTargetScore,
                         soundEnabled = prefs.soundEnabled,
                         vibrationEnabled = prefs.vibrationEnabled,
+                        audioTheme = prefs.audioTheme,
                         hasSavedOfflineMatch = prefs.hasSavedOfflineMatch,
                         matchesPlayed = prefs.matchesPlayed,
                         matchesWon = prefs.matchesWon,
@@ -668,6 +670,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 teamXName = curr.teamNames[TeamId.X] ?: "Team X",
                 teamYName = curr.teamNames[TeamId.Y] ?: "Team Y",
             )
+        }
+    }
+
+    fun updateAudioTheme(theme: AudioTheme) {
+        sfx.audioTheme = theme
+        _uiState.update { it.copy(audioTheme = theme) }
+        sfx.hapticClick()
+        sfx.playAudioThemePreview()
+        viewModelScope.launch {
+            prefsRepo.saveAudioTheme(theme)
         }
     }
 
