@@ -21,12 +21,14 @@ import { networkManager } from './engine/networkManager';
 import {
   AppLanguage,
   GameSettings,
+  getActiveTableTheme,
   hasSavedPlayerProfile,
   loadGameSettings,
   loadPlayerProfile,
   PlayerProfile,
   saveGameSettings,
   savePlayerProfile,
+  TABLE_THEMES,
   triggerHaptic,
 } from './engine/profileStorage';
 import { Card, MatchIdentityConfig, SeatId } from './engine/types';
@@ -59,6 +61,7 @@ export default function App() {
     isHumanTrickTurn,
     humanLegalCardIds,
     canHumanShowTrump,
+    canOfferOfflineUndo,
     seatReactions,
     turnTimer,
     peerConnectionStatus,
@@ -76,6 +79,7 @@ export default function App() {
     commitHiddenTrump,
     playCard,
     triggerShowTrump,
+    performOfflineRewardedUndo,
   } = useDakGame(offlineIdentity);
 
   useEffect(() => {
@@ -228,6 +232,7 @@ export default function App() {
         isHumanTrickTurn={isHumanTrickTurn}
         humanLegalCardIds={humanLegalCardIds}
         canHumanShowTrump={canHumanShowTrump}
+        canOfferOfflineUndo={canOfferOfflineUndo}
         seatReactions={seatReactions}
         turnTimer={turnTimer}
         peerConnectionStatus={peerConnectionStatus}
@@ -265,6 +270,7 @@ export default function App() {
         submitBidAction={submitBidAction}
         playCard={playCard}
         triggerShowTrump={triggerShowTrump}
+        performOfflineRewardedUndo={performOfflineRewardedUndo}
         startNextRound={startNextRound}
         resetMatch={resetMatch}
       />
@@ -286,6 +292,7 @@ interface AppStageProps {
   isHumanTrickTurn: boolean;
   humanLegalCardIds: Set<string>;
   canHumanShowTrump: boolean;
+  canOfferOfflineUndo: boolean;
   seatReactions: ReturnType<typeof useDakGame>['seatReactions'];
   turnTimer: ReturnType<typeof useDakGame>['turnTimer'];
   peerConnectionStatus: ReturnType<typeof useDakGame>['peerConnectionStatus'];
@@ -320,6 +327,7 @@ interface AppStageProps {
   submitBidAction: ReturnType<typeof useDakGame>['submitBidAction'];
   playCard: ReturnType<typeof useDakGame>['playCard'];
   triggerShowTrump: ReturnType<typeof useDakGame>['triggerShowTrump'];
+  performOfflineRewardedUndo: () => boolean;
   startNextRound: () => void;
   resetMatch: ReturnType<typeof useDakGame>['resetMatch'];
 }
@@ -338,6 +346,7 @@ function AppStage({
   isHumanTrickTurn,
   humanLegalCardIds,
   canHumanShowTrump,
+  canOfferOfflineUndo,
   seatReactions,
   turnTimer,
   peerConnectionStatus,
@@ -372,10 +381,13 @@ function AppStage({
   submitBidAction,
   playCard,
   triggerShowTrump,
+  performOfflineRewardedUndo,
   startNextRound,
   resetMatch,
 }: AppStageProps) {
   const isPrivateMatch = state.matchMode === 'PRIVATE';
+  const activeThemeId = getActiveTableTheme(settings);
+  const activeThemeMeta = TABLE_THEMES[activeThemeId];
 
   const getSeatTurnTimer = (seat: SeatId) =>
     turnTimer && turnTimer.seat === seat
@@ -448,8 +460,17 @@ function AppStage({
                   className="pointer-events-auto relative h-full max-h-[440px] dak-leather-rim rounded-[88px] sm:rounded-[136px] md:rounded-[180px] p-2 sm:p-2.5 flex"
                   style={{ width: 'min(94vw, 820px)', margin: '0 auto' }}
                 >
-                  {/* Inner Rich Emerald Oval Felt (position: relative container for avatars, trump slot, pills & cards) */}
-                  <div className="relative flex-1 dak-oval-felt rounded-[78px] sm:rounded-[126px] md:rounded-[170px] flex items-center justify-center overflow-visible">
+                  {/* Inner Oval Felt matching active Table Theme (Classic Emerald, Royal Blue, Classic Maroon, Golden VIP) */}
+                  <div
+                    className="relative flex-1 dak-oval-felt rounded-[78px] sm:rounded-[126px] md:rounded-[170px] flex items-center justify-center overflow-visible transition-colors duration-300"
+                    style={
+                      activeThemeId !== 'EMERALD'
+                        ? {
+                            background: `radial-gradient(ellipse at 50% 50%, ${activeThemeMeta.feltColors[0]} 0%, ${activeThemeMeta.feltColors[1]} 58%, ${activeThemeMeta.feltColors[2]} 100%)`,
+                          }
+                        : undefined
+                    }
+                  >
                     {/* Top-Left Inner Curve: Hidden / Exact Revealed Trump Card Slot */}
                     <HiddenTrumpSlot
                       state={state}
@@ -536,8 +557,23 @@ function AppStage({
                       />
                     </div>
 
-                    {/* Top-Right Felt Utility Group: Last Trick Viewer + Crisp White Notepad Scoreboard */}
+                    {/* Top-Right Felt Utility Group: 1-Time Offline Undo (Ad) + Last Trick Viewer + Crisp White Notepad Scoreboard */}
                     <div className="absolute top-[10px] right-[44px] sm:right-[68px] md:right-[88px] z-30 flex items-center gap-1.5">
+                      {state.matchMode === 'OFFLINE' &&
+                        state.phase === 'TRICK_PLAY' &&
+                        canOfferOfflineUndo && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic(settings.vibrationEnabled, 14);
+                              performOfflineRewardedUndo();
+                            }}
+                            title="1-Time Offline Undo (Rewarded Video Ad)"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gradient-to-r from-[#92400E] to-[#B45309] border border-[#FACC15] text-[10px] font-black text-white shadow-lg hover:brightness-110 active:scale-95 transition-all cursor-pointer"
+                          >
+                            <span>↺ UNDO (AD)</span>
+                          </button>
+                        )}
                       <LastTrickPopover
                         lastTrick={state.lastCompletedTrick}
                         playerNames={state.playerNames}

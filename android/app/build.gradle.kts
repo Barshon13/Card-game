@@ -16,7 +16,7 @@ android {
         applicationId = "com.barshon.dak"
         minSdk = 26
         targetSdk = 36
-        versionCode = 13
+        versionCode = 14
         versionName = "1.0.0"
 
         vectorDrawables {
@@ -73,6 +73,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {
@@ -87,6 +88,7 @@ dependencies {
     implementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
@@ -102,16 +104,23 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
 
-    // Firebase BoM, Analytics & Realtime Database for Online Room (4-Digit Code) multiplayer
+    // Firebase BoM, Analytics, Realtime Database, Cloud Messaging & Remote Config
     implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
     implementation("com.google.firebase:firebase-analytics")
     implementation("com.google.firebase:firebase-database")
+    implementation("com.google.firebase:firebase-messaging-ktx")
+    implementation("com.google.firebase:firebase-config-ktx")
+
+    // Google Play In-App Updates API (Immediate & Flexible update flows)
+    implementation("com.google.android.play:app-update-ktx:2.1.0")
 
     // Google Nearby Connections for 1-Tap Offline Bluetooth / Nearby (P2P_STAR) multiplayer
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
 
-    // Google Mobile Ads SDK for Banner & Post-Match Interstitial Ads
+    // Google Mobile Ads SDK, Unity Mediation & Google UMP Consent SDK
     implementation("com.google.android.gms:play-services-ads:23.6.0")
+    implementation("com.google.ads.mediation:unity:4.12.5.0")
+    implementation("com.google.android.ump:user-messaging-platform:3.1.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

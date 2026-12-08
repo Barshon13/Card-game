@@ -1,5 +1,6 @@
 package com.barshon.dak.network
 
+import com.barshon.dak.BuildConfig
 import com.barshon.dak.engine.ActiveTurnTimer
 import com.barshon.dak.engine.BidActionType
 import com.barshon.dak.engine.BidEntry
@@ -33,6 +34,7 @@ object DakSyncCodec {
             val playerId: String,
             val playerName: String,
             val avatarBase64: String? = null,
+            val appVersionCode: Int = BuildConfig.VERSION_CODE,
         ) : ClientPacket()
         data class Bid(val seat: SeatId, val amount: Int) : ClientPacket()
         data class Pass(val seat: SeatId) : ClientPacket()
@@ -75,6 +77,7 @@ object DakSyncCodec {
                 obj.put("playerId", packet.playerId)
                 obj.put("playerName", packet.playerName)
                 obj.put("username", packet.playerName)
+                obj.put("appVersionCode", packet.appVersionCode)
                 if (!packet.avatarBase64.isNullOrBlank()) {
                     obj.put("avatarBase64", packet.avatarBase64)
                 }
@@ -152,6 +155,7 @@ object DakSyncCodec {
                 playerId = obj.optString("playerId").ifBlank { "peer_${obj.optString("username", "friend")}" },
                 playerName = obj.optString("playerName").ifBlank { obj.optString("username", "Friend") },
                 avatarBase64 = obj.optString("avatarBase64").takeIf { it.isNotBlank() && it != "null" },
+                appVersionCode = obj.optInt("appVersionCode", 0),
             )
             "BID" -> ClientPacket.Bid(
                 seat = SeatId.valueOf(obj.getString("seat")),
@@ -194,6 +198,25 @@ object DakSyncCodec {
         }
     }.getOrNull()
 
+    fun encodeVersionMismatch(hostVersionCode: Int, clientVersionCode: Int, message: String): String =
+        JSONObject().apply {
+            put("type", "VERSION_MISMATCH")
+            put("hostVersionCode", hostVersionCode)
+            put("clientVersionCode", clientVersionCode)
+            put("message", message)
+        }.toString()
+
+    fun decodeVersionMismatch(json: String): String? = runCatching {
+        val obj = JSONObject(json)
+        if (obj.optString("type") != "VERSION_MISMATCH") return null
+        val hostVer = obj.optInt("hostVersionCode", BuildConfig.VERSION_CODE)
+        val clientVer = obj.optInt("clientVersionCode", BuildConfig.VERSION_CODE)
+        obj.optString(
+            "message",
+            "App version mismatch (Host v$hostVer vs Your v$clientVer). Please update DAK on Google Play.",
+        )
+    }.getOrNull()
+
     data class ActionRejectedPayload(
         val seat: SeatId,
         val rejectedSeq: Long,
@@ -228,6 +251,7 @@ object DakSyncCodec {
         val botSeats: Set<SeatId> = emptySet(),
         val hostSeat: SeatId = SeatId.SOUTH,
         val hostId: String = "",
+        val appVersionCode: Int = BuildConfig.VERSION_CODE,
     )
 
     fun encodeLobbySync(payload: LobbySyncPayload): String {
@@ -237,6 +261,7 @@ object DakSyncCodec {
         obj.put("teamXName", payload.teamXName)
         obj.put("teamYName", payload.teamYName)
         obj.put("hostSeat", payload.hostSeat.name)
+        obj.put("appVersionCode", payload.appVersionCode)
         if (payload.hostId.isNotBlank()) obj.put("hostId", payload.hostId)
         val seatsObj = JSONObject()
         payload.joinedSeats.forEach { (seat, name) -> seatsObj.put(seat.name, name) }
@@ -271,6 +296,7 @@ object DakSyncCodec {
         val hostSeat = obj.optString("hostSeat").takeIf { it.isNotBlank() && it != "null" }
             ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() } ?: SeatId.SOUTH
         val hostId = obj.optString("hostId", "")
+        val appVer = obj.optInt("appVersionCode", 0)
         val joined = mutableMapOf<SeatId, String>()
         obj.optJSONObject("joinedSeats")?.let { sObj ->
             for (seat in SeatId.entries) {
@@ -305,7 +331,7 @@ object DakSyncCodec {
                 }
             }
         }
-        LobbySyncPayload(format, teamX, teamY, joined, presence, assigned, avatars, botSeats, hostSeat, hostId)
+        LobbySyncPayload(format, teamX, teamY, joined, presence, assigned, avatars, botSeats, hostSeat, hostId, appVer)
     }.getOrNull()
 
     fun encodeDeckList(cards: List<Card>): String = JSONArray().apply {

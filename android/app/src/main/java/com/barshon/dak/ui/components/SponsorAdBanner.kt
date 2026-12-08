@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,49 +42,66 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.barshon.dak.network.AdManager
+import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.dakPressScale
 import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdRequest
-import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
 import com.google.android.gms.ads.LoadAdError
 
 /**
- * Stable Home Screen Google AdMob Banner (`AdSize.BANNER`, `320x50.dp` container).
- * Remembers the `AdView` instance across recompositions, loads once per `adUnitId`,
- * logs load/failure error codes, and destroys cleanly on disposal.
+ * Anchored Adaptive Google AdMob Banner (`AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize`)
+ * rendered ONLY at the bottom of Home Screen and Multiplayer Lobby (never on `GameTableScreen`).
+ * Gated by UMP `ConsentManager.canRequestAdsState`.
  */
 @Composable
 fun AdMobBannerBar(
     adUnitId: String,
+    maxWidthDp: Int = 360,
     modifier: Modifier = Modifier,
 ) {
-    if (adUnitId.isBlank()) return
     val context = LocalContext.current
-    val adView = remember(adUnitId) {
+    val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
+    val remoteCfg by RemoteAdsManager.config.collectAsStateWithLifecycle()
+    if (adUnitId.isBlank() || !remoteCfg.admobEnabled || !remoteCfg.bannerEnabled || !canRequestAds) {
+        return
+    }
+
+    val adaptiveSize = remember(context, maxWidthDp) {
+        AdManager.getAdaptiveBannerAdSize(context, maxWidthDp)
+    }
+    val bannerWidthDp = remember(adaptiveSize) { adaptiveSize.width.coerceIn(280, 520).dp }
+    val bannerHeightDp = remember(adaptiveSize) { adaptiveSize.height.coerceIn(50, 90).dp }
+
+    val adView = remember(adUnitId, adaptiveSize) {
         AdView(context).apply {
-            setAdSize(AdSize.BANNER)
+            setAdSize(adaptiveSize)
             this.adUnitId = adUnitId
             adListener = object : AdListener() {
                 override fun onAdLoaded() {
-                    Log.d("DakAdMob", "Banner ad loaded ($adUnitId)")
+                    Log.d("DakAdManager", "Adaptive Banner ad loaded ($adUnitId)")
                 }
 
                 override fun onAdFailedToLoad(adError: LoadAdError) {
                     Log.w(
-                        "DakAdMob",
-                        "Banner failed to load ($adUnitId): code=${adError.code}, msg=${adError.message}",
+                        "DakAdManager",
+                        "Adaptive Banner failed to load ($adUnitId): code=${adError.code}, msg=${adError.message}",
                     )
                 }
             }
         }
     }
 
-    LaunchedEffect(adView) {
-        adView.loadAd(AdRequest.Builder().build())
+    LaunchedEffect(adView, canRequestAds) {
+        if (canRequestAds) {
+            AdManager.initializeIfAllowed(context)
+            adView.loadAd(AdRequest.Builder().build())
+        }
     }
 
     DisposableEffect(adView) {
@@ -95,14 +113,14 @@ fun AdMobBannerBar(
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .width(320.dp)
-            .height(50.dp),
+            .width(bannerWidthDp)
+            .height(bannerHeightDp),
     ) {
         AndroidView(
             factory = { adView },
             modifier = Modifier
-                .width(320.dp)
-                .height(50.dp),
+                .width(bannerWidthDp)
+                .height(bannerHeightDp),
         )
     }
 }

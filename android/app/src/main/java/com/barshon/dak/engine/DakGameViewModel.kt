@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.barshon.dak.BuildConfig
 import com.barshon.dak.audio.SoundHapticsManager
 import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.data.DakPreferencesRepository
@@ -97,6 +98,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private var lastClientActionElapsedMs: Long = 0L
     private var resumeCheckInFlight: Boolean = false
 
+    private data class OfflineUndoSnapshot(
+        val uiState: DakUiState,
+        val pureState: PureGameState,
+        val deckQueue: List<Card>,
+    )
+
+    private var offlineUndoSnapshot: OfflineUndoSnapshot? = null
+
     private lateinit var onlineRoomManager: OnlineRoomManager
     private lateinit var nearbyBluetoothManager: NearbyBluetoothManager
 
@@ -156,6 +165,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 showScreenshotAlertBanner(alertId, username, ts)
             },
             onRoomDismissed = { reason -> handleMatchDismissed(reason) },
+            onVersionMismatch = { msg -> handleVersionMismatch(msg) },
             onError = { err ->
                 pendingAckTimeoutJob?.cancel()
                 val rollback = optimisticRollbackState
@@ -167,6 +177,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         pendingActionSeq = 0L,
                         privateRoom = base.privateRoom.copy(
                             isBusy = false,
+                            isVersionMismatchError = false,
                             errorMessage = err,
                         )
                     )
@@ -410,6 +421,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         matchesPlayed = prefs.matchesPlayed,
                         matchesWon = prefs.matchesWon,
                         totalPoints = prefs.totalPoints,
+                        careerRoundsCompleted = prefs.careerRoundsCompleted,
+                        careerTricksWon = prefs.careerTricksWon,
+                        partnerMatchCounts = prefs.partnerMatchCounts,
+                        selectedTableTheme = prefs.selectedTableTheme,
+                        unlockedThemeExpiresAtEpochMs = prefs.unlockedThemeExpiresAtEpochMs,
                         cumulativePoints = updatedPoints,
                         privateRoom = curr.privateRoom.copy(
                             lastOnlineRoomCode = prefs.lastOnlineRoomCode,
@@ -674,6 +690,50 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 teamYName = teamYName,
             )
         }
+    }
+
+    fun selectTableTheme(theme: TableTheme) {
+        val curr = _uiState.value
+        if (!curr.isThemeUnlocked(theme)) return
+        sfx.haptic(10)
+        _uiState.update { it.copy(selectedTableTheme = theme) }
+        viewModelScope.launch {
+            prefsRepo.saveSelectedTableTheme(theme)
+        }
+    }
+
+    fun unlockTableThemeFor24Hours(theme: TableTheme) {
+        sfx.hapticTurnOrReveal()
+        val expiresAt = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
+        _uiState.update { curr ->
+            curr.copy(
+                selectedTableTheme = theme,
+                unlockedThemeExpiresAtEpochMs = curr.unlockedThemeExpiresAtEpochMs + (theme to expiresAt),
+            )
+        }
+        viewModelScope.launch {
+            prefsRepo.unlockTableThemeFor24Hours(theme)
+        }
+    }
+
+    fun performOfflineRewardedUndo(): Boolean {
+        val snap = offlineUndoSnapshot ?: return false
+        val curr = _uiState.value
+        if (curr.matchMode != MatchMode.OFFLINE || curr.hasUsedOfflineRewardedUndo) return false
+        sfx.hapticTurnOrReveal()
+        cancelActiveJobs()
+        offlineUndoSnapshot = null
+        _pureState.value = snap.pureState
+        deckQueue = snap.deckQueue.toMutableList()
+        _uiState.value = snap.uiState.copy(
+            selectedCardId = null,
+            isPaused = false,
+            offlinePauseMenuOpen = false,
+            hasUsedOfflineRewardedUndo = true,
+            canOfferOfflineRewardedUndo = false,
+        )
+        activateTurnTimerAndAi()
+        return true
     }
 
     fun updatePrivateRoom(transform: (PrivateRoomState) -> PrivateRoomState) {
@@ -1632,6 +1692,38 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(dismissedMatchReason = null) }
     }
 
+    private fun handleVersionMismatch(message: String) {
+        pendingAckTimeoutJob?.cancel()
+        optimisticRollbackState = null
+        prefsRepo.clearActiveOnlineSessionSync()
+        _uiState.update { curr ->
+            curr.copy(
+                isWaitingForHostAck = false,
+                pendingActionSeq = 0L,
+                versionMismatchPrompt = message,
+                privateRoom = curr.privateRoom.copy(
+                    isConnected = false,
+                    isBusy = false,
+                    isNearbyScanning = false,
+                    isVersionMismatchError = true,
+                    statusMessage = null,
+                    errorMessage = message,
+                ),
+            )
+        }
+    }
+
+    fun clearVersionMismatchPrompt() {
+        _uiState.update { curr ->
+            curr.copy(
+                versionMismatchPrompt = null,
+                privateRoom = curr.privateRoom.copy(
+                    isVersionMismatchError = false,
+                ),
+            )
+        }
+    }
+
     fun rejoinSavedOnlineSession() {
         val session = _uiState.value.rejoinPromptSession ?: return
         rejoinSavedOnlineSessionFor(session)
@@ -2134,8 +2226,26 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         val type = obj.optString("type")
         when (type) {
+            "VERSION_MISMATCH" -> {
+                val msg = DakSyncCodec.decodeVersionMismatch(json)
+                    ?: "App version mismatch with Host. Please tap Update App to update DAK on Google Play."
+                nearbyBluetoothManager.stopAll()
+                DakMultiplayerService.stop(getApplication())
+                handleVersionMismatch(msg)
+            }
             "LOBBY_SYNC" -> {
                 val payload = DakSyncCodec.decodeLobbySync(json) ?: return
+                if (payload.appVersionCode != BuildConfig.VERSION_CODE) {
+                    val msg = if (BuildConfig.VERSION_CODE < payload.appVersionCode) {
+                        "Host is running a newer version of DAK (v${payload.appVersionCode} vs your v${BuildConfig.VERSION_CODE}). Please tap Update App to update on Google Play."
+                    } else {
+                        "Host is running an older version of DAK (v${payload.appVersionCode} vs your v${BuildConfig.VERSION_CODE}). All players must update the app on Google Play."
+                    }
+                    nearbyBluetoothManager.stopAll()
+                    DakMultiplayerService.stop(getApplication())
+                    handleVersionMismatch(msg)
+                    return
+                }
                 val assignedSeat = payload.assignedSeatsByPlayerId[localPlayerId] ?: _uiState.value.localSeat
                 val idsBySeat = payload.assignedSeatsByPlayerId.entries.associate { (pid, s) -> s to pid }
                 val remoteHumans = payload.joinedSeats.keys.filter { it != assignedSeat && it !in payload.botSeats }.toSet()
@@ -2490,6 +2600,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     aiLearningProfile = updatedProfile
                     prefsRepo.saveAiLearningProfile(updatedProfile)
                 }
+                val myTeamTricks = prevSnapshot.roundTricksWon[localSeat.team]
+                    ?.takeIf { it > 0 }
+                    ?: merged.lastRoundScore?.let {
+                        if (localSeat.team == it.callingTeam) it.callingTricks else it.oppositeTricks
+                    }
+                    ?: merged.roundTricksWon[localSeat.team]
+                    ?: 0
+                prefsRepo.recordCareerRoundTricks(
+                    tricksWonByMyTeam = myTeamTricks,
+                    partnerName = resolvePartnerDisplayName(merged),
+                )
             }
             if (merged.phase == GamePhase.MATCH_OVER && prevSnapshot.phase != GamePhase.MATCH_OVER) {
                 val won = merged.matchWinnerTeam == localSeat.team
@@ -2498,6 +2619,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 recordMatchStatsOnce(
                     didWin = won,
                     pointsEarned = merged.cumulativePoints[localSeat.team] ?: 0,
+                    partnerName = resolvePartnerDisplayName(merged),
                 )
                 if (merged.privateRoom.channel == PrivateChannel.ONLINE_ROOM) {
                     prefsRepo.clearActiveOnlineSession()
@@ -3949,6 +4071,43 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         if (!room.isHost) return@withContext
 
                         val cleanPeerName = packet.playerName.trim().ifBlank { "Friend" }
+                        if (packet.appVersionCode != BuildConfig.VERSION_CODE) {
+                            val peerVerLabel = if (packet.appVersionCode > 0) "v${packet.appVersionCode}" else "older version"
+                            val clientMsg = if (packet.appVersionCode < BuildConfig.VERSION_CODE) {
+                                "Host is running a newer version of DAK (v${BuildConfig.VERSION_CODE} vs your $peerVerLabel). Please tap Update App to update on Google Play."
+                            } else {
+                                "Host is running an older version of DAK (v${BuildConfig.VERSION_CODE} vs your $peerVerLabel). Both players must update DAK on Google Play."
+                            }
+                            if (senderEndpointId != null) {
+                                val mismatchJson = DakSyncCodec.encodeVersionMismatch(
+                                    hostVersionCode = BuildConfig.VERSION_CODE,
+                                    clientVersionCode = packet.appVersionCode,
+                                    message = clientMsg,
+                                )
+                                nearbyBluetoothManager.sendJsonTo(senderEndpointId, mismatchJson)
+                                viewModelScope.launch {
+                                    delay(250L)
+                                    nearbyBluetoothManager.disconnectEndpoint(senderEndpointId)
+                                }
+                            }
+                            val hostNeedsUpdate = BuildConfig.VERSION_CODE < packet.appVersionCode
+                            val hostMsg = if (hostNeedsUpdate) {
+                                "$cleanPeerName is on a newer version of DAK ($peerVerLabel vs your v${BuildConfig.VERSION_CODE}). Please tap Update App to update on Google Play."
+                            } else {
+                                "$cleanPeerName could not join: outdated app version ($peerVerLabel vs your v${BuildConfig.VERSION_CODE}). Ask them to update DAK on Google Play."
+                            }
+                            _uiState.update { state ->
+                                state.copy(
+                                    versionMismatchPrompt = if (hostNeedsUpdate) hostMsg else state.versionMismatchPrompt,
+                                    privateRoom = state.privateRoom.copy(
+                                        isVersionMismatchError = hostNeedsUpdate,
+                                        errorMessage = hostMsg,
+                                    ),
+                                )
+                            }
+                            return@withContext
+                        }
+
                         if (!packet.avatarBase64.isNullOrBlank()) {
                             avatarCache[packet.playerId] = packet.avatarBase64
                         }
@@ -4698,6 +4857,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         lastBroadcastHandSigBySeat.clear()
         roundCardMemory.reset()
         humanObserver.resetForNewRound()
+        offlineUndoSnapshot = null
         if (!keepHistory) {
             previousRoundHands = emptyMap()
             hasRecordedCurrentMatchStats = false
@@ -4802,6 +4962,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 matchWinnerTeam = null,
                 rematchRequestedBySeats = if (keepHistory) curr.rematchRequestedBySeats else emptySet(),
                 remoteHumanSeats = remoteHumanSeats.toSet(),
+                hasUsedOfflineRewardedUndo = if (keepHistory) curr.hasUsedOfflineRewardedUndo else false,
+                canOfferOfflineRewardedUndo = false,
                 turnTimer = null,
                 turnStartTimestamp = 0L,
                 turnDeadlineEpochMs = 0L,
@@ -5406,10 +5568,22 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             ?: seatHand.firstOrNull { it.id == cardId }
             ?: return false
 
+        val prePlayPureSnapshot = _pureState.value
         val playAction = EngineAction.PlayCard(seat = seat.seatIndex, card = candidateCard)
-        val res = DakPureEngine.reduce(_pureState.value, playAction)
+        val res = DakPureEngine.reduce(prePlayPureSnapshot, playAction)
         if (res is EngineResult.Rejected) return false
         val success = res as EngineResult.Success
+        if (curr.matchMode == MatchMode.OFFLINE && seat == curr.localSeat && !curr.hasUsedOfflineRewardedUndo) {
+            offlineUndoSnapshot = OfflineUndoSnapshot(
+                uiState = curr.copy(
+                    selectedCardId = null,
+                    canOfferOfflineRewardedUndo = false,
+                ),
+                pureState = prePlayPureSnapshot,
+                deckQueue = deckQueue.toList(),
+            )
+            _uiState.update { it.copy(canOfferOfflineRewardedUndo = true) }
+        }
         _pureState.value = success.newState
         val cardPlayedEvent = success.domainEvents.filterIsInstance<DomainEvent.CardPlayed>().first()
         val card = cardPlayedEvent.card
@@ -5655,7 +5829,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             incrementMatchCount = isMatchOver,
         )
         aiLearningProfile = updatedProfile
-        viewModelScope.launch { prefsRepo.saveAiLearningProfile(updatedProfile) }
+        val myTeamTricks = if (snap.localSeat.team == callingTeam) {
+            result.callingTricks
+        } else {
+            result.oppositeTricks
+        }
+        val partnerDisplayName = resolvePartnerDisplayName(snap)
+        viewModelScope.launch {
+            prefsRepo.saveAiLearningProfile(updatedProfile)
+            prefsRepo.recordCareerRoundTricks(
+                tricksWonByMyTeam = myTeamTricks,
+                partnerName = partnerDisplayName,
+            )
+        }
 
         _uiState.update { prev ->
             prev.copy(
@@ -5686,7 +5872,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (localDidWin) sfx.playVictoryFanfare() else sfx.playDefeatTone()
             sfx.hapticTurnOrReveal()
             val localPoints = if (snap.localSeat.team == TeamId.X) newPointsX else newPointsY
-            recordMatchStatsOnce(didWin = localDidWin, pointsEarned = localPoints)
+            recordMatchStatsOnce(
+                didWin = localDidWin,
+                pointsEarned = localPoints,
+                partnerName = partnerDisplayName,
+            )
             val analyticsMode = when (snap.matchMode) {
                 MatchMode.OFFLINE -> "offline"
                 MatchMode.PRIVATE -> if (snap.privateRoom.channel == PrivateChannel.ONLINE_ROOM) {
@@ -5732,11 +5922,31 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun recordMatchStatsOnce(didWin: Boolean, pointsEarned: Int) {
+    private fun resolvePartnerDisplayName(state: DakUiState = _uiState.value): String {
+        val partnerSeat = state.localSeat.partnerSeat()
+        val tablePartnerName = state.playerNames[partnerSeat]?.trim().orEmpty()
+        if (tablePartnerName.isNotEmpty() && !tablePartnerName.equals("Bot", ignoreCase = true)) {
+            return tablePartnerName
+        }
+        if (state.matchMode == MatchMode.PRIVATE) {
+            val lobbyName = state.privateRoom.joinedSeats[partnerSeat]?.trim().orEmpty()
+            if (lobbyName.isNotEmpty() && !lobbyName.equals("Bot", ignoreCase = true)) {
+                return lobbyName
+            }
+        }
+        return "AI Partner (Bot)"
+    }
+
+    private fun recordMatchStatsOnce(didWin: Boolean, pointsEarned: Int, partnerName: String? = null) {
         if (hasRecordedCurrentMatchStats) return
         hasRecordedCurrentMatchStats = true
+        val resolvedPartner = partnerName?.takeIf { it.isNotBlank() } ?: resolvePartnerDisplayName()
         viewModelScope.launch {
-            prefsRepo.recordMatchResult(won = didWin, pointsEarned = pointsEarned)
+            prefsRepo.recordMatchResult(
+                won = didWin,
+                pointsEarned = pointsEarned,
+                partnerName = resolvedPartner,
+            )
         }
     }
 

@@ -1,6 +1,11 @@
 package com.barshon.dak.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -42,7 +47,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,14 +60,17 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.Suit
+import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.ui.components.AdMobBannerBar
 import com.barshon.dak.ui.components.AvatarPortrait
@@ -93,8 +104,34 @@ fun HomeScreen(
     onSelectPrivate: () -> Unit,
     onSelectOffline: () -> Unit,
 ) {
+    val context = LocalContext.current
+    var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        DakMessagingService.subscribeToAllPlayersTopic(context)
+    }
+
+    LaunchedEffect(Unit) {
+        DakMessagingService.subscribeToAllPlayersTopic(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasRequestedNotificationPermission) {
+            val isGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!isGranted) {
+                hasRequestedNotificationPermission = true
+                delay(650L)
+                runCatching {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
+
     val profileInteraction = remember { MutableInteractionSource() }
     val showAdMobBanner = remoteAd.admobEnabled &&
+        remoteAd.bannerEnabled &&
         remoteAd.showBannerOnHome &&
         remoteAd.bannerAdUnitId.isNotBlank()
     val showSponsorFallback = !showAdMobBanner && remoteAd.isDisplayable && remoteAd.showOnHome

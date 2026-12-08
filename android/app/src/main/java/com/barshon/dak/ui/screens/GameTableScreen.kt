@@ -1,5 +1,6 @@
 package com.barshon.dak.ui.screens
 
+import android.app.Activity
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -100,10 +101,12 @@ import com.barshon.dak.engine.MatchMode
 import com.barshon.dak.engine.RevealStage
 import com.barshon.dak.engine.ScreenshotAlert
 import com.barshon.dak.engine.SeatId
+import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.engine.TrickPlay
 import com.barshon.dak.engine.TrickResolution
 import com.barshon.dak.engine.TrumpState
+import com.barshon.dak.network.AdManager
 import com.barshon.dak.ui.components.AnimatedBidStatusPill
 import com.barshon.dak.ui.components.AvatarPortrait
 import com.barshon.dak.ui.components.ChatReactionPill
@@ -133,6 +136,8 @@ fun GameTableScreen(
     onCardSwipePlay: (Card) -> Unit,
     onShowTrump: () -> Unit,
     onSendQuickChat: (String) -> Unit,
+    rewardedUndoEnabled: Boolean = true,
+    onRewardedOfflineUndo: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var lastTrickOpen by remember { mutableStateOf(false) }
@@ -198,8 +203,21 @@ fun GameTableScreen(
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
-            val tableBottomPad = (maxHeight * 0.23f).coerceIn(82.dp, 98.dp)
-            val handStartPad = (maxWidth * 0.165f).coerceIn(106.dp, 134.dp)
+            val isLargeScreen = maxWidth >= 840.dp && maxHeight >= 520.dp
+            val isCompactWidth = maxWidth < 540.dp
+            val isTallWindow = maxHeight > maxWidth
+            val tableTopPad = if (isCompactWidth || isTallWindow) 48.dp else 8.dp
+            val tableBottomPad = when {
+                isLargeScreen -> (maxHeight * 0.22f).coerceIn(96.dp, 128.dp)
+                isCompactWidth -> 122.dp
+                else -> (maxHeight * 0.23f).coerceIn(82.dp, 102.dp)
+            }
+            val handStartPad = when {
+                isCompactWidth -> 12.dp
+                isLargeScreen -> (maxWidth * 0.14f).coerceIn(120.dp, 180.dp)
+                else -> (maxWidth * 0.165f).coerceIn(106.dp, 136.dp)
+            }
+            val handBottomPad = if (isCompactWidth) 48.dp else 4.dp
             val selectTrumpBottomPad = tableBottomPad + 10.dp
 
         // Outer Top-Left `<` Back Button
@@ -344,6 +362,69 @@ fun GameTableScreen(
                 onClick = onOpenRules,
             )
 
+            // 5b. 1-Time Offline Single-Player Undo (Rewarded Video Ad)
+            if (
+                state.matchMode == MatchMode.OFFLINE &&
+                state.phase == GamePhase.TRICK_PLAY &&
+                state.canOfferOfflineRewardedUndo &&
+                rewardedUndoEnabled
+            ) {
+                val undoInteraction = remember { MutableInteractionSource() }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .height(30.dp)
+                        .dakPressScale(undoInteraction)
+                        .shadow(4.dp, RoundedCornerShape(15.dp))
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Color(0xFF92400E), Color(0xFFB45309))
+                            )
+                        )
+                        .border(1.dp, DakColors.GoldBright, RoundedCornerShape(15.dp))
+                        .clickable(
+                            interactionSource = undoInteraction,
+                            indication = null,
+                        ) {
+                            val hostActivity = context as? Activity
+                            AdManager.showRewardedAd(
+                                activity = hostActivity,
+                                onRewardEarned = {
+                                    onRewardedOfflineUndo()
+                                    Toast.makeText(
+                                        context,
+                                        "Move undone! Play another card.",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                                onUnavailable = {
+                                    Toast.makeText(
+                                        context,
+                                        "Rewarded video ad is loading — please try again in a moment.",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                            )
+                        }
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = "Undo Move (Watch Ad)",
+                        tint = DakColors.GoldBright,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "UNDO (AD)",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+            }
+
             // 6. Pause Icon (if offline)
             if (state.matchMode == MatchMode.OFFLINE && state.phase != GamePhase.TITLE) {
                 HudCircleButton(
@@ -406,20 +487,34 @@ fun GameTableScreen(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 8.dp, bottom = tableBottomPad),
+                .padding(top = tableTopPad, bottom = tableBottomPad),
             contentAlignment = Alignment.Center,
         ) {
-            val tableWidth = minOf(maxWidth * 0.94f, 840.dp)
-            val tableHeight = minOf(maxHeight, 430.dp)
-            val sideCornerPad = (tableWidth * 0.105f).coerceIn(50.dp, 82.dp)
+            val maxTableWidth = if (isLargeScreen) 980.dp else 840.dp
+            val maxTableHeight = when {
+                isLargeScreen -> 540.dp
+                isTallWindow -> 480.dp
+                else -> 430.dp
+            }
+            val tableWidth = minOf(maxWidth * 0.94f, maxTableWidth)
+            val idealHeightRatio = if (isTallWindow) 0.86f else 0.62f
+            val tableHeight = minOf(
+                maxHeight,
+                maxTableHeight,
+                (tableWidth * idealHeightRatio).coerceAtLeast(220.dp),
+            )
+            val sideCornerPad = (tableWidth * 0.105f).coerceIn(44.dp, 92.dp)
 
             Box(
                 modifier = Modifier
                     .width(tableWidth)
                     .height(tableHeight),
             ) {
-                // Mahogany Rim + Emerald Oval Felt + Subtle Q-K-A Watermark rendered on Canvas
-                EmeraldFeltTableCanvas(modifier = Modifier.fillMaxSize())
+                // Mahogany Rim + Theme Oval Felt + Subtle Q-K-A Watermark rendered on Canvas
+                EmeraldFeltTableCanvas(
+                    tableTheme = state.activeTableTheme,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
                 // Inner Felt Container (padded inside the 14dp mahogany rim + stitch line)
                 Box(
@@ -755,7 +850,7 @@ fun GameTableScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(start = handStartPad, end = 16.dp, bottom = 4.dp)
+                .padding(start = handStartPad, end = 16.dp, bottom = handBottomPad)
                 .zIndex(34f),
         )
         }
@@ -840,7 +935,21 @@ private fun QuickChatPopup(
 }
 
 @Composable
-private fun EmeraldFeltTableCanvas(modifier: Modifier = Modifier) {
+private fun EmeraldFeltTableCanvas(
+    tableTheme: TableTheme = TableTheme.EMERALD,
+    modifier: Modifier = Modifier,
+) {
+    val feltColors = remember(tableTheme) {
+        when (tableTheme) {
+            TableTheme.EMERALD -> listOf(DakColors.FeltCenter, DakColors.FeltMid, DakColors.FeltEdge)
+            TableTheme.ROYAL_BLUE -> listOf(Color(0xFF1D4ED8), Color(0xFF1E3A8A), Color(0xFF0F172A))
+            TableTheme.CLASSIC_MAROON -> listOf(Color(0xFF991B1B), Color(0xFF7F1D1D), Color(0xFF450A0A))
+            TableTheme.GOLDEN_VIP -> listOf(Color(0xFFB45309), Color(0xFF78350F), Color(0xFF3B1706))
+        }
+    }
+    val trimColor = remember(tableTheme) {
+        if (tableTheme == TableTheme.GOLDEN_VIP) DakColors.GoldBright else DakColors.GoldWarm
+    }
     Canvas(modifier = modifier) {
         val outerRadius = size.height * 0.34f
         // Outer drop shadow beneath sculpted mahogany wood rail
@@ -871,18 +980,18 @@ private fun EmeraldFeltTableCanvas(modifier: Modifier = Modifier) {
         )
         // Warm outer gold trim
         drawRoundRect(
-            color = DakColors.GoldWarm.copy(alpha = 0.45f),
+            color = trimColor.copy(alpha = 0.48f),
             cornerRadius = CornerRadius(outerRadius, outerRadius),
             style = Stroke(width = 1.2.dp.toPx()),
         )
 
-        // Layered radial emerald felt gradient (#146B43 center -> #0A3D26 edge)
+        // Layered radial felt gradient matching active TableTheme
         val rimPad = 9.dp.toPx()
         val innerSize = Size(size.width - rimPad * 2, size.height - rimPad * 2)
         val innerRadius = innerSize.height * 0.33f
         drawRoundRect(
             brush = Brush.radialGradient(
-                colors = listOf(DakColors.FeltCenter, DakColors.FeltMid, DakColors.FeltEdge),
+                colors = feltColors,
                 center = Offset(size.width / 2f, size.height / 2f),
                 radius = size.width * 0.54f,
             ),
@@ -890,10 +999,10 @@ private fun EmeraldFeltTableCanvas(modifier: Modifier = Modifier) {
             size = innerSize,
             cornerRadius = CornerRadius(innerRadius, innerRadius),
         )
-        // Thin inner golden pinstripe border (#D4AF37 at 35% alpha)
+        // Thin inner golden pinstripe border
         val stitchPad = rimPad + 5.dp.toPx()
         drawRoundRect(
-            color = DakColors.GoldWarm.copy(alpha = 0.35f),
+            color = trimColor.copy(alpha = 0.38f),
             topLeft = Offset(stitchPad, stitchPad),
             size = Size(size.width - stitchPad * 2, size.height - stitchPad * 2),
             cornerRadius = CornerRadius(innerRadius - 3.dp.toPx(), innerRadius - 3.dp.toPx()),
@@ -1573,7 +1682,8 @@ private fun BiddingPanel(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .widthIn(min = 286.dp, max = 344.dp)
+            .padding(horizontal = 8.dp)
+            .widthIn(min = 248.dp, max = 368.dp)
             .shadow(18.dp, RoundedCornerShape(18.dp))
             .clip(RoundedCornerShape(18.dp))
             .background(
@@ -1814,17 +1924,32 @@ private fun BottomPlayerHand(
     modifier: Modifier = Modifier,
 ) {
     if (cards.isEmpty()) return
-    val density = LocalDensity.current
     val count = cards.size
-    val cardWidth: Dp = 58.dp
-    val cardHeight: Dp = 82.dp
 
     BoxWithConstraints(
         contentAlignment = Alignment.BottomCenter,
-        modifier = modifier.height(cardHeight + 28.dp),
+        modifier = modifier,
     ) {
-        val maxAvailable = (maxWidth - cardWidth).coerceAtLeast(0.dp)
+        val isWideFan = maxWidth >= 680.dp
+        val isCompactFan = maxWidth < 440.dp
+        val cardWidth: Dp = when {
+            isWideFan -> 66.dp
+            isCompactFan -> 50.dp
+            else -> 58.dp
+        }
+        val cardHeight: Dp = when {
+            isWideFan -> 94.dp
+            isCompactFan -> 72.dp
+            else -> 82.dp
+        }
+        val effectiveContainerWidth = minOf(maxWidth, 820.dp)
+        val maxAvailable = (effectiveContainerWidth - cardWidth).coerceAtLeast(0.dp)
         val idealStep = when {
+            isWideFan -> when {
+                count <= 5 -> 60.dp
+                count <= 9 -> 50.dp
+                else -> 44.dp
+            }
             count <= 5 -> 54.dp
             count <= 9 -> 44.dp
             else -> 39.dp

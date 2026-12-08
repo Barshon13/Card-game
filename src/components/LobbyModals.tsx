@@ -41,15 +41,21 @@ import {
 } from '../engine/networkManager';
 import {
   AvatarId,
+  CareerStats,
   DEFAULT_OFFLINE_TEAM_NAMES,
   DEFAULT_PRIVATE_TEAM_NAMES,
   GameSettings,
+  getActiveTableTheme,
+  isTableThemeUnlocked,
+  loadCareerStats,
   MatchTargetScore,
   MAX_TEAM_NAME_LENGTH,
   MAX_USERNAME_LENGTH,
   PlayerProfile,
   sanitizeTeamName,
   sanitizeUsername,
+  TABLE_THEMES,
+  TableThemeId,
 } from '../engine/profileStorage';
 import { MatchIdentityConfig } from '../engine/types';
 import { useLanguage } from '../engine/i18n';
@@ -372,13 +378,32 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const { t, formatNum } = useLanguage();
   const [name, setName] = useState(profile.name);
   const [avatarId, setAvatarId] = useState<AvatarId>(profile.avatarId);
+  const [careerStats, setCareerStats] = useState<CareerStats>(() => loadCareerStats());
 
   useEffect(() => {
     if (open) {
       setName(profile.name);
       setAvatarId(profile.avatarId);
+      setCareerStats(loadCareerStats());
     }
   }, [open, profile.name, profile.avatarId]);
+
+  const winRate =
+    careerStats.matchesPlayed > 0
+      ? Math.min(
+          100,
+          Math.max(0, Math.round((careerStats.matchesWon * 100) / careerStats.matchesPlayed))
+        )
+      : 0;
+  const avgTricksPerRound =
+    careerStats.careerRoundsCompleted > 0
+      ? (careerStats.careerTricksWon / careerStats.careerRoundsCompleted).toFixed(1)
+      : '0.0';
+  const favoritePartnerEntry = Object.entries(careerStats.partnerMatchCounts)
+    .filter(([k, count]) => k.trim().length > 0 && count > 0)
+    .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))[0];
+  const favoritePartnerName = favoritePartnerEntry ? favoritePartnerEntry[0] : 'None yet';
+  const favoritePartnerCount = favoritePartnerEntry ? favoritePartnerEntry[1] : 0;
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -490,6 +515,60 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   })}
                 </div>
               </div>
+
+              {/* Career Statistics Section */}
+              <div className="p-2.5 rounded-xl bg-[#051810] border border-[#D4AF37]/40 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black text-[#FACC15] tracking-wide">
+                    Career Statistics
+                  </span>
+                  <span className="text-[10px] font-bold text-[#9ED0B6] tabular-nums">
+                    {careerStats.matchesPlayed} Matches • {careerStats.careerRoundsCompleted} Rnds
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="px-2.5 py-2 rounded-lg bg-[#082418] border border-[#D4AF37]/30 text-center">
+                    <div className="text-sm font-black text-[#FACC15] tabular-nums leading-tight">
+                      {winRate}%
+                    </div>
+                    <div className="text-[9px] font-bold text-[#9ED0B6] uppercase tracking-wider mt-0.5">
+                      WIN RATE
+                    </div>
+                    <div className="text-[8.5px] font-semibold text-[#C7E0D2]/80 tabular-nums">
+                      {careerStats.matchesWon} / {careerStats.matchesPlayed} Won
+                    </div>
+                  </div>
+
+                  <div className="px-2.5 py-2 rounded-lg bg-[#082418] border border-[#D4AF37]/30 text-center">
+                    <div className="text-sm font-black text-[#4ADE80] tabular-nums leading-tight">
+                      {avgTricksPerRound}
+                    </div>
+                    <div className="text-[9px] font-bold text-[#9ED0B6] uppercase tracking-wider mt-0.5">
+                      AVG TRICKS / RND
+                    </div>
+                    <div className="text-[8.5px] font-semibold text-[#C7E0D2]/80 tabular-nums">
+                      Out of 13 Tricks
+                    </div>
+                  </div>
+                </div>
+
+                <div className="px-2.5 py-2 rounded-lg bg-[#082418] border border-[#D4AF37]/30 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[8.5px] font-bold text-[#9ED0B6] uppercase tracking-wider">
+                      FAVORITE TEAM PARTNER
+                    </div>
+                    <div className="text-xs font-black text-[#FFF6DC] truncate">
+                      {favoritePartnerName}
+                    </div>
+                  </div>
+                  <span className="shrink-0 px-2 py-1 rounded-md bg-[#0E3524] border border-[#D4AF37]/50 text-[9.5px] font-extrabold text-[#F6D365] tabular-nums">
+                    {favoritePartnerCount > 0
+                      ? `${favoritePartnerCount} ${favoritePartnerCount === 1 ? 'match' : 'matches'}`
+                      : 'No history'}
+                  </span>
+                </div>
+              </div>
             </div>
 
             <div className="shrink-0 px-[16px] py-[8px] border-t border-[#D4AF37]/20 bg-[#051B11] flex justify-end gap-2">
@@ -547,14 +626,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
   const [teamXDraft, setTeamXDraft] = useState(settings.offlineTeamNames.X);
   const [teamYDraft, setTeamYDraft] = useState(settings.offlineTeamNames.Y);
+  const activeTableTheme = getActiveTableTheme(settings);
+  const [previewTheme, setPreviewTheme] = useState<TableThemeId>(activeTableTheme);
+  const [unlockingThemeAd, setUnlockingThemeAd] = useState<TableThemeId | null>(null);
 
   useEffect(() => {
     if (open) {
       setTeamXDraft(settings.offlineTeamNames.X);
       setTeamYDraft(settings.offlineTeamNames.Y);
+      setPreviewTheme(getActiveTableTheme(settings));
+      setUnlockingThemeAd(null);
       setConfirmReset(false);
     }
   }, [open, settings.offlineTeamNames.X, settings.offlineTeamNames.Y]);
+
+  const handleUnlockThemeWithAd = (themeId: TableThemeId) => {
+    if (unlockingThemeAd) return;
+    setUnlockingThemeAd(themeId);
+    window.setTimeout(() => {
+      const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
+      onUpdateSettings({
+        ...settings,
+        selectedTableTheme: themeId,
+        unlockedThemeExpiresAt: {
+          ...(settings.unlockedThemeExpiresAt ?? {}),
+          [themeId]: expiresAt,
+        },
+      });
+      setPreviewTheme(themeId);
+      setUnlockingThemeAd(null);
+    }, 900);
+  };
 
   const commitOfflineTeams = (nextX: string, nextY: string) => {
     onUpdateSettings({
@@ -772,6 +874,234 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Table Theme (24h VIP Unlock) + Interactive Live Preview */}
+              {(() => {
+                const nowMs = Date.now();
+                const previewMeta = TABLE_THEMES[previewTheme];
+                const previewExp = settings.unlockedThemeExpiresAt?.[previewTheme] ?? 0;
+                const isPreviewUnlocked = !previewMeta.isPremium || previewExp > nowMs;
+                const isPreviewActive = activeTableTheme === previewTheme && isPreviewUnlocked;
+                const previewHoursLeft =
+                  previewMeta.isPremium && previewExp > nowMs
+                    ? Math.max(1, Math.ceil((previewExp - nowMs) / 3600000))
+                    : 0;
+
+                return (
+                  <div className="px-3 py-2.5 rounded-xl bg-[#0A3120] border border-white/10 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#A8CCB9]">
+                        Table Theme (24h VIP Unlock)
+                      </span>
+                      <span className="text-[10px] font-semibold text-[#F6D365]">
+                        Tap any theme to preview
+                      </span>
+                    </div>
+
+                    {/* Live Miniature Table Preview Card */}
+                    <div
+                      className="p-2.5 rounded-xl bg-[#061B12] border flex items-center gap-3"
+                      style={{
+                        borderColor: isPreviewActive
+                          ? '#FACC15'
+                          : `${previewMeta.trimColor}88`,
+                      }}
+                    >
+                      {/* Miniature Sculpted Mahogany Rail + Themed Radial Felt + Center Cards */}
+                      <div
+                        className="relative w-[132px] h-[80px] shrink-0 rounded-[28px] p-[4px] shadow-lg flex"
+                        style={{
+                          background:
+                            'linear-gradient(180deg, #5C2812 0%, #3E190A 55%, #240D04 100%)',
+                          border: `1.2px solid ${previewMeta.trimColor}99`,
+                        }}
+                      >
+                        <div
+                          className="relative flex-1 rounded-[24px] flex items-center justify-center overflow-hidden"
+                          style={{
+                            background: `radial-gradient(circle at 50% 50%, ${previewMeta.feltColors[0]} 0%, ${previewMeta.feltColors[1]} 58%, ${previewMeta.feltColors[2]} 100%)`,
+                            boxShadow: 'inset 0 0 10px rgba(0,0,0,0.45)',
+                          }}
+                        >
+                          {/* Inner Golden Pinstripe Stitch */}
+                          <div
+                            className="pointer-events-none absolute inset-[3px] rounded-[21px]"
+                            style={{
+                              border: `1px solid ${previewMeta.trimColor}66`,
+                            }}
+                          />
+                          {/* Mini Top-Left Hidden Trump Slot */}
+                          <div className="absolute top-[6px] left-[13px] w-[11px] h-[15px] rounded-[2px] bg-[#7F1D1D] border border-[#FACC15]" />
+                          {/* 4 Mini Center Trick Cards to showcase card contrast */}
+                          <div className="relative w-[34px] h-[38px]">
+                            <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[12px] h-[16px] rounded-[2px] bg-[#FFFDF7] border border-black/25 flex items-center justify-center">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#1E293B]" />
+                            </div>
+                            <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-[12px] h-[16px] rounded-[2px] bg-[#FFFDF7] border border-black/25 flex items-center justify-center">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#1E293B]" />
+                            </div>
+                            <div className="absolute left-0 top-1/2 -translate-y-1/2 w-[12px] h-[16px] rounded-[2px] bg-[#FFFDF7] border border-black/25 flex items-center justify-center">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#B91C1C]" />
+                            </div>
+                            <div className="absolute right-0 top-1/2 -translate-y-1/2 w-[12px] h-[16px] rounded-[2px] bg-[#FFFDF7] border border-black/25 flex items-center justify-center">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#B91C1C]" />
+                            </div>
+                          </div>
+                        </div>
+
+                        <span
+                          className={`absolute bottom-1 right-1.5 px-1.5 py-0.5 rounded text-[8px] font-black tracking-wide bg-black/75 border ${
+                            isPreviewUnlocked
+                              ? 'text-[#86EFAC] border-[#4ADE80]/70'
+                              : 'text-[#FACC15] border-[#FACC15]/75'
+                          }`}
+                        >
+                          {isPreviewActive
+                            ? 'ACTIVE'
+                            : isPreviewUnlocked
+                              ? 'UNLOCKED'
+                              : 'PREVIEW'}
+                        </span>
+                      </div>
+
+                      {/* Preview Details + Unlock / Apply Action */}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-black text-[#FACC15] truncate">
+                            {previewMeta.displayName}
+                          </span>
+                          {previewMeta.isPremium && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#422006] border border-[#D4AF37] text-[8.5px] font-black text-[#FACC15]">
+                              VIP
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[10px] text-[#C7E0D2] leading-snug line-clamp-2">
+                          {previewMeta.aestheticNote}
+                        </p>
+
+                        {isPreviewActive ? (
+                          <div className="h-7 px-2.5 rounded-lg bg-[#0E3524] border border-[#4ADE80]/70 flex items-center justify-center text-[10px] font-extrabold text-[#86EFAC]">
+                            {previewMeta.isPremium && previewHoursLeft > 0
+                              ? `✓ Active Theme • ${previewHoursLeft}h remaining`
+                              : '✓ Active Theme on Table'}
+                          </div>
+                        ) : isPreviewUnlocked ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateSettings({
+                                ...settings,
+                                selectedTableTheme: previewTheme,
+                              })
+                            }
+                            className="w-full h-7 px-2.5 rounded-lg dak-gold-button text-[10.5px] font-black text-[#261403] cursor-pointer"
+                          >
+                            {previewMeta.isPremium && previewHoursLeft > 0
+                              ? `Apply Theme (${previewHoursLeft}h left)`
+                              : 'Apply Theme'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={unlockingThemeAd !== null}
+                            onClick={() => handleUnlockThemeWithAd(previewTheme)}
+                            className="w-full h-7 px-2.5 rounded-lg bg-gradient-to-r from-[#92400E] to-[#D97706] border border-[#FACC15] text-[10.5px] font-black text-white shadow cursor-pointer hover:brightness-110 disabled:opacity-60"
+                          >
+                            {unlockingThemeAd === previewTheme
+                              ? '🎬 Loading Rewarded Video Ad...'
+                              : '🎬 Watch Ad to Unlock (24h)'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 2x2 Theme Selector Grid */}
+                    <div className="grid grid-cols-2 gap-2">
+                      {(Object.keys(TABLE_THEMES) as TableThemeId[]).map((themeId) => {
+                        const meta = TABLE_THEMES[themeId];
+                        const exp = settings.unlockedThemeExpiresAt?.[themeId] ?? 0;
+                        const unlocked = !meta.isPremium || exp > nowMs;
+                        const selected = activeTableTheme === themeId && unlocked;
+                        const previewing = previewTheme === themeId;
+                        const hoursLeft =
+                          meta.isPremium && exp > nowMs
+                            ? Math.max(1, Math.ceil((exp - nowMs) / 3600000))
+                            : 0;
+                        const subText = !meta.isPremium
+                          ? selected
+                            ? 'Active • Default'
+                            : previewing
+                              ? 'Previewing • Default'
+                              : 'Default'
+                          : unlocked
+                            ? selected
+                              ? `Active • ${hoursLeft}h left`
+                              : `Unlocked • ${hoursLeft}h`
+                            : previewing
+                              ? 'Previewing • Tap again for Ad'
+                              : 'Tap to Preview • 🎬 24h';
+
+                        return (
+                          <button
+                            key={themeId}
+                            type="button"
+                            onClick={() => {
+                              if (previewTheme !== themeId) {
+                                setPreviewTheme(themeId);
+                                if (unlocked) {
+                                  onUpdateSettings({
+                                    ...settings,
+                                    selectedTableTheme: themeId,
+                                  });
+                                }
+                              } else if (unlocked) {
+                                onUpdateSettings({
+                                  ...settings,
+                                  selectedTableTheme: themeId,
+                                });
+                              } else {
+                                handleUnlockThemeWithAd(themeId);
+                              }
+                            }}
+                            className={`px-2.5 py-2 rounded-xl border text-left flex items-center gap-2 transition-colors cursor-pointer ${
+                              previewing
+                                ? 'bg-[#123C29] border-[#FACC15]'
+                                : selected
+                                  ? 'bg-[#0E3524] border-[#D4AF37]'
+                                  : 'bg-[#051B11] border-white/15 hover:bg-[#0B291B]'
+                            }`}
+                          >
+                            <span
+                              className="w-6 h-4.5 rounded-full shrink-0 border"
+                              style={{
+                                background: `radial-gradient(circle, ${meta.feltColors[0]} 0%, ${meta.feltColors[2]} 100%)`,
+                                borderColor: meta.trimColor,
+                              }}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className={`text-[11px] font-bold truncate ${
+                                  previewing || selected ? 'text-[#FACC15]' : 'text-white'
+                                }`}
+                              >
+                                {meta.displayName}
+                              </div>
+                              <div
+                                className={`text-[9px] font-semibold truncate ${
+                                  unlocked ? 'text-[#A8CCB9]' : 'text-[#F6D365]'
+                                }`}
+                              >
+                                {subText}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="pt-1">
                 {!confirmReset ? (

@@ -18,7 +18,10 @@ import {
   getLegalCards,
 } from './playAi';
 import { networkManager, PeerConnectionStatus } from './networkManager';
-import { DEFAULT_OFFLINE_TEAM_NAMES } from './profileStorage';
+import {
+  DEFAULT_OFFLINE_TEAM_NAMES,
+  recordCareerRoundAndMatchStats,
+} from './profileStorage';
 import { calculateRoundScore, OPPOSITE_TEAM_FIXED_TARGET } from './scoring';
 import { clearPersistedMatch, loadPersistedMatch, savePersistedMatch } from './storage';
 import { toBnDigits } from './i18n';
@@ -145,6 +148,9 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
   const pulseCounterRef = useRef<number>(0);
   const stateRef = useRef<DakGameState>(state);
   stateRef.current = state;
+  const offlineUndoSnapshotRef = useRef<DakGameState | null>(null);
+  const [hasUsedOfflineUndo, setHasUsedOfflineUndo] = useState<boolean>(false);
+  const [canOfferOfflineUndo, setCanOfferOfflineUndo] = useState<boolean>(false);
 
   const clearAllTimers = useCallback(() => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -983,6 +989,22 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
       sfx.unlock();
       sfx.playCardPlay();
 
+      if (seat === 'south' && curr.matchMode === 'OFFLINE' && !hasUsedOfflineUndo) {
+        offlineUndoSnapshotRef.current = {
+          ...curr,
+          hands: {
+            south: [...curr.hands.south],
+            west: [...curr.hands.west],
+            north: [...curr.hands.north],
+            east: [...curr.hands.east],
+          },
+          currentTrickPlays: [...curr.currentTrickPlays],
+          tableCards: { ...curr.tableCards },
+          roundTricksWon: { ...curr.roundTricksWon },
+        };
+        setCanOfferOfflineUndo(true);
+      }
+
       const nextHand = seatHand.filter((c) => c.id !== cardId);
       const nextPlays = [...curr.currentTrickPlays, { seat, card: chosenCard }];
       const nextLeadSuit = curr.leadSuit ?? chosenCard.suit;
@@ -1009,6 +1031,9 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
         }));
         return;
       }
+
+      offlineUndoSnapshotRef.current = null;
+      setCanOfferOfflineUndo(false);
 
       // 4th card landed -> hold 600ms so winning card is crystal clear!
       const activeTrumpSuit = curr.trump.isRevealed ? curr.trump.suit : null;
@@ -1149,6 +1174,20 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
               nextDealerSeat: getNextClockwiseSeat(snapshot.dealerSeat),
             });
           }
+
+          const isMatchTargetReached =
+            nextCumulative.X >= 50 || nextCumulative.Y >= 50;
+          recordCareerRoundAndMatchStats({
+            tricksWonByMyTeam: updatedTricksWon.X,
+            partnerName: snapshot.playerNames.north || 'AI Partner (Bot)',
+            pointsDelta: scoreResult.teamXDelta,
+            isMatchCompleted: isMatchTargetReached && nextCumulative.X !== nextCumulative.Y,
+            didWinMatch: nextCumulative.X > nextCumulative.Y,
+          });
+
+          offlineUndoSnapshotRef.current = null;
+          setHasUsedOfflineUndo(false);
+          setCanOfferOfflineUndo(false);
 
           sfx.playRoundEnd(scoreResult.teamXDelta >= 0);
 
@@ -1441,6 +1480,24 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
     });
   }, [isHumanTrickTurn, state.hands.south, state.leadSuit, state.trump]);
 
+  const performOfflineRewardedUndo = useCallback(() => {
+    const snap = offlineUndoSnapshotRef.current;
+    if (!snap || hasUsedOfflineUndo) return false;
+    clearAllTimers();
+    sessionIdRef.current += 1;
+    offlineUndoSnapshotRef.current = null;
+    setHasUsedOfflineUndo(true);
+    setCanOfferOfflineUndo(false);
+    sfx.unlock();
+    sfx.playCardTap();
+    setState({
+      ...snap,
+      isAiThinking: false,
+      selectedCardId: null,
+    });
+    return true;
+  }, [clearAllTimers, hasUsedOfflineUndo]);
+
   const hasSavedProgress = state.roundHistory.length > 0;
 
   return {
@@ -1454,6 +1511,7 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
     isHumanTrickTurn,
     humanLegalCardIds,
     canHumanShowTrump,
+    canOfferOfflineUndo,
     seatReactions,
     turnTimer,
     peerConnectionStatus,
@@ -1471,5 +1529,6 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
     commitHiddenTrump,
     playCard,
     triggerShowTrump,
+    performOfflineRewardedUndo,
   };
 }

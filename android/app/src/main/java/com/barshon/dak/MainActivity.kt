@@ -1,6 +1,7 @@
 package com.barshon.dak
 
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.Bundle
@@ -42,8 +43,13 @@ import com.barshon.dak.engine.DakGameViewModel
 import com.barshon.dak.engine.GamePhase
 import com.barshon.dak.engine.MatchMode
 import com.barshon.dak.engine.TeamId
+import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.AdMobManager
+import com.barshon.dak.network.ConsentManager
+import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteAdsManager
+import com.barshon.dak.network.UpdateManager
+import com.barshon.dak.ui.components.AppUpdateModal
 import com.barshon.dak.ui.components.LeaveMatchConfirmModal
 import com.barshon.dak.ui.components.MatchDismissedModal
 import com.barshon.dak.ui.components.MatchResultModal
@@ -70,10 +76,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         gameViewModel = ViewModelProvider(this)[DakGameViewModel::class.java]
-        AdMobManager.initialize(this)
+        ConsentManager.gatherConsent(this)
+        DakMessagingService.subscribeToAllPlayersTopic(this)
+        DakMessagingService.handleNotificationTapIntentIfPresent(this, intent)
 
-        // 1. Force Landscape & Keep Screen Awake
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // 1. Respect Large Screens & Multi-Window Resizability (only prefer landscape on compact single-window phones)
+        syncPreferredOrientationForWindow()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         // 2. True Fullscreen Edge-to-Edge (No system bar clipping)
@@ -98,6 +106,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        syncPreferredOrientationForWindow(newConfig)
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncPreferredOrientationForWindow(newConfig)
+    }
+
+    private fun syncPreferredOrientationForWindow(
+        config: android.content.res.Configuration = resources.configuration,
+    ) {
+        val isLargeScreen = config.smallestScreenWidthDp >= 600
+        requestedOrientation = if (isLargeScreen || isInMultiWindowMode) {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        DakMessagingService.handleNotificationTapIntentIfPresent(this, intent)
+    }
+
     override fun onStart() {
         super.onStart()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -107,6 +142,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        UpdateManager.onActivityResumed(this)
         if (::gameViewModel.isInitialized) {
             gameViewModel.onAppResumed()
         }
@@ -182,10 +218,30 @@ fun DakGameRoot(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val remoteAd by RemoteAdsManager.config.collectAsStateWithLifecycle()
     val remoteAdBitmap by viewModel.remoteSponsorAdBitmap.collectAsStateWithLifecycle()
+    val updateConfig by UpdateManager.config.collectAsStateWithLifecycle()
+    val softUpdateDismissed by UpdateManager.softUpdateDismissed.collectAsStateWithLifecycle()
+    val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
 
-    LaunchedEffect(remoteAd.admobEnabled, remoteAd.showInterstitialAfterMatch, remoteAd.interstitialAdUnitId) {
-        if (remoteAd.admobEnabled && remoteAd.showInterstitialAfterMatch) {
-            AdMobManager.preloadInterstitial(context, remoteAd.interstitialAdUnitId)
+    LaunchedEffect(Unit) {
+        UpdateManager.fetchUpdateConfig(context)
+    }
+
+    LaunchedEffect(
+        canRequestAds,
+        remoteAd.admobEnabled,
+        remoteAd.showInterstitialAfterMatch,
+        remoteAd.interstitialAdUnitId,
+        remoteAd.rewardedThemeEnabled,
+        remoteAd.rewardedAdUnitId,
+    ) {
+        if (canRequestAds && remoteAd.admobEnabled) {
+            AdManager.initializeIfAllowed(context)
+            if (remoteAd.showInterstitialAfterMatch) {
+                AdManager.preloadInterstitial(context, remoteAd.interstitialAdUnitId)
+            }
+            if (remoteAd.rewardedThemeEnabled) {
+                AdManager.preloadRewardedAd(context, remoteAd.rewardedAdUnitId)
+            }
         }
     }
 
@@ -291,6 +347,9 @@ fun DakGameRoot(
                     val onSendQuickChatCb = remember(viewModel) {
                         { text: String -> viewModel.sendQuickChat(text) }
                     }
+                    val onRewardedOfflineUndoCb = remember(viewModel) {
+                        { viewModel.performOfflineRewardedUndo() }
+                    }
                     GameTableScreen(
                         state = state,
                         onBack = onBackCb,
@@ -304,6 +363,8 @@ fun DakGameRoot(
                         onCardSwipePlay = onCardSwipePlayCb,
                         onShowTrump = onShowTrumpCb,
                         onSendQuickChat = onSendQuickChatCb,
+                        rewardedUndoEnabled = remoteAd.rewardedThemeEnabled,
+                        onRewardedOfflineUndo = onRewardedOfflineUndoCb,
                     )
                 }
             }
@@ -319,6 +380,11 @@ fun DakGameRoot(
                     matchTargetScore = state.matchTargetScore,
                     teamXName = state.teamNames[TeamId.X] ?: "Team X",
                     teamYName = state.teamNames[TeamId.Y] ?: "Team Y",
+                    selectedTableTheme = state.activeTableTheme,
+                    unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
+                    rewardedThemeEnabled = remoteAd.rewardedThemeEnabled,
+                    onSelectTableTheme = { theme -> viewModel.selectTableTheme(theme) },
+                    onUnlockTableTheme = { theme -> viewModel.unlockTableThemeFor24Hours(theme) },
                     onAudioToggle = { sound, vib ->
                         viewModel.updateAudioSettings(sound, vib)
                     },
@@ -336,6 +402,7 @@ fun DakGameRoot(
                     localPlayerName = state.localPlayerName,
                     localAvatarIndex = state.avatarIndex,
                     localAvatarBase64 = state.localAvatarBase64,
+                    remoteAd = remoteAd,
                     onUpdateRoom = { viewModel.updatePrivateRoom(it) },
                     onCreateOnlineRoom = { viewModel.createOnlineRoom() },
                     onJoinOnlineRoom = { code -> viewModel.joinOnlineRoom(code) },
@@ -404,6 +471,10 @@ fun DakGameRoot(
                 matchesWon = state.matchesWon,
                 winRate = state.winRate,
                 totalPoints = state.totalPoints,
+                careerRoundsCompleted = state.careerRoundsCompleted,
+                averageTricksPerRound = state.averageTricksPerRound,
+                favoritePartner = state.favoritePartner,
+                favoritePartnerMatches = state.favoritePartnerMatchCount,
                 isMandatorySetup = false,
                 onSave = { name, avatar, customBmp, removePhoto ->
                     viewModel.updateProfile(name, avatar, customBmp, removePhoto)
@@ -464,5 +535,40 @@ fun DakGameRoot(
                 },
             )
         }
+
+        val versionMismatchMsg = state.versionMismatchPrompt
+        val showForceUpdate = updateConfig.isForceUpdateRequired
+        val showSoftUpdate = updateConfig.isSoftUpdateAvailable && !softUpdateDismissed
+        if (showForceUpdate || showSoftUpdate || !versionMismatchMsg.isNullOrBlank()) {
+            val hostActivity = context as? Activity
+            val isVersionMismatchOnly = !showForceUpdate && !showSoftUpdate && !versionMismatchMsg.isNullOrBlank()
+            AppUpdateModal(
+                title = if (isVersionMismatchOnly) "Update App" else updateConfig.updateTitle,
+                message = if (isVersionMismatchOnly) versionMismatchMsg.orEmpty() else updateConfig.updateMessage,
+                isForceUpdate = showForceUpdate,
+                primaryButtonText = "Update App",
+                onUpdateNow = {
+                    if (isVersionMismatchOnly) {
+                        viewModel.clearVersionMismatchPrompt()
+                    }
+                    if (hostActivity != null) {
+                        UpdateManager.startUpdateFlowOrOpenStore(
+                            activity = hostActivity,
+                            isForceUpdate = showForceUpdate,
+                        )
+                    } else {
+                        UpdateManager.openPlayStore(context)
+                    }
+                },
+                onDismiss = {
+                    if (isVersionMismatchOnly) {
+                        viewModel.clearVersionMismatchPrompt()
+                    } else if (!showForceUpdate) {
+                        UpdateManager.dismissSoftUpdate()
+                    }
+                },
+            )
+        }
     }
 }
+

@@ -46,6 +46,13 @@ enum class SeatId(val team: TeamId) {
         WEST -> SOUTH
     }
 
+    fun partnerSeat(): SeatId = when (this) {
+        SOUTH -> NORTH
+        NORTH -> SOUTH
+        EAST -> WEST
+        WEST -> EAST
+    }
+
     companion object {
         fun fromIndex(index: Int): SeatId = when (index) {
             0 -> SOUTH
@@ -106,6 +113,16 @@ enum class PrivateFormat {
 enum class BidActionType {
     BID,
     PASS,
+}
+
+enum class TableTheme(
+    val displayName: String,
+    val isPremium: Boolean,
+) {
+    EMERALD("Classic Emerald", false),
+    ROYAL_BLUE("Royal Blue", true),
+    CLASSIC_MAROON("Classic Maroon", true),
+    GOLDEN_VIP("Golden VIP", true),
 }
 
 @Immutable
@@ -256,6 +273,7 @@ data class PrivateRoomState(
     val teamYName: String = "Team Y",
     val statusMessage: String? = null,
     val errorMessage: String? = null,
+    val isVersionMismatchError: Boolean = false,
     val lastOnlineRoomCode: String = "",
     val botSeats: Set<SeatId> = setOf(SeatId.NORTH, SeatId.EAST),
     val pendingSwapRequest: PendingSeatSwapRequest? = null,
@@ -326,6 +344,7 @@ data class DakUiState(
     val leaveMatchConfirmOpen: Boolean = false,
     val rejoinPromptSession: SavedOnlineSession? = null,
     val dismissedMatchReason: String? = null,
+    val versionMismatchPrompt: String? = null,
     val roundSummaryDeadlineMs: Long = 0L,
     val trickNumber: Int = 0,
     val leadSuit: Suit? = null,
@@ -342,6 +361,9 @@ data class DakUiState(
     val matchesPlayed: Int = 0,
     val matchesWon: Int = 0,
     val totalPoints: Int = 0,
+    val careerRoundsCompleted: Int = 0,
+    val careerTricksWon: Int = 0,
+    val partnerMatchCounts: Map<String, Int> = emptyMap(),
     val turnTimer: ActiveTurnTimer? = null,
     val seatReactions: Map<SeatId, SeatReaction> = emptyMap(),
     val peerOnlineStatus: Map<SeatId, Boolean> = emptyMap(),
@@ -349,8 +371,20 @@ data class DakUiState(
     val peerPingMs: Map<SeatId, Int> = emptyMap(),
     val remoteHumanSeats: Set<SeatId> = emptySet(),
     val screenshotAlert: ScreenshotAlert? = null,
+    val selectedTableTheme: TableTheme = TableTheme.EMERALD,
+    val unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
+    val hasUsedOfflineRewardedUndo: Boolean = false,
+    val canOfferOfflineRewardedUndo: Boolean = false,
     val privateRoom: PrivateRoomState = PrivateRoomState(),
 ) {
+    fun isThemeUnlocked(theme: TableTheme, nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        if (!theme.isPremium) return true
+        return (unlockedThemeExpiresAtEpochMs[theme] ?: 0L) > nowEpochMs
+    }
+
+    val activeTableTheme: TableTheme
+        get() = if (isThemeUnlocked(selectedTableTheme)) selectedTableTheme else TableTheme.EMERALD
+
     val isOnlinePrivacyProtected: Boolean
         get() = matchMode == MatchMode.PRIVATE &&
             privateRoom.channel == PrivateChannel.ONLINE_ROOM &&
@@ -359,6 +393,19 @@ data class DakUiState(
 
     val winRate: Int
         get() = if (matchesPlayed <= 0) 0 else kotlin.math.round((matchesWon * 100f) / matchesPlayed).toInt().coerceIn(0, 100)
+
+    val averageTricksPerRound: Float
+        get() = if (careerRoundsCompleted <= 0) 0f else (careerTricksWon.toFloat() / careerRoundsCompleted.toFloat()).coerceIn(0f, 13f)
+
+    val favoritePartner: String
+        get() = partnerMatchCounts.entries
+            .filter { it.key.isNotBlank() && it.value > 0 }
+            .maxWithOrNull(compareBy<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            ?.key
+            ?: "None yet"
+
+    val favoritePartnerMatchCount: Int
+        get() = partnerMatchCounts[favoritePartner] ?: 0
     val isBiddingFinalized: Boolean
         get() = phase != GamePhase.TITLE &&
             phase != GamePhase.DEALING_WAVE_1 &&

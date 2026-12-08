@@ -12,10 +12,12 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.barshon.dak.engine.AiLearningProfile
 import com.barshon.dak.engine.SavedOnlineSession
 import com.barshon.dak.engine.SeatId
+import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 import java.util.UUID
 
 private val Context.dakDataStore: DataStore<Preferences> by preferencesDataStore(name = "dak_prefs")
@@ -38,6 +40,11 @@ data class DakUserPrefs(
     val matchesPlayed: Int = 0,
     val matchesWon: Int = 0,
     val totalPoints: Int = 0,
+    val careerRoundsCompleted: Int = 0,
+    val careerTricksWon: Int = 0,
+    val partnerMatchCounts: Map<String, Int> = emptyMap(),
+    val selectedTableTheme: TableTheme = TableTheme.EMERALD,
+    val unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     val aiLearningProfile: AiLearningProfile = AiLearningProfile(),
 ) {
     val winRate: Int
@@ -80,6 +87,11 @@ class DakPreferencesRepository(private val context: Context) {
         val MATCHES_PLAYED = intPreferencesKey("matches_played")
         val MATCHES_WON = intPreferencesKey("matches_won")
         val TOTAL_POINTS = intPreferencesKey("total_points")
+        val CAREER_ROUNDS_COMPLETED = intPreferencesKey("career_rounds_completed")
+        val CAREER_TRICKS_WON = intPreferencesKey("career_tricks_won")
+        val PARTNER_MATCH_COUNTS_JSON = stringPreferencesKey("partner_match_counts_json")
+        val SELECTED_TABLE_THEME = stringPreferencesKey("selected_table_theme")
+        val UNLOCKED_THEMES_JSON = stringPreferencesKey("unlocked_themes_json")
         val AI_LEARNING_PROFILE_JSON = stringPreferencesKey("ai_learning_profile_json")
     }
 
@@ -104,6 +116,12 @@ class DakPreferencesRepository(private val context: Context) {
         }
         val savedOffline = p[Keys.SAVED_OFFLINE_MATCH_JSON].orEmpty()
 
+        val savedTheme = p[Keys.SELECTED_TABLE_THEME]
+            ?.let { runCatching { TableTheme.valueOf(it) }.getOrNull() }
+            ?: TableTheme.EMERALD
+        val unlockedThemes = parseUnlockedThemesJson(p[Keys.UNLOCKED_THEMES_JSON])
+        val partnerCounts = parsePartnerMatchCountsJson(p[Keys.PARTNER_MATCH_COUNTS_JSON])
+
         DakUserPrefs(
             playerId = p[Keys.PLAYER_ID].orEmpty(),
             playerName = sanitized,
@@ -122,6 +140,11 @@ class DakPreferencesRepository(private val context: Context) {
             matchesPlayed = p[Keys.MATCHES_PLAYED] ?: 0,
             matchesWon = p[Keys.MATCHES_WON] ?: 0,
             totalPoints = p[Keys.TOTAL_POINTS] ?: 0,
+            careerRoundsCompleted = p[Keys.CAREER_ROUNDS_COMPLETED] ?: 0,
+            careerTricksWon = p[Keys.CAREER_TRICKS_WON] ?: 0,
+            partnerMatchCounts = partnerCounts,
+            selectedTableTheme = savedTheme,
+            unlockedThemeExpiresAtEpochMs = unlockedThemes,
             aiLearningProfile = AiLearningProfile.fromJson(p[Keys.AI_LEARNING_PROFILE_JSON]),
         )
     }
@@ -280,7 +303,26 @@ class DakPreferencesRepository(private val context: Context) {
         saveMatchProgress(0, 0, 0)
     }
 
-    suspend fun recordMatchResult(won: Boolean, pointsEarned: Int) {
+    suspend fun recordCareerRoundTricks(tricksWonByMyTeam: Int, partnerName: String? = null) {
+        val clampedTricks = tricksWonByMyTeam.coerceIn(0, 13)
+        val cleanPartner = partnerName?.trim()?.take(32).orEmpty()
+        context.dakDataStore.edit { prefs ->
+            val prevRounds = prefs[Keys.CAREER_ROUNDS_COMPLETED] ?: 0
+            val prevTricks = prefs[Keys.CAREER_TRICKS_WON] ?: 0
+            prefs[Keys.CAREER_ROUNDS_COMPLETED] = prevRounds + 1
+            prefs[Keys.CAREER_TRICKS_WON] = prevTricks + clampedTricks
+            if (cleanPartner.isNotEmpty()) {
+                val counts = parsePartnerMatchCountsJson(prefs[Keys.PARTNER_MATCH_COUNTS_JSON]).toMutableMap()
+                if ((counts[cleanPartner] ?: 0) <= 0) {
+                    counts[cleanPartner] = 1
+                    prefs[Keys.PARTNER_MATCH_COUNTS_JSON] = encodePartnerMatchCountsJson(counts)
+                }
+            }
+        }
+    }
+
+    suspend fun recordMatchResult(won: Boolean, pointsEarned: Int, partnerName: String? = null) {
+        val cleanPartner = partnerName?.trim()?.take(32).orEmpty()
         context.dakDataStore.edit { prefs ->
             val prevPlayed = prefs[Keys.MATCHES_PLAYED] ?: 0
             val prevWon = prefs[Keys.MATCHES_WON] ?: 0
@@ -290,6 +332,11 @@ class DakPreferencesRepository(private val context: Context) {
                 prefs[Keys.MATCHES_WON] = prevWon + 1
             }
             prefs[Keys.TOTAL_POINTS] = prevPts + pointsEarned.coerceAtLeast(0)
+            if (cleanPartner.isNotEmpty()) {
+                val counts = parsePartnerMatchCountsJson(prefs[Keys.PARTNER_MATCH_COUNTS_JSON]).toMutableMap()
+                counts[cleanPartner] = (counts[cleanPartner] ?: 0) + 1
+                prefs[Keys.PARTNER_MATCH_COUNTS_JSON] = encodePartnerMatchCountsJson(counts)
+            }
         }
     }
 
@@ -297,5 +344,66 @@ class DakPreferencesRepository(private val context: Context) {
         context.dakDataStore.edit { prefs ->
             prefs[Keys.AI_LEARNING_PROFILE_JSON] = profile.toJson()
         }
+    }
+
+    suspend fun saveSelectedTableTheme(theme: TableTheme) {
+        context.dakDataStore.edit { prefs ->
+            prefs[Keys.SELECTED_TABLE_THEME] = theme.name
+        }
+    }
+
+    suspend fun unlockTableThemeFor24Hours(theme: TableTheme): Long {
+        val expiresAt = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
+        context.dakDataStore.edit { prefs ->
+            val currentMap = parseUnlockedThemesJson(prefs[Keys.UNLOCKED_THEMES_JSON]).toMutableMap()
+            currentMap[theme] = expiresAt
+            val obj = JSONObject()
+            currentMap.forEach { (t, exp) -> obj.put(t.name, exp) }
+            prefs[Keys.UNLOCKED_THEMES_JSON] = obj.toString()
+            prefs[Keys.SELECTED_TABLE_THEME] = theme.name
+        }
+        return expiresAt
+    }
+
+    private fun parseUnlockedThemesJson(raw: String?): Map<TableTheme, Long> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = mutableMapOf<TableTheme, Long>()
+            for (theme in TableTheme.entries) {
+                val exp = obj.optLong(theme.name, 0L)
+                if (exp > 0L) {
+                    result[theme] = exp
+                }
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun parsePartnerMatchCountsJson(raw: String?): Map<String, Int> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = mutableMapOf<String, Int>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                val count = obj.optInt(k, 0)
+                if (k.isNotEmpty() && count > 0) {
+                    result[k] = count
+                }
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodePartnerMatchCountsJson(map: Map<String, Int>): String {
+        val obj = JSONObject()
+        map.forEach { (k, v) ->
+            if (k.isNotBlank() && v > 0) {
+                obj.put(k, v)
+            }
+        }
+        return obj.toString()
     }
 }

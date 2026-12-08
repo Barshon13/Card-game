@@ -27,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -34,9 +35,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -111,9 +114,13 @@ import com.barshon.dak.engine.PrivateFormat
 import com.barshon.dak.engine.PrivateRoomState
 import com.barshon.dak.engine.RoundHistoryEntry
 import com.barshon.dak.engine.SeatId
+import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
+import com.barshon.dak.network.AdManager
+import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.NearbyBluetoothManager
 import com.barshon.dak.network.RemoteSponsorAd
+import com.barshon.dak.network.UpdateManager
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
 import com.barshon.dak.ui.theme.dakPressScale
@@ -413,6 +420,10 @@ fun ProfileModal(
     matchesWon: Int = 0,
     winRate: Int = 0,
     totalPoints: Int = 0,
+    careerRoundsCompleted: Int = 0,
+    averageTricksPerRound: Float = 0f,
+    favoritePartner: String = "None yet",
+    favoritePartnerMatches: Int = 0,
     isMandatorySetup: Boolean = false,
     onSave: (String, Int, Bitmap?, Boolean) -> Unit,
     onDismiss: () -> Unit,
@@ -542,13 +553,110 @@ fun ProfileModal(
             }
 
             if (!isMandatorySetup) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                val formattedAvgTricks = remember(averageTricksPerRound, careerRoundsCompleted) {
+                    if (careerRoundsCompleted <= 0) "0.0"
+                    else java.lang.String.format(java.util.Locale.US, "%.1f", averageTricksPerRound)
+                }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF051810))
+                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.42f), RoundedCornerShape(14.dp))
+                        .padding(10.dp),
                 ) {
-                    ProfileStatBox(label = "Played", value = "$matchesPlayed", modifier = Modifier.weight(1f))
-                    ProfileStatBox(label = "Won", value = "$matchesWon", valueColor = DakColors.PositiveGreen, modifier = Modifier.weight(1f))
-                    ProfileStatBox(label = "Win %", value = "$winRate%", valueColor = DakColors.GoldBright, modifier = Modifier.weight(1f))
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Career Statistics",
+                            color = DakColors.GoldBright,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.4.sp,
+                        )
+                        Text(
+                            text = "$matchesPlayed Matches • $careerRoundsCompleted Rnds",
+                            color = Color(0xFF9ED0B6),
+                            style = DakTabularStyle,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        ProfileStatBox(
+                            label = "Win Rate",
+                            value = "$winRate%",
+                            subLabel = "$matchesWon / $matchesPlayed Won",
+                            valueColor = DakColors.GoldBright,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ProfileStatBox(
+                            label = "Avg Tricks / Rnd",
+                            value = formattedAvgTricks,
+                            subLabel = "Out of 13 Tricks",
+                            valueColor = DakColors.PositiveGreen,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    // Favorite Team Partner Row
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF082418))
+                            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.30f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "FAVORITE TEAM PARTNER",
+                                color = Color(0xFF9ED0B6),
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = favoritePartner,
+                                color = Color(0xFFFFF6DC),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Black,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF0E3524))
+                                .border(0.8.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = if (favoritePartnerMatches > 0) {
+                                    "$favoritePartnerMatches ${if (favoritePartnerMatches == 1) "match" else "matches"}"
+                                } else {
+                                    "No history"
+                                },
+                                color = DakColors.GoldSoft,
+                                style = DakTabularStyle,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -774,21 +882,22 @@ private fun ProfileStatBox(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
+    subLabel: String? = null,
     valueColor: Color = Color.White,
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xFF061B12))
-            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+            .background(Color(0xFF082418))
+            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.32f), RoundedCornerShape(10.dp))
             .padding(vertical = 6.dp, horizontal = 6.dp),
     ) {
         Text(
             text = value,
             color = valueColor,
             style = DakTabularStyle,
-            fontSize = 13.5.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.Black,
             maxLines = 1,
         )
@@ -797,9 +906,20 @@ private fun ProfileStatBox(
             color = Color(0xFF9ED0B6),
             fontSize = 8.5.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 0.8.sp,
+            letterSpacing = 0.7.sp,
             maxLines = 1,
         )
+        if (!subLabel.isNullOrBlank()) {
+            Text(
+                text = subLabel,
+                color = Color(0xFFC7E0D2).copy(alpha = 0.8f),
+                style = DakTabularStyle,
+                fontSize = 8.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -857,18 +977,66 @@ private fun PrivacyPolicyLinkRow(onClick: () -> Unit) {
 }
 
 @Composable
+private fun PrivacyAdSettingsRow(onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .dakPressScale(interaction)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF061B12))
+            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Security,
+                contentDescription = "Privacy & Ad Settings",
+                tint = DakColors.GoldBright,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "Privacy & Ad Settings",
+                color = Color(0xFFE5F2EB),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.OpenInNew,
+            contentDescription = "Open Privacy & Ad Settings",
+            tint = Color(0xFF9FB8AA),
+            modifier = Modifier.size(15.dp),
+        )
+    }
+}
+
+@Composable
 fun SettingsModal(
     soundEnabled: Boolean,
     vibrationEnabled: Boolean,
     matchTargetScore: Int,
     teamXName: String,
     teamYName: String,
+    selectedTableTheme: TableTheme = TableTheme.EMERALD,
+    unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
+    rewardedThemeEnabled: Boolean = true,
+    onSelectTableTheme: (TableTheme) -> Unit = {},
+    onUnlockTableTheme: (TableTheme) -> Unit = {},
     onAudioToggle: (Boolean, Boolean) -> Unit = { _, _ -> },
     onSave: (Boolean, Boolean, Int, String, String) -> Unit,
     onResetMatch: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val hostActivity = context as? Activity
+    val privacyOptionsRequired by ConsentManager.isPrivacyOptionsRequiredState.collectAsStateWithLifecycle()
     var sound by remember(soundEnabled) { mutableStateOf(soundEnabled) }
     var vib by remember(vibrationEnabled) { mutableStateOf(vibrationEnabled) }
     var target by remember(matchTargetScore) { mutableIntStateOf(matchTargetScore) }
@@ -990,6 +1158,175 @@ fun SettingsModal(
                 )
             }
 
+            var previewTableTheme by remember(selectedTableTheme) { mutableStateOf(selectedTableTheme) }
+            val nowMs = System.currentTimeMillis()
+            val previewExpMs = unlockedThemeExpiresAtEpochMs[previewTableTheme] ?: 0L
+            val isPreviewUnlocked = !previewTableTheme.isPremium || previewExpMs > nowMs
+            val isPreviewActive = selectedTableTheme == previewTableTheme && isPreviewUnlocked
+            val previewHoursLeft = if (previewTableTheme.isPremium && previewExpMs > nowMs) {
+                ((previewExpMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
+            } else {
+                0
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Table Theme (24h VIP Unlock)",
+                    color = Color(0xFFA8CCB9),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Tap any theme to preview",
+                    color = DakColors.GoldSoft,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            TableThemeLivePreviewCard(
+                theme = previewTableTheme,
+                isUnlocked = isPreviewUnlocked,
+                isActive = isPreviewActive,
+                hoursLeft = previewHoursLeft,
+                rewardedThemeEnabled = rewardedThemeEnabled,
+                onApplyUnlocked = {
+                    onSelectTableTheme(previewTableTheme)
+                },
+                onWatchAdToUnlock = {
+                    AdManager.showRewardedAd(
+                        activity = hostActivity,
+                        onRewardEarned = {
+                            onUnlockTableTheme(previewTableTheme)
+                            Toast.makeText(
+                                context,
+                                "${previewTableTheme.displayName} unlocked for 24 hours!",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                        onUnavailable = {
+                            Toast.makeText(
+                                context,
+                                "Rewarded video ad is loading — please try again in a moment.",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                    )
+                },
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                TableTheme.entries.chunked(2).forEach { rowThemes ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        rowThemes.forEach { theme ->
+                            val expMs = unlockedThemeExpiresAtEpochMs[theme] ?: 0L
+                            val isUnlocked = !theme.isPremium || expMs > nowMs
+                            val isSelected = selectedTableTheme == theme && isUnlocked
+                            val isPreviewing = previewTableTheme == theme
+                            val hoursLeft = if (theme.isPremium && expMs > nowMs) {
+                                ((expMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
+                            } else {
+                                0
+                            }
+                            val statusSub = when {
+                                !theme.isPremium -> if (isSelected) "Active • Default" else if (isPreviewing) "Previewing • Default" else "Default"
+                                isUnlocked -> if (isSelected) "Active • ${hoursLeft}h left" else "Unlocked • ${hoursLeft}h"
+                                isPreviewing && rewardedThemeEnabled -> "Previewing • Tap again for Ad"
+                                rewardedThemeEnabled -> "Tap to Preview • 🎬 24h"
+                                else -> "Tap to Preview • Locked"
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        when {
+                                            isPreviewing -> Color(0xFF123C29)
+                                            isSelected -> Color(0xFF0E3524)
+                                            else -> Color(0xFF051B11)
+                                        }
+                                    )
+                                    .border(
+                                        width = if (isPreviewing || isSelected) 1.5.dp else 1.dp,
+                                        color = when {
+                                            isPreviewing -> DakColors.GoldBright
+                                            isSelected -> DakColors.GoldWarm
+                                            else -> Color.White.copy(alpha = 0.16f)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                    .clickable {
+                                        if (previewTableTheme != theme) {
+                                            previewTableTheme = theme
+                                            if (isUnlocked) {
+                                                onSelectTableTheme(theme)
+                                            }
+                                        } else if (isUnlocked) {
+                                            onSelectTableTheme(theme)
+                                        } else if (rewardedThemeEnabled) {
+                                            AdManager.showRewardedAd(
+                                                activity = hostActivity,
+                                                onRewardEarned = {
+                                                    onUnlockTableTheme(theme)
+                                                    Toast.makeText(
+                                                        context,
+                                                        "${theme.displayName} unlocked for 24 hours!",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                },
+                                                onUnavailable = {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Rewarded video ad is loading — please try again in a moment.",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                },
+                                            )
+                                        }
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                            ) {
+                                MiniTableThemeSwatch(theme = theme)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = theme.displayName,
+                                        color = if (isPreviewing || isSelected) DakColors.GoldBright else Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = statusSub,
+                                        color = if (isUnlocked) Color(0xFFA8CCB9) else DakColors.GoldSoft,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (privacyOptionsRequired || ConsentManager.isPrivacyOptionsRequired(context)) {
+                PrivacyAdSettingsRow(
+                    onClick = {
+                        if (hostActivity != null) {
+                            ConsentManager.showPrivacyOptionsForm(hostActivity)
+                        }
+                    }
+                )
+            }
+
             PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1012,6 +1349,372 @@ fun SettingsModal(
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("Save", fontSize = 12.sp, fontWeight = FontWeight.Black)
+                }
+            }
+        }
+    }
+}
+
+private fun tableThemeFeltColors(theme: TableTheme): List<Color> = when (theme) {
+    TableTheme.EMERALD -> listOf(DakColors.FeltCenter, DakColors.FeltMid, DakColors.FeltEdge)
+    TableTheme.ROYAL_BLUE -> listOf(Color(0xFF1D4ED8), Color(0xFF1E3A8A), Color(0xFF0F172A))
+    TableTheme.CLASSIC_MAROON -> listOf(Color(0xFF991B1B), Color(0xFF7F1D1D), Color(0xFF450A0A))
+    TableTheme.GOLDEN_VIP -> listOf(Color(0xFFB45309), Color(0xFF78350F), Color(0xFF3B1706))
+}
+
+private fun tableThemeAestheticNote(theme: TableTheme): String = when (theme) {
+    TableTheme.EMERALD -> "Signature emerald tournament felt with warm gold pinstripe"
+    TableTheme.ROYAL_BLUE -> "Deep sapphire casino felt with high-contrast gold stitching"
+    TableTheme.CLASSIC_MAROON -> "Velvet crimson club felt with classic mahogany & gold trim"
+    TableTheme.GOLDEN_VIP -> "Imperial amber-gold felt with luminous VIP gold accents"
+}
+
+@Composable
+private fun MiniTableThemeSwatch(
+    theme: TableTheme,
+    modifier: Modifier = Modifier,
+) {
+    val feltColors = remember(theme) { tableThemeFeltColors(theme) }
+    val trimColor = remember(theme) {
+        if (theme == TableTheme.GOLDEN_VIP) DakColors.GoldBright else DakColors.GoldWarm
+    }
+    Canvas(
+        modifier = modifier
+            .size(width = 24.dp, height = 18.dp)
+            .clip(RoundedCornerShape(9.dp)),
+    ) {
+        val r = size.height * 0.48f
+        drawRoundRect(
+            brush = Brush.verticalGradient(
+                listOf(DakColors.MahoganyMid, DakColors.MahoganyDark)
+            ),
+            cornerRadius = CornerRadius(r, r),
+        )
+        val pad = 2.dp.toPx()
+        drawRoundRect(
+            brush = Brush.radialGradient(
+                colors = feltColors,
+                center = Offset(size.width / 2f, size.height / 2f),
+                radius = size.width * 0.65f,
+            ),
+            topLeft = Offset(pad, pad),
+            size = Size(size.width - pad * 2, size.height - pad * 2),
+            cornerRadius = CornerRadius(r - pad, r - pad),
+        )
+        drawRoundRect(
+            color = trimColor.copy(alpha = 0.75f),
+            topLeft = Offset(pad, pad),
+            size = Size(size.width - pad * 2, size.height - pad * 2),
+            cornerRadius = CornerRadius(r - pad, r - pad),
+            style = Stroke(width = 1.dp.toPx()),
+        )
+    }
+}
+
+@Composable
+private fun TableThemeLivePreviewCard(
+    theme: TableTheme,
+    isUnlocked: Boolean,
+    isActive: Boolean,
+    hoursLeft: Int,
+    rewardedThemeEnabled: Boolean,
+    onApplyUnlocked: () -> Unit,
+    onWatchAdToUnlock: () -> Unit,
+) {
+    val feltColors = remember(theme) { tableThemeFeltColors(theme) }
+    val trimColor = remember(theme) {
+        if (theme == TableTheme.GOLDEN_VIP) DakColors.GoldBright else DakColors.GoldWarm
+    }
+    val ctaInteraction = remember { MutableInteractionSource() }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF061B12))
+            .border(
+                width = 1.2.dp,
+                color = if (isActive) DakColors.GoldBright else trimColor.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(14.dp),
+            )
+            .padding(10.dp),
+    ) {
+        // Miniature Live Table Canvas (Mahogany rail + themed radial felt + gold pinstripe + cards)
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .width(136.dp)
+                .height(82.dp),
+        ) {
+            Canvas(modifier = Modifier.fillMaxWidth().height(82.dp)) {
+                val outerRadius = size.height * 0.36f
+                // Drop shadow
+                drawRoundRect(
+                    color = Color.Black.copy(alpha = 0.5f),
+                    topLeft = Offset(0f, 3.dp.toPx()),
+                    size = size,
+                    cornerRadius = CornerRadius(outerRadius, outerRadius),
+                )
+                // Sculpted mahogany wood rail
+                drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        listOf(DakColors.MahoganyMid, DakColors.MahoganyOuter, DakColors.MahoganyDark)
+                    ),
+                    cornerRadius = CornerRadius(outerRadius, outerRadius),
+                )
+                // Outer gold trim
+                drawRoundRect(
+                    color = trimColor.copy(alpha = 0.6f),
+                    cornerRadius = CornerRadius(outerRadius, outerRadius),
+                    style = Stroke(width = 1.2.dp.toPx()),
+                )
+
+                // Layered radial felt matching GameTableScreen
+                val rimPad = 5.dp.toPx()
+                val innerSize = Size(size.width - rimPad * 2, size.height - rimPad * 2)
+                val innerRadius = innerSize.height * 0.34f
+                drawRoundRect(
+                    brush = Brush.radialGradient(
+                        colors = feltColors,
+                        center = Offset(size.width / 2f, size.height / 2f),
+                        radius = size.width * 0.56f,
+                    ),
+                    topLeft = Offset(rimPad, rimPad),
+                    size = innerSize,
+                    cornerRadius = CornerRadius(innerRadius, innerRadius),
+                )
+
+                // Inner golden pinstripe stitch line
+                val stitchPad = rimPad + 3.dp.toPx()
+                drawRoundRect(
+                    color = trimColor.copy(alpha = 0.45f),
+                    topLeft = Offset(stitchPad, stitchPad),
+                    size = Size(size.width - stitchPad * 2, size.height - stitchPad * 2),
+                    cornerRadius = CornerRadius(innerRadius - 2.dp.toPx(), innerRadius - 2.dp.toPx()),
+                    style = Stroke(width = 0.9.dp.toPx()),
+                )
+
+                // Miniature Top-Left Hidden Trump Card slot
+                val trumpW = 11.dp.toPx()
+                val trumpH = 15.dp.toPx()
+                val trumpTopLeft = Offset(stitchPad + 10.dp.toPx(), stitchPad + 4.dp.toPx())
+                drawRoundRect(
+                    color = Color(0xFF7F1D1D),
+                    topLeft = trumpTopLeft,
+                    size = Size(trumpW, trumpH),
+                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                )
+                drawRoundRect(
+                    color = DakColors.GoldBright,
+                    topLeft = trumpTopLeft,
+                    size = Size(trumpW, trumpH),
+                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                    style = Stroke(width = 0.8.dp.toPx()),
+                )
+
+                // 4 Miniature Center Trick Cards to showcase card contrast on the felt
+                val cardW = 12.dp.toPx()
+                val cardH = 17.dp.toPx()
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val cardOffsets = listOf(
+                    Offset(cx - cardW / 2f, cy - cardH - 1.dp.toPx()) to Color(0xFF1E293B),
+                    Offset(cx + 2.dp.toPx(), cy - cardH / 2f) to Color(0xFFB91C1C),
+                    Offset(cx - cardW - 2.dp.toPx(), cy - cardH / 2f) to Color(0xFFB91C1C),
+                    Offset(cx - cardW / 2f, cy + 1.dp.toPx()) to Color(0xFF1E293B),
+                )
+                cardOffsets.forEach { (pos, pipColor) ->
+                    drawRoundRect(
+                        color = Color(0xFFFFFDF7),
+                        topLeft = pos,
+                        size = Size(cardW, cardH),
+                        cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                    )
+                    drawRoundRect(
+                        color = Color.Black.copy(alpha = 0.25f),
+                        topLeft = pos,
+                        size = Size(cardW, cardH),
+                        cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                        style = Stroke(width = 0.6.dp.toPx()),
+                    )
+                    drawCircle(
+                        color = pipColor,
+                        radius = 2.2.dp.toPx(),
+                        center = Offset(pos.x + cardW / 2f, pos.y + cardH / 2f),
+                    )
+                }
+            }
+
+            // Corner status pill over the miniature table
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .border(
+                        width = 0.8.dp,
+                        color = if (isUnlocked) DakColors.PositiveGreen.copy(alpha = 0.8f) else DakColors.GoldBright.copy(alpha = 0.8f),
+                        shape = RoundedCornerShape(6.dp),
+                    )
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = when {
+                        isActive -> "ACTIVE"
+                        isUnlocked -> "UNLOCKED"
+                        else -> "PREVIEW"
+                    },
+                    color = if (isUnlocked) Color(0xFF86EFAC) else DakColors.GoldBright,
+                    fontSize = 7.5.sp,
+                    fontWeight = FontWeight.Black,
+                )
+            }
+        }
+
+        // Right-side Theme Details + Unlock / Apply Action Button
+        Column(
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = theme.displayName,
+                    color = DakColors.GoldBright,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Black,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (theme.isPremium) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color(0xFF422006))
+                            .border(0.8.dp, DakColors.GoldWarm, RoundedCornerShape(5.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "VIP",
+                            color = DakColors.GoldBright,
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = tableThemeAestheticNote(theme),
+                color = Color(0xFFC7E0D2),
+                fontSize = 9.5.sp,
+                lineHeight = 12.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            Spacer(modifier = Modifier.height(1.dp))
+
+            when {
+                isActive -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(27.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF0E3524))
+                            .border(1.dp, DakColors.PositiveGreen.copy(alpha = 0.7f), RoundedCornerShape(8.dp)),
+                    ) {
+                        Text(
+                            text = if (theme.isPremium && hoursLeft > 0) {
+                                "✓ Active Theme • ${hoursLeft}h remaining"
+                            } else {
+                                "✓ Active Theme on Table"
+                            },
+                            color = Color(0xFF86EFAC),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                    }
+                }
+                isUnlocked -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(28.dp)
+                            .dakPressScale(ctaInteraction)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(DakColors.GoldBright)
+                            .clickable(
+                                interactionSource = ctaInteraction,
+                                indication = null,
+                                onClick = onApplyUnlocked,
+                            ),
+                    ) {
+                        Text(
+                            text = if (theme.isPremium && hoursLeft > 0) {
+                                "Apply Theme (${hoursLeft}h left)"
+                            } else {
+                                "Apply Theme"
+                            },
+                            color = Color(0xFF261403),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    }
+                }
+                rewardedThemeEnabled -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(28.dp)
+                            .dakPressScale(ctaInteraction)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(Color(0xFF92400E), Color(0xFFD97706))
+                                )
+                            )
+                            .border(1.dp, DakColors.GoldBright, RoundedCornerShape(8.dp))
+                            .clickable(
+                                interactionSource = ctaInteraction,
+                                indication = null,
+                                onClick = onWatchAdToUnlock,
+                            ),
+                    ) {
+                        Text(
+                            text = "🎬 Watch Ad to Unlock (24h)",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    }
+                }
+                else -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(27.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF1A2E24))
+                            .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(8.dp)),
+                    ) {
+                        Text(
+                            text = "Preview Only • Ad Unlock Unavailable",
+                            color = Color(0xFF9FB8AA),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
             }
         }
@@ -1068,6 +1771,7 @@ fun PrivateLobbyModal(
     localPlayerName: String,
     localAvatarIndex: Int = 0,
     localAvatarBase64: String? = null,
+    remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
     onUpdateRoom: ((PrivateRoomState) -> PrivateRoomState) -> Unit,
     onCreateOnlineRoom: () -> Unit,
     onJoinOnlineRoom: (String) -> Unit,
@@ -1636,7 +2340,9 @@ fun PrivateLobbyModal(
             val bannerError = room.errorMessage
             val bannerStatus = room.statusMessage
             if (!bannerError.isNullOrBlank()) {
-                Box(
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(9.dp))
@@ -1644,7 +2350,30 @@ fun PrivateLobbyModal(
                         .border(1.dp, Color(0xFFEF4444), RoundedCornerShape(9.dp))
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 ) {
-                    Text(bannerError, color = Color(0xFFFCA5A5), fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = bannerError,
+                        color = Color(0xFFFCA5A5),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (room.isVersionMismatchError) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(DakColors.GoldBright)
+                                .clickable { UpdateManager.openPlayStore(context) }
+                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Update App",
+                                color = Color(0xFF261403),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                            )
+                        }
+                    }
                 }
             } else if (!bannerStatus.isNullOrBlank()) {
                 Box(
@@ -1955,6 +2684,16 @@ fun PrivateLobbyModal(
                         )
                     }
                 }
+            }
+
+            if (!isMatchStarted && remoteAd.admobEnabled && remoteAd.bannerEnabled && remoteAd.bannerAdUnitId.isNotBlank()) {
+                AdMobBannerBar(
+                    adUnitId = remoteAd.bannerAdUnitId,
+                    maxWidthDp = 420,
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 2.dp),
+                )
             }
         }
     }
@@ -2653,4 +3392,145 @@ fun MatchResultModal(
         }
     }
 }
+
+/**
+ * In-App Update Modal (`AppUpdateModal`):
+ * - Force Update (`isForceUpdate = true`): non-dismissible dialog (`dismissOnBackPress = false`,
+ *   `dismissOnClickOutside = false`) with a single "Update Now" CTA that triggers
+ *   `AppUpdateType.IMMEDIATE` or falls back to `market://details?id=com.barshon.dak`.
+ * - Soft Update (`isForceUpdate = false`): dismissible dialog with "Later" and "Update Now" CTAs
+ *   that triggers `AppUpdateType.FLEXIBLE` or falls back to `market://details?id=com.barshon.dak`.
+ */
+@Composable
+fun AppUpdateModal(
+    title: String,
+    message: String,
+    isForceUpdate: Boolean,
+    primaryButtonText: String = "Update App",
+    onUpdateNow: () -> Unit,
+    onDismiss: () -> Unit = {},
+) {
+    val accentColor = if (isForceUpdate) Color(0xFFF59E0B) else DakColors.GoldBright
+    Dialog(
+        onDismissRequest = if (isForceUpdate) ({}) else onDismiss,
+        properties = DialogProperties(
+            dismissOnBackPress = !isForceUpdate,
+            dismissOnClickOutside = !isForceUpdate,
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.88f)
+                .widthIn(max = 380.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xFF0E3524), DakColors.PanelDark)
+                    )
+                )
+                .border(1.8.dp, accentColor.copy(alpha = 0.85f), RoundedCornerShape(22.dp))
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(accentColor.copy(alpha = 0.16f))
+                        .border(1.dp, accentColor.copy(alpha = 0.7f), CircleShape),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInNew,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column {
+                    Text(
+                        text = title.ifBlank {
+                            if (isForceUpdate) "Required Update Available" else "Update Available"
+                        },
+                        color = DakColors.GoldBright,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (isForceUpdate) "Mandatory update required to play" else "New version on Google Play",
+                        color = DakColors.GoldSoft.copy(alpha = 0.85f),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            Text(
+                text = message.ifBlank {
+                    "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements."
+                },
+                color = Color(0xFFE5F2EB),
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                textAlign = TextAlign.Center,
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (!isForceUpdate) {
+                    Button(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF153426),
+                            contentColor = Color.White,
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp),
+                    ) {
+                        Text(
+                            text = "Later",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+
+                val updateInteraction = remember { MutableInteractionSource() }
+                Button(
+                    onClick = onUpdateNow,
+                    interactionSource = updateInteraction,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DakColors.GoldBright,
+                        contentColor = Color(0xFF261403),
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(if (isForceUpdate) 1f else 1.25f)
+                        .dakPressScale(updateInteraction)
+                        .height(40.dp),
+                ) {
+                    Text(
+                        text = primaryButtonText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+            }
+        }
+    }
+}
+
 

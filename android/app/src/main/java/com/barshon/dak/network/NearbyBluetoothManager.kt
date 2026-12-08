@@ -282,6 +282,13 @@ class NearbyBluetoothManager(
         }
     }
 
+    fun disconnectEndpoint(endpointId: String) {
+        connectedEndpoints.remove(endpointId)
+        pendingEndpointNames.remove(endpointId)
+        closeEndpointSendChannel(endpointId)
+        runCatching { client.disconnectFromEndpoint(endpointId) }
+    }
+
     fun stopAll() {
         pingLoopJob?.cancel()
         pingLoopJob = null

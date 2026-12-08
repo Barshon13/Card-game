@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import com.barshon.dak.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,10 +20,18 @@ import java.net.URL
 data class RemoteAdConfig(
     val enabled: Boolean = true,
     val admobEnabled: Boolean = true,
+    val bannerEnabled: Boolean = true,
     val showBannerOnHome: Boolean = true,
     val showInterstitialAfterMatch: Boolean = true,
+    val interstitialCooldownSec: Int = DEFAULT_INTERSTITIAL_COOLDOWN_SEC,
+    val rewardedThemeEnabled: Boolean = true,
     val bannerAdUnitId: String = DEFAULT_TEST_BANNER_ID,
     val interstitialAdUnitId: String = DEFAULT_TEST_INTERSTITIAL_ID,
+    val rewardedAdUnitId: String = DEFAULT_TEST_REWARDED_ID,
+    val minRequiredVersionCode: Int = BuildConfig.VERSION_CODE,
+    val latestVersionCode: Int = BuildConfig.VERSION_CODE,
+    val updateTitle: String = DEFAULT_UPDATE_TITLE,
+    val updateMessage: String = DEFAULT_UPDATE_MESSAGE,
     val title: String = "DAK 2v2 Card Game",
     val subtitle: String = "Play Solo, Online Room & Offline Bluetooth",
     val imageUrl: String = "",
@@ -39,6 +48,11 @@ data class RemoteAdConfig(
     companion object {
         const val DEFAULT_TEST_BANNER_ID = "ca-app-pub-3940256099942544/6300978111"
         const val DEFAULT_TEST_INTERSTITIAL_ID = "ca-app-pub-3940256099942544/1033173712"
+        const val DEFAULT_TEST_REWARDED_ID = "ca-app-pub-3940256099942544/5224354917"
+        const val DEFAULT_INTERSTITIAL_COOLDOWN_SEC = 180
+        const val DEFAULT_UPDATE_TITLE = "Update Available"
+        const val DEFAULT_UPDATE_MESSAGE =
+            "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements."
 
         fun isSafeHttpUrl(raw: String?): Boolean {
             val trimmed = raw?.trim().orEmpty()
@@ -53,13 +67,12 @@ data class RemoteAdConfig(
 typealias RemoteSponsorAd = RemoteAdConfig
 
 /**
- * Reactive remote ads & AdMob config fetcher backed by GitHub `remote-ads.json`.
- * Pre-populated with Google Test Ad defaults so AdMob loads immediately before network fetch completes,
- * and updates `config: StateFlow<RemoteAdConfig>` seamlessly when GitHub config is fetched.
+ * Reactive remote ads & AdMob config fetcher backed by GitHub `remote-ads.json`
+ * with Firebase Remote Config fallback via `UpdateManager`.
  */
 object RemoteAdsManager {
 
-    private const val REMOTE_ADS_URL =
+    const val REMOTE_ADS_URL =
         "https://raw.githubusercontent.com/Barshon13/Card-game/main/remote-ads.json"
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 5_000
@@ -69,7 +82,7 @@ object RemoteAdsManager {
     val config: StateFlow<RemoteAdConfig> = _config.asStateFlow()
 
     suspend fun fetchSponsorAd(): RemoteAdConfig = withContext(Dispatchers.IO) {
-        val fetched = runCatching {
+        val fetchedResult = runCatching {
             val conn = (URL(REMOTE_ADS_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
@@ -80,16 +93,26 @@ object RemoteAdsManager {
             }
             try {
                 if (conn.responseCode !in 200..299) {
-                    return@runCatching _config.value
+                    error("HTTP ${conn.responseCode}")
                 }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 parseJson(body)
             } finally {
                 conn.disconnect()
             }
-        }.getOrDefault(_config.value)
-        _config.value = fetched
-        fetched
+        }
+
+        val resolved = fetchedResult.getOrNull() ?: run {
+            UpdateManager.fetchFirebaseRemoteConfigFallback(_config.value)
+        }
+
+        _config.value = resolved
+        UpdateManager.syncFromRemoteAdConfig(resolved)
+        resolved
+    }
+
+    internal fun updateConfigInternal(updated: RemoteAdConfig) {
+        _config.value = updated
     }
 
     suspend fun fetchAdImageBitmap(imageUrl: String): Bitmap? = withContext(Dispatchers.IO) {
@@ -135,7 +158,7 @@ object RemoteAdsManager {
         }
     }
 
-    private fun parseJson(raw: String): RemoteAdConfig {
+    internal fun parseJson(raw: String): RemoteAdConfig {
         val obj = JSONObject(raw)
         val bannerId = obj.optString("bannerAdUnitId", RemoteAdConfig.DEFAULT_TEST_BANNER_ID)
             .trim()
@@ -143,14 +166,54 @@ object RemoteAdsManager {
         val interstitialId = obj.optString("interstitialAdUnitId", RemoteAdConfig.DEFAULT_TEST_INTERSTITIAL_ID)
             .trim()
             .ifBlank { RemoteAdConfig.DEFAULT_TEST_INTERSTITIAL_ID }
+        val rewardedId = obj.optString("rewardedAdUnitId", RemoteAdConfig.DEFAULT_TEST_REWARDED_ID)
+            .trim()
+            .ifBlank { RemoteAdConfig.DEFAULT_TEST_REWARDED_ID }
+
+        val bannerEnabled = if (obj.has("bannerEnabled")) {
+            obj.optBoolean("bannerEnabled", true)
+        } else {
+            obj.optBoolean("showBannerOnHome", true)
+        }
+        val showBannerOnHome = if (obj.has("showBannerOnHome")) {
+            obj.optBoolean("showBannerOnHome", bannerEnabled)
+        } else {
+            bannerEnabled
+        }
+        val cooldownSec = obj.optInt(
+            "interstitialCooldownSec",
+            RemoteAdConfig.DEFAULT_INTERSTITIAL_COOLDOWN_SEC,
+        ).coerceIn(0, 3600)
+        val rewardedThemeEnabled = obj.optBoolean("rewardedThemeEnabled", true)
+
+        val minReq = obj.optInt("minRequiredVersionCode", BuildConfig.VERSION_CODE)
+            .coerceAtLeast(1)
+        val latest = obj.optInt("latestVersionCode", BuildConfig.VERSION_CODE)
+            .coerceAtLeast(minReq)
+        val updateTitle = obj.optString("updateTitle", RemoteAdConfig.DEFAULT_UPDATE_TITLE)
+            .trim()
+            .ifBlank { RemoteAdConfig.DEFAULT_UPDATE_TITLE }
+            .take(80)
+        val updateMessage = obj.optString("updateMessage", RemoteAdConfig.DEFAULT_UPDATE_MESSAGE)
+            .trim()
+            .ifBlank { RemoteAdConfig.DEFAULT_UPDATE_MESSAGE }
+            .take(240)
 
         return RemoteAdConfig(
             enabled = obj.optBoolean("enabled", true),
             admobEnabled = obj.optBoolean("admobEnabled", true),
-            showBannerOnHome = obj.optBoolean("showBannerOnHome", true),
+            bannerEnabled = bannerEnabled,
+            showBannerOnHome = showBannerOnHome,
             showInterstitialAfterMatch = obj.optBoolean("showInterstitialAfterMatch", true),
+            interstitialCooldownSec = cooldownSec,
+            rewardedThemeEnabled = rewardedThemeEnabled,
             bannerAdUnitId = bannerId,
             interstitialAdUnitId = interstitialId,
+            rewardedAdUnitId = rewardedId,
+            minRequiredVersionCode = minReq,
+            latestVersionCode = latest,
+            updateTitle = updateTitle,
+            updateMessage = updateMessage,
             title = obj.optString("title", "Sponsored").trim().take(60),
             subtitle = obj.optString("subtitle", "Tap to learn more").trim().take(90),
             imageUrl = obj.optString("imageUrl", "").trim(),

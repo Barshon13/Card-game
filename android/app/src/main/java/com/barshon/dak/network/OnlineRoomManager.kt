@@ -3,6 +3,7 @@ package com.barshon.dak.network
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.barshon.dak.BuildConfig
 import com.barshon.dak.engine.PendingSeatSwapRequest
 import com.barshon.dak.engine.PrivateFormat
 import com.barshon.dak.engine.SeatId
@@ -29,6 +30,7 @@ import kotlin.random.Random
  * - Zero-lag move-only delta streaming under `moves/{seq}` (`ChildEventListener`) + compact checkpoint `gameState`
  * - Open Lobby free seat selection, non-blocking Swap Requests, Team Shuffle & match-start hard-lock
  * - Automatic Host Migration via Firebase RTDB atomic transaction on `hostId`
+ * - Multiplayer Protocol Version Lock (`appVersionCode`) blocking mismatched versions gracefully
  */
 class OnlineRoomManager(
     private val context: Context,
@@ -54,6 +56,7 @@ class OnlineRoomManager(
     private val onQuickChatReceived: (chatId: String, seat: SeatId, text: String) -> Unit = { _, _, _ -> },
     private val onScreenshotAlertReceived: (alertId: String, username: String, timestamp: Long) -> Unit = { _, _, _ -> },
     private val onRoomDismissed: (reason: String) -> Unit = {},
+    private val onVersionMismatch: (String) -> Unit = {},
     private val onError: (String) -> Unit,
 ) {
     companion object {
@@ -160,6 +163,7 @@ class OnlineRoomManager(
                 "seatName" to SeatId.SOUTH.name,
                 "online" to true,
                 "isBot" to false,
+                "appVersionCode" to BuildConfig.VERSION_CODE,
             ).apply {
                 if (!avatarBase64.isNullOrBlank()) put("avatarBase64", avatarBase64)
             }
@@ -186,6 +190,7 @@ class OnlineRoomManager(
             "hostSeat" to SeatId.SOUTH.name,
             "mode" to mode,
             "status" to "LOBBY",
+            "appVersionCode" to BuildConfig.VERSION_CODE,
             "teamXName" to teamXName.ifBlank { "Team X" },
             "teamYName" to teamYName.ifBlank { "Team Y" },
             "createdAt" to System.currentTimeMillis(),
@@ -250,6 +255,22 @@ class OnlineRoomManager(
                     return@addOnSuccessListener
                 }
 
+                val roomVersionCode = snap.child("appVersionCode").getValue(Int::class.java) ?: 0
+                if (roomVersionCode != BuildConfig.VERSION_CODE) {
+                    if (completed.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        val msg = if (BuildConfig.VERSION_CODE < roomVersionCode) {
+                            "Room #$cleanCode requires a newer version of DAK (v$roomVersionCode vs your v${BuildConfig.VERSION_CODE}). Please tap Update App to update on Google Play."
+                        } else if (roomVersionCode <= 0) {
+                            "Room #$cleanCode was created on an older version of DAK. All players must update the app on Google Play to play together."
+                        } else {
+                            "Room #$cleanCode is running an older version of DAK (v$roomVersionCode vs your v${BuildConfig.VERSION_CODE}). All players must update the app on Google Play."
+                        }
+                        onVersionMismatch(msg)
+                    }
+                    return@addOnSuccessListener
+                }
+
                 val mode = snap.child("mode").getValue(String::class.java) ?: "2_HUMANS_2_BOTS"
                 val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
                 val hostId = snap.child("hostId").getValue(String::class.java).orEmpty()
@@ -276,6 +297,7 @@ class OnlineRoomManager(
                         "name" to cleanPlayerName,
                         "online" to true,
                         "disconnectedAt" to null,
+                        "appVersionCode" to BuildConfig.VERSION_CODE,
                         "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
                     )
                     playerRef.updateChildren(rejoinUpdates).addOnSuccessListener {
@@ -345,6 +367,7 @@ class OnlineRoomManager(
                     "seatName" to openSeat.name,
                     "online" to true,
                     "isBot" to false,
+                    "appVersionCode" to BuildConfig.VERSION_CODE,
                 )
                 if (!avatarBase64.isNullOrBlank()) {
                     playerData["avatarBase64"] = avatarBase64
@@ -486,6 +509,16 @@ class OnlineRoomManager(
             mainHandler.removeCallbacks(timeoutRunnable)
             if (!snap.exists()) {
                 onError("Room #$cleanCode is no longer available")
+                return@addOnSuccessListener
+            }
+            val roomVersionCode = snap.child("appVersionCode").getValue(Int::class.java) ?: 0
+            if (roomVersionCode != BuildConfig.VERSION_CODE) {
+                val msg = if (BuildConfig.VERSION_CODE < roomVersionCode) {
+                    "Room #$cleanCode requires a newer version of DAK (v$roomVersionCode vs your v${BuildConfig.VERSION_CODE}). Please tap Update App to update on Google Play."
+                } else {
+                    "Room #$cleanCode is running an older version of DAK. All players must update the app on Google Play."
+                }
+                onVersionMismatch(msg)
                 return@addOnSuccessListener
             }
             val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"

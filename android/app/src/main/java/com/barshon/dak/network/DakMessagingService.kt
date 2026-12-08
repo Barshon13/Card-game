@@ -12,6 +12,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.barshon.dak.R
+import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -19,13 +20,13 @@ import com.google.firebase.messaging.RemoteMessage
 /**
  * Firebase Cloud Messaging service (`DakMessagingService`) for broadcast update announcements:
  * - Automatically subscribes all devices to topic `"all_players"`.
- * - Displays update & announcement notifications and opens Google Play Store when tapped.
+ * - Displays update & announcement notifications and opens Google Play Store (`market://details?id=com.barshon.dak`) when tapped.
  */
 class DakMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        subscribeToAllPlayersTopic()
+        subscribeToAllPlayersTopic(applicationContext)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
@@ -51,14 +52,51 @@ class DakMessagingService : FirebaseMessagingService() {
 
     companion object {
         const val TOPIC_ALL_PLAYERS = "all_players"
-        private const val CHANNEL_ID = "dak_updates_channel"
+        const val CHANNEL_ID = "dak_updates_channel"
         private const val CHANNEL_NAME = "DAK Updates & Announcements"
         private const val NOTIFICATION_ID = 4202
+        private const val PACKAGE_ID = "com.barshon.dak"
 
-        fun subscribeToAllPlayersTopic() {
+        fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    CHANNEL_NAME,
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Notifications for new DAK game updates and multiplayer announcements"
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+
+        fun subscribeToAllPlayersTopic(context: Context? = null) {
             runCatching {
+                if (context != null) {
+                    ensureNotificationChannel(context)
+                    if (FirebaseApp.getApps(context).isEmpty()) {
+                        FirebaseApp.initializeApp(context)
+                    }
+                }
                 FirebaseMessaging.getInstance().subscribeToTopic(TOPIC_ALL_PLAYERS)
             }
+        }
+
+        fun handleNotificationTapIntentIfPresent(context: Context, intent: Intent?): Boolean {
+            val extras = intent?.extras ?: return false
+            val isFcmNotificationTap =
+                extras.containsKey("google.message_id") ||
+                    extras.containsKey("gcm.notification.body") ||
+                    extras.getBoolean("dak_open_play_store", false)
+            if (!isFcmNotificationTap) return false
+
+            val customUrl = extras.getString("clickUrl")?.takeIf { RemoteAdConfig.isSafeHttpUrl(it) }
+            intent.removeExtra("google.message_id")
+            intent.removeExtra("gcm.notification.body")
+            intent.removeExtra("dak_open_play_store")
+            openPlayStore(context, customUrl)
+            return true
         }
 
         fun buildPlayStoreIntent(context: Context, customUrl: String? = null): Intent {
@@ -67,8 +105,7 @@ class DakMessagingService : FirebaseMessagingService() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }
-            val pkg = context.packageName
-            val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")).apply {
+            val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$PACKAGE_ID")).apply {
                 setPackage("com.android.vending")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -77,7 +114,7 @@ class DakMessagingService : FirebaseMessagingService() {
             } else {
                 Intent(
                     Intent.ACTION_VIEW,
-                    Uri.parse("https://play.google.com/store/apps/details?id=$pkg"),
+                    Uri.parse("https://play.google.com/store/apps/details?id=$PACKAGE_ID"),
                 ).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -88,12 +125,11 @@ class DakMessagingService : FirebaseMessagingService() {
             runCatching {
                 context.startActivity(buildPlayStoreIntent(context, customUrl))
             }.onFailure {
-                val pkg = context.packageName
                 runCatching {
                     context.startActivity(
                         Intent(
                             Intent.ACTION_VIEW,
-                            Uri.parse("https://play.google.com/store/apps/details?id=$pkg"),
+                            Uri.parse("https://play.google.com/store/apps/details?id=$PACKAGE_ID"),
                         ).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
@@ -117,16 +153,7 @@ class DakMessagingService : FirebaseMessagingService() {
             }
 
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    CHANNEL_NAME,
-                    NotificationManager.IMPORTANCE_HIGH,
-                ).apply {
-                    description = "Notifications for new DAK game updates and multiplayer announcements"
-                }
-                nm.createNotificationChannel(channel)
-            }
+            ensureNotificationChannel(context)
 
             val tapIntent = buildPlayStoreIntent(context, customUrl)
             val pendingIntent = PendingIntent.getActivity(
