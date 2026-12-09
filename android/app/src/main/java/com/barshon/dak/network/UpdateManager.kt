@@ -59,6 +59,8 @@ data class UpdateConfig(
 object UpdateManager {
 
     private const val PACKAGE_ID = "com.barshon.dak"
+    private const val REMOTE_ADS_URL =
+        "https://raw.githubusercontent.com/Barshon13/Card-game/main/remote-ads.json"
     private const val MARKET_URI = "market://details?id=$PACKAGE_ID"
     private const val WEB_PLAY_STORE_URI = "https://play.google.com/store/apps/details?id=$PACKAGE_ID"
     private const val CONNECT_TIMEOUT_MS = 5_000
@@ -105,12 +107,14 @@ object UpdateManager {
         }
 
         val jsonFetchResult = runCatching {
-            val conn = (URL(RemoteAdsManager.REMOTE_ADS_URL).openConnection() as HttpURLConnection).apply {
+            val cacheBustedUrl = "$REMOTE_ADS_URL?t=${System.currentTimeMillis()}"
+            val conn = (URL(cacheBustedUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 useCaches = false
-                setRequestProperty("Cache-Control", "no-cache")
+                setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+                setRequestProperty("Pragma", "no-cache")
                 setRequestProperty("Accept", "application/json")
             }
             try {
@@ -153,9 +157,16 @@ object UpdateManager {
             runCatching {
                 val rc = FirebaseRemoteConfig.getInstance()
                 val settings = FirebaseRemoteConfigSettings.Builder()
-                    .setMinimumFetchIntervalInSeconds(900L)
+                    .setMinimumFetchIntervalInSeconds(0L)
                     .build()
-                rc.setConfigSettingsAsync(settings)
+                suspendCancellableCoroutine { cont ->
+                    rc.setConfigSettingsAsync(settings)
+                        .addOnCompleteListener {
+                            if (cont.isActive) {
+                                cont.resume(Unit)
+                            }
+                        }
+                }
                 rc.setDefaultsAsync(
                     mapOf(
                         "admobEnabled" to base.admobEnabled,
