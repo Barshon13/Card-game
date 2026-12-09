@@ -31,6 +31,9 @@ import java.util.UUID
 
 private val Context.dakDataStore: DataStore<Preferences> by preferencesDataStore(name = "dak_prefs")
 
+private fun normalizeMatchTargetScore(score: Int): Int =
+    (((score.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
+
 data class DakUserPrefs(
     val playerId: String = "",
     val playerName: String = "",
@@ -190,7 +193,9 @@ class DakPreferencesRepository(private val context: Context) {
             musicVolume = savedMusicVolume,
             appLanguage = savedLanguage,
             audioTheme = savedAudioTheme,
-            matchTargetScore = (p[Keys.MATCH_TARGET] ?: 50).let { if (it <= 0) 50 else it.coerceIn(15, 500) },
+            matchTargetScore = (p[Keys.MATCH_TARGET] ?: 50).let {
+                normalizeMatchTargetScore(if (it <= 0) 50 else it)
+            },
             teamXName = p[Keys.TEAM_X_NAME]?.takeIf { it.isNotBlank() } ?: "Team X",
             teamYName = p[Keys.TEAM_Y_NAME]?.takeIf { it.isNotBlank() } ?: "Team Y",
             lastOnlineRoomCode = p[Keys.LAST_ONLINE_ROOM_CODE].orEmpty(),
@@ -348,7 +353,7 @@ class DakPreferencesRepository(private val context: Context) {
         context.dakDataStore.edit { prefs ->
             prefs[Keys.SOUND_ENABLED] = soundEnabled
             prefs[Keys.VIBRATION_ENABLED] = vibrationEnabled
-            prefs[Keys.MATCH_TARGET] = matchTargetScore.coerceIn(15, 500)
+            prefs[Keys.MATCH_TARGET] = normalizeMatchTargetScore(matchTargetScore)
             prefs[Keys.TEAM_X_NAME] = teamXName.trim().take(14).ifEmpty { "Team X" }
             prefs[Keys.TEAM_Y_NAME] = teamYName.trim().take(14).ifEmpty { "Team Y" }
         }
@@ -356,7 +361,7 @@ class DakPreferencesRepository(private val context: Context) {
 
     suspend fun saveMatchTargetScore(targetScore: Int) {
         context.dakDataStore.edit { prefs ->
-            prefs[Keys.MATCH_TARGET] = targetScore.coerceIn(15, 500)
+            prefs[Keys.MATCH_TARGET] = normalizeMatchTargetScore(targetScore)
         }
     }
 
@@ -389,6 +394,25 @@ class DakPreferencesRepository(private val context: Context) {
 
     suspend fun resetMatchProgress() {
         saveMatchProgress(0, 0, 0)
+    }
+
+    suspend fun resetLocalStats() {
+        context.dakDataStore.edit { prefs ->
+            prefs[Keys.MATCHES_PLAYED] = 0
+            prefs[Keys.MATCHES_WON] = 0
+            prefs[Keys.CURRENT_WIN_STREAK] = 0
+            prefs[Keys.BEST_WIN_STREAK] = 0
+            prefs[Keys.TOTAL_POINTS] = 0
+            prefs[Keys.CAREER_ROUNDS_COMPLETED] = 0
+            prefs[Keys.CAREER_TRICKS_WON] = 0
+            prefs[Keys.PARTNER_MATCH_COUNTS_JSON] = "{}"
+            prefs[Keys.LEADERBOARD_ENTRIES_JSON] = "[]"
+            prefs[Keys.DAILY_CHALLENGE_DAY_KEY] = currentCalendarDayKey()
+            prefs[Keys.DAILY_CHALLENGE_PROGRESS] = 0
+            prefs[Keys.DAILY_CHALLENGE_STREAK] = 0
+            prefs[Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY] = ""
+            prefs[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] = 0
+        }
     }
 
     suspend fun recordCareerRoundTricks(tricksWonByMyTeam: Int, partnerName: String? = null) {

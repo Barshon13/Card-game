@@ -39,25 +39,10 @@ import {
 } from './profileStorage';
 import { Card, DakGameState, MatchIdentityConfig, SeatId, TeamId } from './types';
 
-export type NetworkChannel = 'firebase' | 'bluetooth' | 'hotspot';
+export type NetworkChannel = 'firebase';
 export type PrivateMatchFormat = '4_HUMANS' | '2_HUMANS_2_BOTS';
 
-export const HOTSPOT_DEFAULT_IP = '192.168.43.1';
-export const HOTSPOT_DEFAULT_PORT = 8080;
-export const HOTSPOT_WS_ENDPOINT = `ws://${HOTSPOT_DEFAULT_IP}:${HOTSPOT_DEFAULT_PORT}`;
-export const NEARBY_SERVICE_ID = 'com.dak.cardgame.nearby';
-export const NEARBY_STRATEGY = 'P2P_STAR' as const;
-
 export type PeerConnectionStatus = 'connected' | 'reconnecting';
-
-export interface NearbyHostInfo {
-  id: string;
-  hostName: string;
-  roomCode: string;
-  playerCount: number;
-  maxPlayers: number;
-  signalStrength: 'strong' | 'medium';
-}
 
 export interface IncomingChatReaction {
   roomCode: string;
@@ -125,7 +110,6 @@ export interface PrivateRoomState {
   channel: NetworkChannel;
   matchFormat: PrivateMatchFormat;
   hostPlayerId: string;
-  hostIp: string;
   teamNames: TeamNames;
   seats: Record<SeatId, NetworkSeatState>;
   matchStarted: boolean;
@@ -159,7 +143,6 @@ type NetworkMessage =
   | {
       type: 'JOIN_REQUEST';
       roomCode: string;
-      channel: NetworkChannel;
       playerId: string;
       username: string;
       avatarId: AvatarId;
@@ -211,32 +194,9 @@ const BROADCAST_CHANNEL_NAME = 'dak_network_manager_v3';
 const STORAGE_ROOM_PREFIX = 'dak_private_room_v2_';
 const SESSION_STORAGE_KEY = 'dak_private_session_v1';
 
-interface CapacitorNearbyConnectionsPlugin {
-  startAdvertising?: (options: {
-    endpointName: string;
-    serviceId: string;
-    strategy: typeof NEARBY_STRATEGY;
-  }) => Promise<void> | void;
-  startDiscovery?: (options: {
-    serviceId: string;
-    strategy: typeof NEARBY_STRATEGY;
-  }) => Promise<void> | void;
-  sendPayload?: (options: { payload: string; endpointId?: string }) => Promise<void> | void;
-  stopAllEndpoints?: () => Promise<void> | void;
-  addListener?: (
-    eventName: 'payloadReceived',
-    listenerFunc: (data: { payload: string }) => void
-  ) => void;
-}
-
 declare global {
   interface Window {
     FIREBASE_CONFIG?: Partial<typeof FIREBASE_CONFIG>;
-    Capacitor?: {
-      Plugins?: {
-        NearbyConnections?: CapacitorNearbyConnectionsPlugin;
-      };
-    };
   }
 }
 
@@ -377,11 +337,7 @@ function createInitialSeats(params: {
 
 /**
  * Unified Host-Authoritative NetworkManager for Dak Private Multiplayer Rooms.
- * Supports:
- *  1. Online Room (Firebase Realtime Database v10+ at `rooms/{roomCode}` with `.info/connected`
- *     + `onDisconnect()` presence, sanitized hand sync, and `sessionStorage` auto-rejoin)
- *  2. Offline Hotspot (Local Wi-Fi WebSocket bridge at ws://192.168.43.1:8080 + safe fallback)
- *  3. Offline Bluetooth / Nearby (window.Capacitor?.Plugins?.NearbyConnections, P2P_STAR)
+ * Supports Online Rooms through Firebase Realtime Database and browser preview snapshots.
  */
 class DakNetworkManager {
   public readonly localPlayerId: string;
@@ -399,8 +355,6 @@ class DakNetworkManager {
     east: 'connected',
   };
   private bc: BroadcastChannel | null = null;
-  private hotspotSocket: WebSocket | null = null;
-  private nearbyListenerBound = false;
 
   // Active Firebase RTDB listener cleanup handles for `rooms/{roomCode}`
   private activeFirebaseRoomCode: string | null = null;
@@ -410,7 +364,6 @@ class DakNetworkManager {
     const existingSession = readSavedSession();
     this.localPlayerId = existingSession?.playerId ?? createClientId();
     this.initBrowserFallbackTransports();
-    this.bindCapacitorNearbyListener();
     this.bindOnlineOfflinePresence();
   }
 
@@ -456,26 +409,6 @@ class DakNetworkManager {
         // Ignore malformed frames
       }
     });
-  }
-
-  private bindCapacitorNearbyListener() {
-    if (typeof window === 'undefined' || this.nearbyListenerBound) return;
-    const nearby = window.Capacitor?.Plugins?.NearbyConnections;
-    if (!nearby?.addListener) return;
-
-    try {
-      nearby.addListener('payloadReceived', ({ payload }) => {
-        try {
-          const parsed = JSON.parse(payload) as NetworkMessage;
-          this.handleIncomingMessage(parsed);
-        } catch {
-          // Ignore invalid payloads
-        }
-      });
-      this.nearbyListenerBound = true;
-    } catch {
-      // Safe preview fallback
-    }
   }
 
   private detachFirebaseRoomListeners() {
@@ -581,64 +514,6 @@ class DakNetworkManager {
       }
     });
     this.firebaseUnsubs.push(() => off(myHandRef, 'value', handCb));
-  }
-
-  private connectHotspotWebSocket(hostIp = HOTSPOT_DEFAULT_IP) {
-    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
-    if (window.location.protocol === 'https:') return;
-    if (
-      this.hotspotSocket &&
-      (this.hotspotSocket.readyState === WebSocket.OPEN ||
-        this.hotspotSocket.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-
-    const cleanHost = hostIp.trim().replace(/^ws:\/\//, '').replace(/:\d+$/, '') || HOTSPOT_DEFAULT_IP;
-    const endpoint = `ws://${cleanHost}:${HOTSPOT_DEFAULT_PORT}`;
-
-    try {
-      const ws = new WebSocket(endpoint);
-      ws.onopen = () => {
-        this.setAllPeerStatuses('connected');
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(String(ev.data)) as NetworkMessage;
-          this.handleIncomingMessage(msg);
-        } catch {
-          // Ignore malformed JSON frames
-        }
-      };
-      ws.onerror = () => {
-        // Silently fall back to safe browser preview transport
-      };
-      ws.onclose = () => {
-        if (this.hotspotSocket === ws) {
-          this.hotspotSocket = null;
-          if (this.currentRoom?.matchStarted && this.currentRoom.channel === 'hotspot') {
-            this.setPeerStatus('west', 'reconnecting');
-            window.setTimeout(() => {
-              this.setPeerStatus('west', 'connected');
-            }, 2600);
-          }
-        }
-      };
-      this.hotspotSocket = ws;
-    } catch {
-      this.hotspotSocket = null;
-    }
-  }
-
-  private closeHotspotWebSocket() {
-    if (this.hotspotSocket) {
-      try {
-        this.hotspotSocket.close();
-      } catch {
-        // Ignore close errors
-      }
-      this.hotspotSocket = null;
-    }
   }
 
   private syncRoomToFirebaseRtdb(room: PrivateRoomState) {
@@ -797,14 +672,11 @@ class DakNetworkManager {
       }).catch(() => {});
     }
 
-    this.dispatchMessage(
-      {
-        type: 'SANITIZED_STATE_SYNC',
-        roomCode: room.roomCode,
-        publicState,
-      },
-      room.channel
-    );
+    this.dispatchMessage({
+      type: 'SANITIZED_STATE_SYNC',
+      roomCode: room.roomCode,
+      publicState,
+    });
   }
 
   /**
@@ -819,14 +691,11 @@ class DakNetworkManager {
       set(ref(db, `rooms/${room.roomCode}/turnTimer`), timer).catch(() => {});
     }
 
-    this.dispatchMessage(
-      {
-        type: 'TURN_TIMER_SYNC',
-        roomCode: room.roomCode,
-        timer,
-      },
-      room.channel
-    );
+    this.dispatchMessage({
+      type: 'TURN_TIMER_SYNC',
+      roomCode: room.roomCode,
+      timer,
+    });
   }
 
   public subscribe(listener: RoomListener): () => void {
@@ -906,7 +775,7 @@ class DakNetworkManager {
       if (db && room.channel === 'firebase') {
         set(ref(db, `rooms/${room.roomCode}/lastReaction`), payload).catch(() => {});
       }
-      this.dispatchMessage({ type: 'CHAT_REACTION', ...payload }, room.channel);
+      this.dispatchMessage({ type: 'CHAT_REACTION', ...payload });
     }
   }
 
@@ -943,9 +812,7 @@ class DakNetworkManager {
     }
   }
 
-  private dispatchMessage(message: NetworkMessage, channel: NetworkChannel) {
-    const serialized = JSON.stringify(message);
-
+  private dispatchMessage(message: NetworkMessage) {
     // 1. Safe Browser Preview Sync (BroadcastChannel across local tabs)
     if (this.bc) {
       try {
@@ -955,28 +822,6 @@ class DakNetworkManager {
       }
     }
 
-    // 2. Offline Bluetooth / Nearby (Capacitor NearbyConnections P2P_STAR)
-    if (channel === 'bluetooth' && typeof window !== 'undefined') {
-      const nearby = window.Capacitor?.Plugins?.NearbyConnections;
-      if (nearby?.sendPayload) {
-        try {
-          nearby.sendPayload({ payload: serialized });
-        } catch {
-          // Safe fallback
-        }
-      }
-    }
-
-    // 3. Offline Hotspot (Local Wi-Fi WebSocket ws://192.168.43.1:8080)
-    if (channel === 'hotspot') {
-      if (this.hotspotSocket && this.hotspotSocket.readyState === WebSocket.OPEN) {
-        try {
-          this.hotspotSocket.send(serialized);
-        } catch {
-          // Safe fallback
-        }
-      }
-    }
   }
 
   private handleIncomingMessage(msg: NetworkMessage) {
@@ -1155,47 +1000,8 @@ class DakNetworkManager {
       this.syncRoomToFirebaseRtdb(room);
       this.attachFirebaseRoomListeners(room.roomCode, 'south');
     }
-    this.dispatchMessage({ type: 'ROOM_SYNC', room }, room.channel);
+    this.dispatchMessage({ type: 'ROOM_SYNC', room });
     this.emit();
-  }
-
-  private activateChannelHardware(channel: NetworkChannel, role: 'host' | 'join', roomCode: string) {
-    if (channel !== 'firebase') {
-      this.detachFirebaseRoomListeners();
-    }
-
-    if (channel === 'bluetooth' && typeof window !== 'undefined') {
-      this.closeHotspotWebSocket();
-      const nearby = window.Capacitor?.Plugins?.NearbyConnections;
-      if (role === 'host') {
-        try {
-          nearby?.startAdvertising?.({
-            endpointName: `DAK-${roomCode}`,
-            serviceId: NEARBY_SERVICE_ID,
-            strategy: NEARBY_STRATEGY,
-          });
-        } catch {
-          // Safe browser fallback
-        }
-      } else {
-        try {
-          nearby?.startDiscovery?.({
-            serviceId: NEARBY_SERVICE_ID,
-            strategy: NEARBY_STRATEGY,
-          });
-        } catch {
-          // Safe browser fallback
-        }
-      }
-      return;
-    }
-
-    if (channel === 'hotspot') {
-      this.connectHotspotWebSocket();
-      return;
-    }
-
-    this.closeHotspotWebSocket();
   }
 
   /**
@@ -1228,7 +1034,6 @@ class DakNetworkManager {
       channel: params.channel,
       matchFormat: params.matchFormat,
       hostPlayerId: this.localPlayerId,
-      hostIp: HOTSPOT_DEFAULT_IP,
       teamNames,
       seats: createInitialSeats({
         hostPlayerId: this.localPlayerId,
@@ -1242,7 +1047,6 @@ class DakNetworkManager {
 
     this.pendingJoinCode = null;
     this.setAllPeerStatuses('connected');
-    this.activateChannelHardware(params.channel, 'host', code);
     this.commitHostRoom(room);
     return room;
   }
@@ -1383,184 +1187,15 @@ class DakNetworkManager {
       this.attachFirebaseRoomListeners(cleanCode, openSeatId);
     }
 
-    this.dispatchMessage(
-      {
-        type: 'JOIN_REQUEST',
-        roomCode: cleanCode,
-        channel: 'firebase',
-        playerId: this.localPlayerId,
-        username: cleanName,
-        avatarId: params.avatarId,
-      },
-      'firebase'
-    );
+    this.dispatchMessage({
+      type: 'JOIN_REQUEST',
+      roomCode: cleanCode,
+      playerId: this.localPlayerId,
+      username: cleanName,
+      avatarId: params.avatarId,
+    });
     this.emit();
     return { ok: true, room: updatedRoom };
-  }
-
-  /**
-   * Lists locally active nearby Bluetooth hosts for the Join radar view.
-   */
-  public discoverNearbyHosts(): NearbyHostInfo[] {
-    const discovered: NearbyHostInfo[] = [];
-
-    if (typeof window !== 'undefined') {
-      try {
-        for (let i = 0; i < window.localStorage.length; i++) {
-          const key = window.localStorage.key(i);
-          if (!key || !key.startsWith(STORAGE_ROOM_PREFIX)) continue;
-          const raw = window.localStorage.getItem(key);
-          if (!raw) continue;
-          const parsed = JSON.parse(raw) as PrivateRoomState;
-          if (!parsed?.roomCode || parsed.hostPlayerId === this.localPlayerId) continue;
-          const counts = this.getHumanCounts(parsed);
-          discovered.push({
-            id: `local-${parsed.roomCode}`,
-            hostName: parsed.seats?.south?.username || 'Player',
-            roomCode: parsed.roomCode,
-            playerCount: counts.joinedHumans,
-            maxPlayers: counts.requiredHumans,
-            signalStrength: 'strong',
-          });
-        }
-      } catch {
-        // Ignore storage read errors
-      }
-    }
-
-    return discovered;
-  }
-
-  /**
-   * Attempts to connect to a Wi-Fi Hotspot host by local IP (e.g., 192.168.43.1).
-   */
-  public async joinHotspotByIp(params: {
-    hostIp: string;
-    roomCode?: string;
-    username: string;
-    avatarId: AvatarId;
-  }): Promise<{ ok: boolean; errorBn?: string }> {
-    const cleanIp = params.hostIp.trim().replace(/^ws:\/\//, '').replace(/:\d+$/, '');
-    const ipRegex = /^(\d{1,3}\.){3}\d{1,3}$/;
-    if (!ipRegex.test(cleanIp)) {
-      return {
-        ok: false,
-        errorBn: 'Enter a valid local IP address (e.g. 192.168.43.1).',
-      };
-    }
-
-    const cleanCode = (params.roomCode ?? '').replace(/\D/g, '').slice(0, 4);
-
-    if (cleanCode.length === 4) {
-      const snapshot = this.loadRoomSnapshot(cleanCode);
-      if (snapshot) {
-        this.joinRoom({
-          roomCode: cleanCode,
-          channel: 'hotspot',
-          username: params.username,
-          avatarId: params.avatarId,
-        });
-        return { ok: true };
-      }
-    }
-
-    if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
-      await new Promise((r) => window.setTimeout(r, 750));
-      return {
-        ok: false,
-        errorBn: `Host server (${cleanIp}:${HOTSPOT_DEFAULT_PORT}) unreachable. Check Host Hotspot.`,
-      };
-    }
-
-    return new Promise((resolve) => {
-      let settled = false;
-      const timeout = window.setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        resolve({
-          ok: false,
-          errorBn: `Host server (${cleanIp}:${HOTSPOT_DEFAULT_PORT}) unreachable. Check Host Hotspot.`,
-        });
-      }, 2200);
-
-      try {
-        const ws = new WebSocket(`ws://${cleanIp}:${HOTSPOT_DEFAULT_PORT}`);
-        ws.onopen = () => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(timeout);
-          this.hotspotSocket = ws;
-          this.joinRoom({
-            roomCode: cleanCode || '0000',
-            channel: 'hotspot',
-            username: params.username,
-            avatarId: params.avatarId,
-          });
-          resolve({ ok: true });
-        };
-        ws.onerror = () => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(timeout);
-          resolve({
-            ok: false,
-            errorBn: `Host server (${cleanIp}:${HOTSPOT_DEFAULT_PORT}) unreachable. Check Host Hotspot.`,
-          });
-        };
-      } catch {
-        if (!settled) {
-          settled = true;
-          window.clearTimeout(timeout);
-          resolve({
-            ok: false,
-            errorBn: `Host server (${cleanIp}:${HOTSPOT_DEFAULT_PORT}) unreachable.`,
-          });
-        }
-      }
-    });
-  }
-
-  /**
-   * Connects to a discovered Bluetooth/Nearby host card.
-   */
-  public joinNearbyHost(
-    host: NearbyHostInfo,
-    username: string,
-    avatarId: AvatarId
-  ): PrivateRoomState {
-    this.joinRoom({
-      roomCode: host.roomCode,
-      channel: 'bluetooth',
-      username,
-      avatarId,
-    });
-    if (this.currentRoom) return this.currentRoom;
-
-    const matchFormat: PrivateMatchFormat =
-      host.maxPlayers === 2 ? '2_HUMANS_2_BOTS' : '4_HUMANS';
-    const room = this.createRoom({
-      roomCode: host.roomCode,
-      channel: 'bluetooth',
-      matchFormat,
-      hostUsername: username,
-      hostAvatarId: avatarId,
-    });
-    const updated: PrivateRoomState = {
-      ...room,
-      seats: {
-        ...room.seats,
-        west: {
-          ...room.seats.west,
-          playerId: `nearby-host-${host.id}`,
-          username: host.hostName,
-          avatarId: 1,
-          connected: true,
-        },
-      },
-      updatedAt: Date.now(),
-    };
-    this.commitHostRoom(updated);
-    return updated;
   }
 
   public setMatchFormat(matchFormat: PrivateMatchFormat) {
@@ -1630,16 +1265,6 @@ class DakNetworkManager {
     });
   }
 
-  public setChannel(channel: NetworkChannel) {
-    if (!this.currentRoom || this.currentRoom.hostPlayerId !== this.localPlayerId) return;
-    this.activateChannelHardware(channel, 'host', this.currentRoom.roomCode);
-    this.commitHostRoom({
-      ...this.currentRoom,
-      channel,
-      updatedAt: Date.now(),
-    });
-  }
-
   public updateTeamNames(partial: Partial<TeamNames>) {
     if (!this.currentRoom) return;
     const nextTeamNames: TeamNames = {
@@ -1671,15 +1296,12 @@ class DakNetworkManager {
         }).catch(() => {});
       }
       this.emit();
-      this.dispatchMessage(
-        {
-          type: 'TEAM_NAMES_UPDATE',
-          roomCode: updated.roomCode,
-          teamNames: nextTeamNames,
-          senderId: this.localPlayerId,
-        },
-        updated.channel
-      );
+      this.dispatchMessage({
+        type: 'TEAM_NAMES_UPDATE',
+        roomCode: updated.roomCode,
+        teamNames: nextTeamNames,
+        senderId: this.localPlayerId,
+      });
     }
   }
 
@@ -1712,16 +1334,13 @@ class DakNetworkManager {
           avatarId,
         }).catch(() => {});
       }
-      this.dispatchMessage(
-        {
-          type: 'PLAYER_UPDATE',
-          roomCode: this.currentRoom.roomCode,
-          playerId: this.localPlayerId,
-          username: cleanName,
-          avatarId,
-        },
-        this.currentRoom.channel
-      );
+      this.dispatchMessage({
+        type: 'PLAYER_UPDATE',
+        roomCode: this.currentRoom.roomCode,
+        playerId: this.localPlayerId,
+        username: cleanName,
+        avatarId,
+      });
     }
   }
 
@@ -1733,8 +1352,6 @@ class DakNetworkManager {
   }): { foundLocalSnapshot: boolean } {
     const cleanCode = params.roomCode.replace(/\D/g, '').slice(0, 4);
     this.pendingJoinCode = cleanCode;
-    this.activateChannelHardware(params.channel, 'join', cleanCode);
-
     writeSavedSession({
       roomCode: cleanCode,
       playerId: this.localPlayerId,
@@ -1742,17 +1359,13 @@ class DakNetworkManager {
       savedAt: Date.now(),
     });
 
-    this.dispatchMessage(
-      {
-        type: 'JOIN_REQUEST',
-        roomCode: cleanCode,
-        channel: params.channel,
-        playerId: this.localPlayerId,
-        username: sanitizeUsername(params.username),
-        avatarId: params.avatarId,
-      },
-      params.channel
-    );
+    this.dispatchMessage({
+      type: 'JOIN_REQUEST',
+      roomCode: cleanCode,
+      playerId: this.localPlayerId,
+      username: sanitizeUsername(params.username),
+      avatarId: params.avatarId,
+    });
 
     const cached = this.loadRoomSnapshot(cleanCode);
     if (cached) {
@@ -1778,22 +1391,13 @@ class DakNetworkManager {
   public leaveRoom() {
     if (!this.currentRoom) return;
     const room = this.currentRoom;
-    this.dispatchMessage(
-      {
-        type: 'LEAVE_ROOM',
-        roomCode: room.roomCode,
-        playerId: this.localPlayerId,
-      },
-      room.channel
-    );
+    this.dispatchMessage({
+      type: 'LEAVE_ROOM',
+      roomCode: room.roomCode,
+      playerId: this.localPlayerId,
+    });
     this.detachFirebaseRoomListeners();
-    this.closeHotspotWebSocket();
     writeSavedSession(null);
-    try {
-      window.Capacitor?.Plugins?.NearbyConnections?.stopAllEndpoints?.();
-    } catch {
-      // Safe fallback
-    }
     this.currentRoom = null;
     this.pendingJoinCode = null;
     this.emit();

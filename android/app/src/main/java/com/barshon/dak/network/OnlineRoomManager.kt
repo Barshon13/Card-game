@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
@@ -62,6 +63,7 @@ class OnlineRoomManager(
     companion object {
         private const val DATABASE_URL = "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
         private const val CONNECTION_TIMEOUT_MS = 10_000L
+        private const val ROOM_EXPIRY_MS = 2 * 60 * 60 * 1000L
     }
 
     init {
@@ -134,6 +136,20 @@ class OnlineRoomManager(
 
     fun currentServerTimeMs(): Long = System.currentTimeMillis() + serverTimeOffsetMs
 
+    private fun getOrCreatePlayerToken(): String? {
+        val preferences = context.getSharedPreferences("dak_device_identity_prefs", Context.MODE_PRIVATE)
+        preferences.getString("player_token", null)?.takeIf { it.isNotBlank() }?.let { return it }
+        val token = UUID.randomUUID().toString()
+        return if (preferences.edit().putString("player_token", token).commit()) token else null
+    }
+
+    private fun isRoomExpired(snapshot: DataSnapshot): Boolean {
+        val expiresAt = snapshot.child("expiresAt").getValue(Long::class.java)
+            ?: snapshot.child("createdAt").getValue(Long::class.java)?.plus(ROOM_EXPIRY_MS)
+            ?: return false
+        return expiresAt <= currentServerTimeMs()
+    }
+
     fun createRoom(
         hostId: String,
         hostName: String,
@@ -143,10 +159,13 @@ class OnlineRoomManager(
         teamYName: String,
         onCreated: (String) -> Unit,
     ) {
+        val playerToken = getOrCreatePlayerToken()
+        if (playerToken == null) {
+            onError("Unable to securely save this device's room token")
+            return
+        }
         val cleanHostName = hostName.trim().ifBlank { "Host" }
         val mode = if (format == PrivateFormat.FOUR_FRIENDS) "4_HUMANS" else "2_HUMANS_2_BOTS"
-        val code = Random.nextInt(1000, 10000).toString()
-        val ref = db.child(code)
 
         val completed = AtomicBoolean(false)
         val timeoutRunnable = Runnable {
@@ -164,6 +183,7 @@ class OnlineRoomManager(
                 "online" to true,
                 "isBot" to false,
                 "appVersionCode" to BuildConfig.VERSION_CODE,
+                "playerToken" to playerToken,
             ).apply {
                 if (!avatarBase64.isNullOrBlank()) put("avatarBase64", avatarBase64)
             }
@@ -185,40 +205,84 @@ class OnlineRoomManager(
             )
         }
 
-        val roomData = mapOf(
-            "hostId" to hostId,
-            "hostSeat" to SeatId.SOUTH.name,
-            "mode" to mode,
-            "status" to "LOBBY",
-            "appVersionCode" to BuildConfig.VERSION_CODE,
-            "teamXName" to teamXName.ifBlank { "Team X" },
-            "teamYName" to teamYName.ifBlank { "Team Y" },
-            "createdAt" to System.currentTimeMillis(),
-            "players" to initialPlayers,
-        )
+        val attemptedCodes = mutableSetOf<String>()
+        fun attemptCreate(retriesRemaining: Int) {
+            if (completed.get()) return
+            var code = Random.nextInt(1000, 10000).toString()
+            while (!attemptedCodes.add(code)) {
+                code = Random.nextInt(1000, 10000).toString()
+            }
+            val ref = db.child(code)
+            val createdAt = currentServerTimeMs()
+            val roomData = mapOf(
+                "hostId" to hostId,
+                "hostSeat" to SeatId.SOUTH.name,
+                "mode" to mode,
+                "status" to "LOBBY",
+                "appVersionCode" to BuildConfig.VERSION_CODE,
+                "teamXName" to teamXName.ifBlank { "Team X" },
+                "teamYName" to teamYName.ifBlank { "Team Y" },
+                "createdAt" to createdAt,
+                "expiresAt" to createdAt + ROOM_EXPIRY_MS,
+                "players" to initialPlayers,
+            )
 
-        try {
-            ref.setValue(roomData)
-                .addOnSuccessListener {
-                    if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
+            try {
+                ref.runTransaction(object : Transaction.Handler {
+                    override fun doTransaction(currentData: MutableData): Transaction.Result {
+                        val existing = currentData.value
+                        val status = currentData.child("status").getValue(String::class.java)
+                        val existingExpiresAt = currentData.child("expiresAt").getValue(Long::class.java)
+                            ?: currentData.child("createdAt").getValue(Long::class.java)?.plus(ROOM_EXPIRY_MS)
+                        val isActive = existing != null &&
+                            status != "DISMISSED" &&
+                            (existingExpiresAt == null || existingExpiresAt > createdAt)
+                        if (isActive) return Transaction.abort()
+                        currentData.value = roomData
+                        return Transaction.success(currentData)
+                    }
+
+                    override fun onComplete(
+                        error: DatabaseError?,
+                        committed: Boolean,
+                        currentData: DataSnapshot?,
+                    ) {
+                        if (completed.get()) return
+                        when {
+                            error != null -> {
+                                if (completed.compareAndSet(false, true)) {
+                                    mainHandler.removeCallbacks(timeoutRunnable)
+                                    onError(error.message)
+                                }
+                            }
+                            committed -> {
+                                if (!completed.compareAndSet(false, true)) return
+                                mainHandler.removeCallbacks(timeoutRunnable)
+                                cachedHostId = hostId
+                                cachedHostSeat = SeatId.SOUTH
+                                cachedBotSeats = if (mode == "4_HUMANS") emptySet() else setOf(SeatId.NORTH, SeatId.EAST)
+                                listenToRoom(code, isHost = true, localSeat = SeatId.SOUTH, playerId = hostId)
+                                onCreated(code)
+                            }
+                            retriesRemaining > 0 -> attemptCreate(retriesRemaining - 1)
+                            else -> {
+                                if (completed.compareAndSet(false, true)) {
+                                    mainHandler.removeCallbacks(timeoutRunnable)
+                                    onError("Unable to generate a unique room code after 5 retries")
+                                }
+                            }
+                        }
+                    }
+                }, false)
+            } catch (e: Exception) {
+                if (completed.compareAndSet(false, true)) {
                     mainHandler.removeCallbacks(timeoutRunnable)
-                    cachedHostId = hostId
-                    cachedHostSeat = SeatId.SOUTH
-                    cachedBotSeats = if (mode == "4_HUMANS") emptySet() else setOf(SeatId.NORTH, SeatId.EAST)
-                    listenToRoom(code, isHost = true, localSeat = SeatId.SOUTH, playerId = hostId)
-                    onCreated(code)
+                    onError(e.localizedMessage ?: e.message ?: e.toString())
                 }
-                .addOnFailureListener { err ->
-                    if (!completed.compareAndSet(false, true)) return@addOnFailureListener
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    onError(err.localizedMessage ?: err.message ?: err.toString())
-                }
-        } catch (e: Exception) {
-            if (completed.compareAndSet(false, true)) {
-                mainHandler.removeCallbacks(timeoutRunnable)
-                onError(e.localizedMessage ?: e.message ?: e.toString())
             }
         }
+
+        attemptCreate(retriesRemaining = 5)
     }
 
     fun joinRoom(
@@ -231,6 +295,11 @@ class OnlineRoomManager(
         val cleanCode = code.trim()
         if (cleanCode.length != 4 || cleanCode.any { !it.isDigit() }) {
             onError("Enter a valid 4-digit Room Code")
+            return
+        }
+        val playerToken = getOrCreatePlayerToken()
+        if (playerToken == null) {
+            onError("Unable to securely save this device's room token")
             return
         }
         val cleanPlayerName = playerName.trim().ifBlank { "Friend" }
@@ -251,6 +320,15 @@ class OnlineRoomManager(
                     if (completed.compareAndSet(false, true)) {
                         mainHandler.removeCallbacks(timeoutRunnable)
                         onError("Room #$cleanCode not found")
+                    }
+                    return@addOnSuccessListener
+                }
+
+                if (isRoomExpired(snap)) {
+                    ref.removeValue()
+                    if (completed.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        onError("Room #$cleanCode has expired")
                     }
                     return@addOnSuccessListener
                 }
@@ -290,6 +368,14 @@ class OnlineRoomManager(
                 // 1. Automatic Seat Rejoin if same playerId was already seated in this room
                 val existingSelf = playersSnap.child(playerId)
                 if (existingSelf.exists()) {
+                    val storedPlayerToken = existingSelf.child("playerToken").getValue(String::class.java)
+                    if (storedPlayerToken != playerToken) {
+                        if (completed.compareAndSet(false, true)) {
+                            mainHandler.removeCallbacks(timeoutRunnable)
+                            onError("This device is not authorized to reclaim that seat")
+                        }
+                        return@addOnSuccessListener
+                    }
                     val seatName = existingSelf.child("seatName").getValue(String::class.java) ?: SeatId.WEST.name
                     val assignedSeat = runCatching { SeatId.valueOf(seatName) }.getOrDefault(SeatId.WEST)
                     val playerRef = ref.child("players").child(playerId)
@@ -368,6 +454,7 @@ class OnlineRoomManager(
                     "online" to true,
                     "isBot" to false,
                     "appVersionCode" to BuildConfig.VERSION_CODE,
+                    "playerToken" to playerToken,
                 )
                 if (!avatarBase64.isNullOrBlank()) {
                     playerData["avatarBase64"] = avatarBase64
@@ -495,6 +582,11 @@ class OnlineRoomManager(
         onRejoined: (RejoinRoomPayload) -> Unit,
     ) {
         val cleanCode = code.trim()
+        val playerToken = getOrCreatePlayerToken()
+        if (playerToken == null) {
+            onError("Unable to securely save this device's room token")
+            return
+        }
         val ref = db.child(cleanCode)
         val completed = AtomicBoolean(false)
         val timeoutRunnable = Runnable {
@@ -511,6 +603,11 @@ class OnlineRoomManager(
                 onError("Room #$cleanCode is no longer available")
                 return@addOnSuccessListener
             }
+            if (isRoomExpired(snap)) {
+                ref.removeValue()
+                onError("Room #$cleanCode has expired")
+                return@addOnSuccessListener
+            }
             val roomVersionCode = snap.child("appVersionCode").getValue(Int::class.java) ?: 0
             if (roomVersionCode != BuildConfig.VERSION_CODE) {
                 val msg = if (BuildConfig.VERSION_CODE < roomVersionCode) {
@@ -525,6 +622,14 @@ class OnlineRoomManager(
             if (status == "DISMISSED") {
                 val reason = snap.child("dismissReason").getValue(String::class.java) ?: "Match was dismissed"
                 onRoomDismissed(reason)
+                return@addOnSuccessListener
+            }
+
+            val playerSnapshot = snap.child("players").child(playerId)
+            if (!playerSnapshot.exists() ||
+                playerSnapshot.child("playerToken").getValue(String::class.java) != playerToken
+            ) {
+                onError("This device is not authorized to reclaim that seat")
                 return@addOnSuccessListener
             }
 

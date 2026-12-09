@@ -431,7 +431,7 @@ object DakBotAi {
             totalScore < 7.5 -> 8
             totalScore < 9.0 -> 9
             else -> 10
-        }
+        }.coerceAtMost(10)
 
         return SuitEvaluation(
             suit = candidateSuit,

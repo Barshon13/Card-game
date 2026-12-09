@@ -180,15 +180,16 @@ object RemoteAdsManager {
         } else {
             bannerEnabled
         }
-        val cooldownSec = obj.optInt(
+        val cooldownSec = readLong(
+            obj,
             "interstitialCooldownSec",
-            RemoteAdConfig.DEFAULT_INTERSTITIAL_COOLDOWN_SEC,
-        ).coerceIn(0, 3600)
+            RemoteAdConfig.DEFAULT_INTERSTITIAL_COOLDOWN_SEC.toLong(),
+        ).coerceIn(15L, 600L).toInt()
         val rewardedThemeEnabled = obj.optBoolean("rewardedThemeEnabled", true)
 
-        val minReq = obj.optInt("minRequiredVersionCode", BuildConfig.VERSION_CODE)
+        val minReq = readVersionCode(obj, "minRequiredVersionCode", BuildConfig.VERSION_CODE)
             .coerceAtLeast(1)
-        val latest = obj.optInt("latestVersionCode", BuildConfig.VERSION_CODE)
+        val latest = readVersionCode(obj, "latestVersionCode", BuildConfig.VERSION_CODE)
             .coerceAtLeast(minReq)
         val updateTitle = obj.optString("updateTitle", RemoteAdConfig.DEFAULT_UPDATE_TITLE)
             .trim()
@@ -221,5 +222,21 @@ object RemoteAdsManager {
             showOnHome = obj.optBoolean("showOnHome", true),
             showAfterMatch = obj.optBoolean("showAfterMatch", true),
         )
+    }
+
+    private fun readVersionCode(obj: JSONObject, key: String, fallback: Int): Int {
+        return readLong(obj, key, fallback.toLong())
+            .takeIf { it in 1..Int.MAX_VALUE.toLong() }
+            ?.toInt()
+            ?: fallback
+    }
+
+    private fun readLong(obj: JSONObject, key: String, fallback: Long): Long {
+        val raw = obj.opt(key)
+        return when (raw) {
+            is Number -> raw.toString().toLongOrNull()
+            is String -> raw.trim().toLongOrNull()
+            else -> null
+        } ?: fallback
     }
 }
