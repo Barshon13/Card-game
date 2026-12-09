@@ -320,9 +320,9 @@ fun DakGameRoot(
 
     // Update-prompt gating: the prompt only becomes eligible once the home
     // screen is visible and idle, so it can never cover the first frame or
-    // block first launch. It is snoozed for the session when dismissed, even
-    // for a "force" update — the game stays fully playable without updating,
-    // and the prompt returns on the next launch.
+    // block first launch. A dismissed SOFT update is snoozed for the session.
+    // A FORCE update (installed < minRequiredVersionCode = major update) is
+    // never snoozed and never dismissible — the player must update to play.
     var updatePromptReady by remember { mutableStateOf(false) }
     var updatePromptSnoozed by remember { mutableStateOf(false) }
     LaunchedEffect(state.phase, state.isPrefsLoaded, showLaunchWelcome) {
@@ -735,8 +735,8 @@ fun DakGameRoot(
         val versionMismatchMsg = state.versionMismatchPrompt
         val showForceUpdate = updateConfig.isForceUpdateRequired
         val showSoftUpdate = updateConfig.isSoftUpdateAvailable && !softUpdateDismissed
-        if (updatePromptReady && !updatePromptSnoozed &&
-            (showForceUpdate || showSoftUpdate || !versionMismatchMsg.isNullOrBlank())
+        if (updatePromptReady &&
+            (showForceUpdate || (!updatePromptSnoozed && (showSoftUpdate || !versionMismatchMsg.isNullOrBlank())))
         ) {
             val hostActivity = context as? Activity
             val isVersionMismatchOnly = !showForceUpdate && !showSoftUpdate && !versionMismatchMsg.isNullOrBlank()
@@ -763,11 +763,10 @@ fun DakGameRoot(
                         viewModel.clearVersionMismatchPrompt()
                     } else if (!showForceUpdate) {
                         UpdateManager.dismissSoftUpdate()
-                    } else {
-                        // Snooze the force prompt for this session: the user can
-                        // keep playing, and it returns on the next launch.
                         updatePromptSnoozed = true
                     }
+                    // Force updates cannot be dismissed, so onDismiss never
+                    // fires for them — no snooze for a major update.
                 },
             )
         }

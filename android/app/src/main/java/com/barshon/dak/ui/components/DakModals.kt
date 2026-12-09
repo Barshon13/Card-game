@@ -3730,14 +3730,14 @@ fun AppUpdateModal(
     onDismiss: () -> Unit = {},
 ) {
     val accentColor = if (isForceUpdate) Color(0xFFF59E0B) else DakColors.GoldBright
-    // The update prompt is ALWAYS dismissible: it must never trap the user on
-    // first launch (e.g. a stalled Play Store download on a slow connection).
-    // A dismissed force update returns on the next launch.
+    // Force update (installed < minRequiredVersionCode) is a major update and
+    // must not be dismissed: the player has to update to keep playing.
+    // Soft update (installed >= min but < latest) stays dismissible.
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = if (isForceUpdate) ({}) else onDismiss,
         properties = DialogProperties(
-            dismissOnBackPress = true,
-            dismissOnClickOutside = true,
+            dismissOnBackPress = !isForceUpdate,
+            dismissOnClickOutside = !isForceUpdate,
             usePlatformDefaultWidth = false,
         ),
     ) {
@@ -3788,7 +3788,7 @@ fun AppUpdateModal(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (isForceUpdate) "New version available — update now or keep playing" else "New version on Google Play",
+                        text = if (isForceUpdate) "Mandatory update required to play" else "New version on Google Play",
                         color = DakColors.GoldSoft.copy(alpha = 0.85f),
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -3810,22 +3810,24 @@ fun AppUpdateModal(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Button(
-                    onClick = onDismiss,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFF153426),
-                        contentColor = Color.White,
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp),
-                ) {
-                    Text(
-                        text = "Later",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                if (!isForceUpdate) {
+                    Button(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF153426),
+                            contentColor = Color.White,
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp),
+                    ) {
+                        Text(
+                            text = "Later",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
 
                 val updateInteraction = remember { MutableInteractionSource() }
@@ -3838,7 +3840,7 @@ fun AppUpdateModal(
                     ),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
-                        .weight(1.25f)
+                        .weight(if (isForceUpdate) 1f else 1.25f)
                         .dakPressScale(updateInteraction)
                         .height(40.dp),
                 ) {
