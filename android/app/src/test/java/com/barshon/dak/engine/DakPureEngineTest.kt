@@ -96,7 +96,7 @@ class DakPureEngineTest {
     @Test
     fun activeTrumpBeatsHigherLeadSuit() {
         val trick = playedTrick().dropLast(1) + PlayedCard(3, card("h-2", Suit.HEARTS, 2))
-        assertEquals(1, DakPureEngine.evaluateTrickWinner(trick, Suit.HEARTS)?.seat)
+        assertEquals(3, DakPureEngine.evaluateTrickWinner(trick, Suit.HEARTS)?.seat)
     }
 
     @Test
@@ -283,7 +283,7 @@ class DakPureEngineTest {
         )
         assertEquals(PureGamePhase.PLAYING, state.phase)
         assertEquals(chosen.suit, state.trumpSuit)
-        assertEquals(1, state.currentTurnSeat)
+        assertEquals(2, state.currentTurnSeat)
         assertEquals(0, state.deckQueue.size)
         assertEquals(12, state.hands[1]!!.size)
         assertTrue((0..3).filter { it != 1 }.all { state.hands[it]!!.size == 13 })
