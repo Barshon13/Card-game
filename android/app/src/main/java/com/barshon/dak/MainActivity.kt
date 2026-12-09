@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -38,6 +39,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import com.barshon.dak.engine.BidActionType
 import com.barshon.dak.engine.Card
 import com.barshon.dak.engine.DakGameViewModel
@@ -83,18 +85,31 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Install the crash diagnostic screen FIRST: any startup crash below
+        // (ViewModel init, Firebase, ads, prefs) lands on the in-app error
+        // screen with a copyable log instead of the Android system dialog.
+        runCatching { CrashReportActivity.install(this) }
+
+        // ViewModel creation is intentionally NOT swallowed: if it throws, the
+        // crash handler above shows the diagnostic screen with the exact trace.
         gameViewModel = ViewModelProvider(this)[DakGameViewModel::class.java]
-        ConsentManager.gatherConsent(this)
-        DakMessagingService.subscribeToAllPlayersTopic(this)
-        DakMessagingService.handleNotificationTapIntentIfPresent(this, intent)
-        handleInviteDeepLinkIntentIfPresent(intent)
+        runCatching { ConsentManager.gatherConsent(this) }
+            .onFailure { Log.w("DakMain", "gatherConsent failed: ${it.message}") }
+        runCatching { DakMessagingService.subscribeToAllPlayersTopic(this) }
+            .onFailure { Log.w("DakMain", "FCM subscribe failed: ${it.message}") }
+        runCatching { DakMessagingService.handleNotificationTapIntentIfPresent(this, intent) }
+            .onFailure { Log.w("DakMain", "notification intent failed: ${it.message}") }
+        runCatching { handleInviteDeepLinkIntentIfPresent(intent) }
+            .onFailure { Log.w("DakMain", "deep-link intent failed: ${it.message}") }
 
         // 1. Respect Large Screens & Multi-Window Resizability (only prefer landscape on compact single-window phones)
-        syncPreferredOrientationForWindow()
+        runCatching { syncPreferredOrientationForWindow() }
+            .onFailure { Log.w("DakMain", "syncPreferredOrientation failed: ${it.message}") }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         // 2. True Fullscreen Edge-to-Edge (No system bar clipping)
-        applyImmersiveFullscreen()
+        runCatching { applyImmersiveFullscreen() }
+            .onFailure { Log.w("DakMain", "applyImmersiveFullscreen failed: ${it.message}") }
 
         setContent {
             val baseDensity = LocalDensity.current
@@ -178,7 +193,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        UpdateManager.onActivityResumed(this)
+        runCatching { UpdateManager.onActivityResumed(this) }
+            .onFailure { Log.w("DakMain", "onActivityResumed failed: ${it.message}") }
         if (::gameViewModel.isInitialized) {
             gameViewModel.onAppResumed()
         }
@@ -258,8 +274,11 @@ fun DakGameRoot(
     val softUpdateDismissed by UpdateManager.softUpdateDismissed.collectAsStateWithLifecycle()
     val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
 
+    // Remote config fetch must never crash or black-screen first launch: the
+    // fetch itself is guarded internally, and this outer guard is belt & braces.
     LaunchedEffect(Unit) {
-        UpdateManager.fetchUpdateConfig(context)
+        runCatching { UpdateManager.fetchUpdateConfig(context) }
+            .onFailure { Log.w("DakMain", "fetchUpdateConfig failed: ${it.message}") }
     }
 
     LaunchedEffect(
@@ -270,15 +289,17 @@ fun DakGameRoot(
         remoteAd.rewardedThemeEnabled,
         remoteAd.rewardedAdUnitId,
     ) {
-        if (canRequestAds && remoteAd.admobEnabled) {
-            AdManager.initializeIfAllowed(context)
-            if (remoteAd.showInterstitialAfterMatch) {
-                AdManager.preloadInterstitial(context, remoteAd.interstitialAdUnitId)
+        runCatching {
+            if (canRequestAds && remoteAd.admobEnabled) {
+                AdManager.initializeIfAllowed(context)
+                if (remoteAd.showInterstitialAfterMatch) {
+                    AdManager.preloadInterstitial(context, remoteAd.interstitialAdUnitId)
+                }
+                if (remoteAd.rewardedThemeEnabled) {
+                    AdManager.preloadRewardedAd(context, remoteAd.rewardedAdUnitId)
+                }
             }
-            if (remoteAd.rewardedThemeEnabled) {
-                AdManager.preloadRewardedAd(context, remoteAd.rewardedAdUnitId)
-            }
-        }
+        }.onFailure { Log.w("DakMain", "ad init/preload failed: ${it.message}") }
     }
 
     LaunchedEffect(state.isOnlinePrivacyProtected) {
@@ -296,6 +317,20 @@ fun DakGameRoot(
     var howToPlayOpen by remember { mutableStateOf(false) }
     var privateLobbyOpen by remember { mutableStateOf(false) }
     var scoreboardOpen by remember { mutableStateOf(false) }
+
+    // Update-prompt gating: the prompt only becomes eligible once the home
+    // screen is visible and idle, so it can never cover the first frame or
+    // block first launch. It is snoozed for the session when dismissed, even
+    // for a "force" update — the game stays fully playable without updating,
+    // and the prompt returns on the next launch.
+    var updatePromptReady by remember { mutableStateOf(false) }
+    var updatePromptSnoozed by remember { mutableStateOf(false) }
+    LaunchedEffect(state.phase, state.isPrefsLoaded, showLaunchWelcome) {
+        if (state.phase == GamePhase.TITLE && state.isPrefsLoaded && !showLaunchWelcome) {
+            delay(3000)
+            updatePromptReady = true
+        }
+    }
 
     // Automatically close Private Lobby modal & Welcome screen once match transitions to live table
     LaunchedEffect(state.phase) {
@@ -331,7 +366,7 @@ fun DakGameRoot(
     LaunchedEffect(state.privateRoom.errorMessage) {
         val err = state.privateRoom.errorMessage
         if (!err.isNullOrBlank()) {
-            Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+            runCatching { Toast.makeText(context, err, Toast.LENGTH_LONG).show() }
         }
     }
 
@@ -700,7 +735,9 @@ fun DakGameRoot(
         val versionMismatchMsg = state.versionMismatchPrompt
         val showForceUpdate = updateConfig.isForceUpdateRequired
         val showSoftUpdate = updateConfig.isSoftUpdateAvailable && !softUpdateDismissed
-        if (showForceUpdate || showSoftUpdate || !versionMismatchMsg.isNullOrBlank()) {
+        if (updatePromptReady && !updatePromptSnoozed &&
+            (showForceUpdate || showSoftUpdate || !versionMismatchMsg.isNullOrBlank())
+        ) {
             val hostActivity = context as? Activity
             val isVersionMismatchOnly = !showForceUpdate && !showSoftUpdate && !versionMismatchMsg.isNullOrBlank()
             AppUpdateModal(
@@ -726,6 +763,10 @@ fun DakGameRoot(
                         viewModel.clearVersionMismatchPrompt()
                     } else if (!showForceUpdate) {
                         UpdateManager.dismissSoftUpdate()
+                    } else {
+                        // Snooze the force prompt for this session: the user can
+                        // keep playing, and it returns on the next launch.
+                        updatePromptSnoozed = true
                     }
                 },
             )
