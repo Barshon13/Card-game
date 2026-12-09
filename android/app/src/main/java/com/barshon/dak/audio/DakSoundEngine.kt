@@ -32,6 +32,145 @@ class DakSoundEngine(private val context: Context) {
     @Volatile var soundEnabled: Boolean = true
     @Volatile var vibrationEnabled: Boolean = true
     @Volatile var audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO
+    @Volatile var musicEnabled: Boolean = true
+    @Volatile var musicVolume: Float = 0.40f
+
+    private val musicLock = Any()
+    private var musicTrack: AudioTrack? = null
+    private var isAppForegrounded: Boolean = true
+    private var isMusicStarting: Boolean = false
+
+    fun updateMusicSettings(enabled: Boolean, volume: Float) {
+        val clampedVol = volume.coerceIn(0f, 1f)
+        musicEnabled = enabled
+        musicVolume = clampedVol
+        if (!enabled) {
+            pauseMusicInternal()
+        } else if (isAppForegrounded) {
+            ensureMusicPlaying()
+        }
+    }
+
+    fun pauseMusic() {
+        isAppForegrounded = false
+        pauseMusicInternal()
+    }
+
+    fun resumeMusic() {
+        isAppForegrounded = true
+        if (musicEnabled) {
+            ensureMusicPlaying()
+        }
+    }
+
+    fun release() {
+        synchronized(musicLock) {
+            musicTrack?.let { track ->
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
+            musicTrack = null
+            isMusicStarting = false
+        }
+    }
+
+    private fun pauseMusicInternal() {
+        synchronized(musicLock) {
+            musicTrack?.let { track ->
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    runCatching { track.pause() }
+                }
+            }
+        }
+    }
+
+    private fun ensureMusicPlaying() {
+        synchronized(musicLock) {
+            val existing = musicTrack
+            if (existing != null) {
+                runCatching {
+                    existing.setVolume(musicVolume.coerceIn(0f, 1f))
+                    if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        existing.play()
+                    }
+                }
+                return
+            }
+            if (isMusicStarting) return
+            isMusicStarting = true
+        }
+        scope.launch {
+            try {
+                val sampleRate = 16000
+                val loopSeconds = 8
+                val totalSamples = sampleRate * loopSeconds
+                val pcm = synthesizeAmbientLoungeLoop(sampleRate, totalSamples)
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+
+                track.write(pcm, 0, pcm.size)
+                track.setLoopPoints(0, totalSamples, -1)
+                track.setVolume(musicVolume.coerceIn(0f, 1f))
+
+                synchronized(musicLock) {
+                    isMusicStarting = false
+                    musicTrack = track
+                    if (musicEnabled && isAppForegrounded) {
+                        runCatching { track.play() }
+                    }
+                }
+            } catch (_: Throwable) {
+                synchronized(musicLock) {
+                    isMusicStarting = false
+                }
+            }
+        }
+    }
+
+    private fun synthesizeAmbientLoungeLoop(sampleRate: Int, totalSamples: Int): ShortArray {
+        // 4 warm lounge chords (2s each): Cmaj7 -> Am7 -> Fmaj7 -> G6 with smooth crossfade
+        val chords = arrayOf(
+            doubleArrayOf(130.81, 196.00, 246.94, 329.63),
+            doubleArrayOf(110.00, 164.81, 220.00, 261.63),
+            doubleArrayOf(174.61, 220.00, 261.63, 329.63),
+            doubleArrayOf(196.00, 246.94, 293.66, 329.63),
+        )
+        val chordSamples = totalSamples / chords.size
+        return ShortArray(totalSamples) { i ->
+            val t = i.toDouble() / sampleRate
+            val chordIdx = (i / chordSamples).coerceIn(0, chords.lastIndex)
+            val localPos = (i % chordSamples).toDouble() / chordSamples
+            // Smooth sine-bell envelope per chord for gentle breathing lounge ambience
+            val chordEnv = 0.55 + 0.45 * sin(PI * localPos).coerceAtLeast(0.0)
+            // Soft pulse shimmer synchronized to integer loop cycles so loop seam is seamless
+            val lfo = 0.85 + 0.15 * sin(2.0 * PI * 0.5 * t)
+            var sum = 0.0
+            val freqs = chords[chordIdx]
+            for (f in freqs) {
+                sum += sin(2.0 * PI * f * t) * 0.78 + sin(2.0 * PI * (f * 2.0) * t) * 0.14
+            }
+            val normalized = (sum / freqs.size) * chordEnv * lfo
+            // Keep base gain gentle (0.14) so music stays relaxing beneath card SFX
+            (normalized * 0.14 * Short.MAX_VALUE).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                .toShort()
+        }
+    }
 
     fun playAudioThemePreview() {
         if (!soundEnabled) return

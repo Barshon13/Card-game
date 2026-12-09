@@ -19,6 +19,17 @@ object DakRulesAndAi {
         "🏆 GG!",
     )
 
+    val QUICK_CHAT_REACTIONS_BENGALI = listOf(
+        "🔥 দারুণ চাল!",
+        "🃏 তুরুপ দেখাও",
+        "⚡ তাড়াতাড়ি খেলো",
+        "👏 ভালো খেলেছো!",
+        "🔁 আরেকটা ম্যাচ?",
+        "😎 খুব সহজ!",
+        "😂 হাহা!",
+        "🤝 দারুণ পার্টনার!",
+    )
+
     /**
      * Brand-new 52-card deck shuffled using pure, unbiased multi-pass `SecureRandom`
      * Fisher-Yates + Riffle Shuffle + Random Cut (via `DeckEngine`).

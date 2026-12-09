@@ -135,6 +135,86 @@ enum class AudioTheme(
     MODERN_MINIMALIST("Modern Minimalist", "Minimal", "Clean subtle clicks & airy glass tones"),
 }
 
+enum class AppLanguage(
+    val code: String,
+    val displayLabel: String,
+) {
+    ENGLISH("en", "English"),
+    BENGALI("bn", "বাংলা"),
+}
+
+enum class DailyChallengeType(
+    val targetCount: Int,
+    val titleEn: String,
+    val titleBn: String,
+    val rewardBadgeEn: String,
+    val rewardBadgeBn: String,
+) {
+    WIN_TWO_MATCHES(
+        targetCount = 2,
+        titleEn = "Win 2 matches today",
+        titleBn = "আজ ২টি ম্যাচ জিতুন",
+        rewardBadgeEn = "Daily Victor",
+        rewardBadgeBn = "দৈনিক বিজয়ী",
+    ),
+    WIN_BID_9_PLUS(
+        targetCount = 1,
+        titleEn = "Win a bid of 9+",
+        titleBn = "৯+ ডাকে রাউন্ড জিতুন",
+        rewardBadgeEn = "Bold Bidder",
+        rewardBadgeBn = "সাহসী ডাকবাজ",
+    ),
+    CLEAN_TRUMP_MATCH(
+        targetCount = 1,
+        titleEn = "Win a match without losing a trump trick",
+        titleBn = "তুরুপের হাত না হেরে ম্যাচ জিতুন",
+        rewardBadgeEn = "Trump Master",
+        rewardBadgeBn = "তুরুপ মাস্টার",
+    ),
+    WIN_EIGHT_TRICKS_ROUND(
+        targetCount = 1,
+        titleEn = "Win 8+ tricks in a single round",
+        titleBn = "এক রাউন্ডে ৮+ হাত জিতুন",
+        rewardBadgeEn = "Table King",
+        rewardBadgeBn = "টেবিল সম্রাট",
+    );
+
+    companion object {
+        fun forDayKey(dayKey: String): DailyChallengeType {
+            val hash = dayKey.fold(0) { acc, ch -> (acc * 31 + ch.code) and 0x7FFFFFFF }
+            return entries[hash % entries.size]
+        }
+    }
+}
+
+@Immutable
+data class DailyChallengeState(
+    val dayKey: String = "",
+    val challenge: DailyChallengeType = DailyChallengeType.WIN_TWO_MATCHES,
+    val progress: Int = 0,
+    val completedStreak: Int = 0,
+    val totalCompletedDays: Int = 0,
+) {
+    val target: Int get() = challenge.targetCount
+    val clampedProgress: Int get() = progress.coerceIn(0, target)
+    val isCompleted: Boolean get() = progress >= target
+}
+
+@Immutable
+data class LeaderboardEntry(
+    val playerName: String,
+    val wins: Int = 0,
+    val losses: Int = 0,
+    val currentWinStreak: Int = 0,
+    val bestWinStreak: Int = 0,
+    val totalPoints: Int = 0,
+    val lastPlayedEpochMs: Long = 0L,
+) {
+    val matchesPlayed: Int get() = (wins + losses).coerceAtLeast(0)
+    val winRate: Int
+        get() = if (matchesPlayed <= 0) 0 else kotlin.math.round((wins * 100f) / matchesPlayed).toInt().coerceIn(0, 100)
+}
+
 @Immutable
 data class BidEntry(
     val seat: SeatId,
@@ -324,7 +404,11 @@ data class DakUiState(
     val matchTargetScore: Int = 50,
     val soundEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
+    val musicEnabled: Boolean = true,
+    val musicVolume: Float = 0.40f,
+    val appLanguage: AppLanguage = AppLanguage.ENGLISH,
     val audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO,
+    val pendingInviteRoomCode: String? = null,
     val hands: Map<SeatId, List<Card>> = mapOf(
         SeatId.SOUTH to emptyList(),
         SeatId.WEST to emptyList(),
@@ -371,10 +455,14 @@ data class DakUiState(
     val rematchRequestedBySeats: Set<SeatId> = emptySet(),
     val matchesPlayed: Int = 0,
     val matchesWon: Int = 0,
+    val currentWinStreak: Int = 0,
+    val bestWinStreak: Int = 0,
     val totalPoints: Int = 0,
     val careerRoundsCompleted: Int = 0,
     val careerTricksWon: Int = 0,
     val partnerMatchCounts: Map<String, Int> = emptyMap(),
+    val dailyChallenge: DailyChallengeState = DailyChallengeState(),
+    val leaderboardEntries: List<LeaderboardEntry> = emptyList(),
     val turnTimer: ActiveTurnTimer? = null,
     val seatReactions: Map<SeatId, SeatReaction> = emptyMap(),
     val peerOnlineStatus: Map<SeatId, Boolean> = emptyMap(),

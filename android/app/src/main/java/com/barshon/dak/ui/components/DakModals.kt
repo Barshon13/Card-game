@@ -52,10 +52,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Public
@@ -80,6 +84,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -96,6 +102,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -109,7 +116,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.barshon.dak.data.AvatarStorage
+import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.AudioTheme
+import com.barshon.dak.engine.LeaderboardEntry
 import com.barshon.dak.engine.NearbyDiscoveredHost
 import com.barshon.dak.engine.PrivateChannel
 import com.barshon.dak.engine.PrivateFormat
@@ -125,6 +134,7 @@ import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.network.UpdateManager
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
+import com.barshon.dak.ui.theme.LocalDakStrings
 import com.barshon.dak.ui.theme.dakPressScale
 
 /**
@@ -1023,6 +1033,9 @@ private fun PrivacyAdSettingsRow(onClick: () -> Unit) {
 fun SettingsModal(
     soundEnabled: Boolean,
     vibrationEnabled: Boolean,
+    musicEnabled: Boolean = true,
+    musicVolume: Float = 0.40f,
+    appLanguage: AppLanguage = AppLanguage.ENGLISH,
     audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO,
     matchTargetScore: Int,
     teamXName: String,
@@ -1030,6 +1043,8 @@ fun SettingsModal(
     selectedTableTheme: TableTheme = TableTheme.EMERALD,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     rewardedThemeEnabled: Boolean = true,
+    onSelectLanguage: (AppLanguage) -> Unit = {},
+    onMusicSettingsChange: (Boolean, Float) -> Unit = { _, _ -> },
     onSelectAudioTheme: (AudioTheme) -> Unit = {},
     onOpenTableThemes: () -> Unit = {},
     onSelectTableTheme: (TableTheme) -> Unit = {},
@@ -1041,9 +1056,13 @@ fun SettingsModal(
 ) {
     val context = LocalContext.current
     val hostActivity = context as? Activity
+    val strings = LocalDakStrings.current
     val privacyOptionsRequired by ConsentManager.isPrivacyOptionsRequiredState.collectAsStateWithLifecycle()
     var sound by remember(soundEnabled) { mutableStateOf(soundEnabled) }
     var vib by remember(vibrationEnabled) { mutableStateOf(vibrationEnabled) }
+    var musicOn by remember(musicEnabled) { mutableStateOf(musicEnabled) }
+    var musicVol by remember(musicVolume) { mutableStateOf(musicVolume.coerceIn(0f, 1f)) }
+    var selectedLanguage by remember(appLanguage) { mutableStateOf(appLanguage) }
     var selectedAudioTheme by remember(audioTheme) { mutableStateOf(audioTheme) }
     var target by remember(matchTargetScore) { mutableIntStateOf(matchTargetScore) }
     var teamX by remember(teamXName) { mutableStateOf(teamXName) }
@@ -1071,13 +1090,48 @@ fun SettingsModal(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Settings", color = DakColors.GoldSoft, fontSize = 15.sp, fontWeight = FontWeight.Black)
+                Text(strings.settings, color = DakColors.GoldSoft, fontSize = 15.sp, fontWeight = FontWeight.Black)
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Close",
+                    contentDescription = strings.close,
                     tint = Color.White,
                     modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
                 )
+            }
+
+            // Language Toggle (English default / বাংলা)
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                Text(strings.languageLabel, color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    AppLanguage.entries.forEach { langOption ->
+                        val active = selectedLanguage == langOption
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) DakColors.GoldBright else Color(0xFF051B11))
+                                .border(
+                                    width = if (active) 1.2.dp else 1.dp,
+                                    color = if (active) DakColors.GoldSoft else Color.White.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(8.dp),
+                                )
+                                .clickable {
+                                    selectedLanguage = langOption
+                                    onSelectLanguage(langOption)
+                                },
+                        ) {
+                            Text(
+                                text = langOption.displayLabel,
+                                color = if (active) Color(0xFF261403) else Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Black,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
 
             Row(
@@ -1085,7 +1139,7 @@ fun SettingsModal(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Sound Effects", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(strings.soundEffects, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Switch(
                     checked = sound,
                     onCheckedChange = { enabled ->
@@ -1101,7 +1155,7 @@ fun SettingsModal(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Vibration", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(strings.vibration, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Switch(
                     checked = vib,
                     onCheckedChange = { enabled ->
@@ -1112,15 +1166,74 @@ fun SettingsModal(
                 )
             }
 
+            // Background Music Toggle + Volume Slider
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(strings.backgroundMusic, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Switch(
+                        checked = musicOn,
+                        onCheckedChange = { enabled ->
+                            musicOn = enabled
+                            onMusicSettingsChange(musicOn, musicVol)
+                        },
+                        colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF16A34A)),
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = strings.musicVolume,
+                        color = Color(0xFFA8CCB9).copy(alpha = if (musicOn) 1f else 0.55f),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "${(musicVol * 100f).roundToInt()}%",
+                        color = if (musicOn) DakColors.GoldSoft else Color(0xFF94A3B8),
+                        style = DakTabularStyle,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Slider(
+                    value = musicVol,
+                    onValueChange = { newVal ->
+                        musicVol = newVal.coerceIn(0f, 1f)
+                        onMusicSettingsChange(musicOn, musicVol)
+                    },
+                    enabled = musicOn,
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = DakColors.GoldBright,
+                        activeTrackColor = DakColors.GoldWarm,
+                        inactiveTrackColor = Color(0xFF153426),
+                        disabledThumbColor = Color(0xFF64748B),
+                        disabledActiveTrackColor = Color(0xFF334155),
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(28.dp),
+                )
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Audio Theme", color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(strings.audioThemeLabel, color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        text = if (sound) selectedAudioTheme.displayName else "${selectedAudioTheme.displayName} • Muted",
+                        text = if (sound) {
+                            strings.audioThemeName(selectedAudioTheme)
+                        } else {
+                            "${strings.audioThemeName(selectedAudioTheme)} • ${strings.mutedTag}"
+                        },
                         color = if (sound) DakColors.GoldSoft else Color(0xFF94A3B8),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -1148,7 +1261,7 @@ fun SettingsModal(
                                 .padding(horizontal = 4.dp),
                         ) {
                             Text(
-                                text = themeOption.displayName,
+                                text = strings.audioThemeName(themeOption),
                                 color = if (active) Color(0xFF261403) else Color.White,
                                 fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Black,
@@ -1159,7 +1272,7 @@ fun SettingsModal(
                     }
                 }
                 Text(
-                    text = selectedAudioTheme.description,
+                    text = strings.audioThemeDescription(selectedAudioTheme),
                     color = Color(0xFFA8CCB9).copy(alpha = if (sound) 0.85f else 0.55f),
                     fontSize = 9.5.sp,
                     lineHeight = 12.sp,
@@ -1168,7 +1281,7 @@ fun SettingsModal(
                 )
             }
 
-            Text("Match Target Score", color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text(strings.matchTargetScore, color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 listOf(30 to "30", 50 to "50", 100 to "100", 0 to "∞").forEach { (value, label) ->
                     val active = target == value
@@ -1196,7 +1309,7 @@ fun SettingsModal(
                     value = teamX,
                     onValueChange = { teamX = it.take(14) },
                     singleLine = true,
-                    label = { Text("Your Team", fontSize = 10.sp) },
+                    label = { Text(strings.yourTeam, fontSize = 10.sp) },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = DakColors.GoldBright,
                         unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
@@ -1209,7 +1322,7 @@ fun SettingsModal(
                     value = teamY,
                     onValueChange = { teamY = it.take(14) },
                     singleLine = true,
-                    label = { Text("Opponent Team", fontSize = 10.sp) },
+                    label = { Text(strings.opponentTeam, fontSize = 10.sp) },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = DakColors.GoldBright,
                         unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
@@ -1229,11 +1342,11 @@ fun SettingsModal(
             }
             val themeStatusText = when {
                 selectedTableTheme.isPremium && activeThemeHoursLeft > 0 ->
-                    "VIP Active • ${activeThemeHoursLeft}h remaining"
+                    strings.vipActiveRemaining(activeThemeHoursLeft)
                 rewardedThemeEnabled ->
-                    "24h VIP Unlock • Tap to preview"
+                    strings.vipUnlockTapPreview
                 else ->
-                    "Tap to switch table felt"
+                    strings.tapToSwitchFelt
             }
 
             Row(
@@ -1250,7 +1363,7 @@ fun SettingsModal(
                 MiniTableThemeSwatch(theme = selectedTableTheme)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Table Theme • ${selectedTableTheme.displayName}",
+                        text = "${strings.tableThemeLabel} • ${strings.tableThemeName(selectedTableTheme)}",
                         color = DakColors.GoldSoft,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
@@ -1278,7 +1391,7 @@ fun SettingsModal(
                     )
                     Icon(
                         imageVector = Icons.Rounded.ChevronRight,
-                        contentDescription = "Open Table Themes",
+                        contentDescription = strings.tableThemeLabel,
                         tint = DakColors.GoldSoft,
                         modifier = Modifier.size(18.dp),
                     )
@@ -1306,7 +1419,7 @@ fun SettingsModal(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7F1D1D), contentColor = Color.White),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Reset Match", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    Text(strings.resetMatch, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                 }
                 Button(
                     onClick = {
@@ -1316,7 +1429,7 @@ fun SettingsModal(
                     colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Save", fontSize = 12.sp, fontWeight = FontWeight.Black)
+                    Text(strings.save, fontSize = 12.sp, fontWeight = FontWeight.Black)
                 }
             }
         }
@@ -1947,7 +2060,6 @@ fun PrivateLobbyModal(
     onNearbyPermissionDenied: () -> Unit,
     onDisconnectRoom: () -> Unit,
     onRegenerateCode: () -> Unit,
-    onAddDemoPeer: () -> Unit,
     onStartMatch: () -> Unit,
     isMatchStarted: Boolean = false,
     onSeatClick: (SeatId) -> Unit = {},
@@ -1956,6 +2068,7 @@ fun PrivateLobbyModal(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val strings = LocalDakStrings.current
     var copiedFeedback by remember(room.roomCode) { mutableStateOf(false) }
     var pendingNearbyAction by remember { mutableStateOf<String?>(null) }
 
@@ -2014,7 +2127,7 @@ fun PrivateLobbyModal(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("PRIVATE LOBBY", color = Color(0xFF93C5FD), fontSize = 14.sp, fontWeight = FontWeight.Black)
+                    Text(strings.privateRoomTitle.uppercase(), color = Color(0xFF93C5FD), fontSize = 14.sp, fontWeight = FontWeight.Black)
                     if (room.isConnected) {
                         Box(
                             modifier = Modifier
@@ -2034,7 +2147,7 @@ fun PrivateLobbyModal(
                 }
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Close",
+                    contentDescription = strings.close,
                     tint = Color.White,
                     modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
                 )
@@ -2043,8 +2156,8 @@ fun PrivateLobbyModal(
             // 2 Equal-Width Segmented Connection Tabs (Online Room & Bluetooth)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 val tabs = listOf(
-                    Triple(PrivateChannel.ONLINE_ROOM, "Online Room", Icons.Rounded.Public),
-                    Triple(PrivateChannel.BLUETOOTH_NEARBY, "Bluetooth", Icons.Rounded.Bluetooth),
+                    Triple(PrivateChannel.ONLINE_ROOM, strings.onlineRoomTab, Icons.Rounded.Public),
+                    Triple(PrivateChannel.BLUETOOTH_NEARBY, strings.bluetoothNearbyTab, Icons.Rounded.Bluetooth),
                 )
                 tabs.forEach { (ch, label, icon) ->
                     val active = room.channel == ch
@@ -2239,14 +2352,14 @@ fun PrivateLobbyModal(
                                     ) {
                                         Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy Code", tint = DakColors.GoldSoft, modifier = Modifier.size(13.dp))
                                         Text(
-                                            text = if (copiedFeedback) "Copied!" else "Copy Code",
+                                            text = if (copiedFeedback) strings.copied else strings.copyCode,
                                             color = DakColors.GoldSoft,
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Black,
                                         )
                                     }
 
-                                    // Native Android Intent.ACTION_SEND Share button
+                                    // Native Android Intent.ACTION_SEND Share button (includes dak:// deep link)
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -2256,19 +2369,22 @@ fun PrivateLobbyModal(
                                             .clickable {
                                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                                     type = "text/plain"
-                                                    putExtra(Intent.EXTRA_TEXT, "Play DAK with me! Room Code: ${room.roomCode}")
+                                                    putExtra(
+                                                        Intent.EXTRA_TEXT,
+                                                        "Play DAK with me! Room Code: ${room.roomCode}\nJoin directly: dak://join?room=${room.roomCode}",
+                                                    )
                                                 }
                                                 context.startActivity(Intent.createChooser(shareIntent, "Share DAK Room Code"))
                                             }
                                             .padding(horizontal = 9.dp, vertical = 5.dp),
                                     ) {
-                                        Icon(Icons.Rounded.Share, contentDescription = "Share Code", tint = Color.White, modifier = Modifier.size(13.dp))
-                                        Text("Share", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                                        Icon(Icons.Rounded.Share, contentDescription = strings.share, tint = Color.White, modifier = Modifier.size(13.dp))
+                                        Text(strings.share, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Black)
                                     }
                                 }
                             } else {
                                 Text(
-                                    text = "Generate a 4-digit Room Code for friends",
+                                    text = strings.generateRoomCodeHint,
                                     color = Color(0xFFB7D3C5),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -2279,7 +2395,7 @@ fun PrivateLobbyModal(
                                     colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
                                     shape = RoundedCornerShape(10.dp),
                                 ) {
-                                    Text(if (room.isBusy) "Creating..." else "Create Room", fontSize = 11.sp, fontWeight = FontWeight.Black)
+                                    Text(if (room.isBusy) strings.creating else strings.createRoom, fontSize = 11.sp, fontWeight = FontWeight.Black)
                                 }
                             }
                         }
@@ -2298,7 +2414,7 @@ fun PrivateLobbyModal(
                                         onUpdateRoom { it.copy(joinCodeInput = digits, errorMessage = null) }
                                     },
                                     singleLine = true,
-                                    label = { Text("Enter 4-Digit Room Code", fontSize = 10.sp) },
+                                    label = { Text(strings.enterFourDigitCode, fontSize = 10.sp) },
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = Color(0xFF60A5FA),
                                         unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
@@ -2313,7 +2429,7 @@ fun PrivateLobbyModal(
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB), contentColor = Color.White),
                                     shape = RoundedCornerShape(10.dp),
                                 ) {
-                                    Text(if (room.isBusy) "Joining..." else "Join Room", fontSize = 11.5.sp, fontWeight = FontWeight.Black)
+                                    Text(if (room.isBusy) strings.joining else strings.joinRoom, fontSize = 11.5.sp, fontWeight = FontWeight.Black)
                                 }
                             }
                             if (!room.isConnected && room.lastOnlineRoomCode.length == 4) {
@@ -2798,23 +2914,15 @@ fun PrivateLobbyModal(
                     ) {
                         Text(
                             text = when {
-                                room.isNearbyScanning && !room.isConnected -> "Stop Scan"
-                                room.isHost -> "Close Room"
-                                else -> "Leave Room"
+                                room.isNearbyScanning && !room.isConnected -> strings.stopScan
+                                room.isHost -> strings.closeRoom
+                                else -> strings.leaveRoom
                             },
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                } else if (room.isHost) {
-                    Button(
-                        onClick = onAddDemoPeer,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF153426), contentColor = Color.White),
-                        modifier = Modifier.weight(0.9f),
-                    ) {
-                        Text("Add Demo", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
@@ -2829,7 +2937,7 @@ fun PrivateLobbyModal(
                         colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
                         modifier = Modifier.weight(1.3f).dakPressScale(startInteraction),
                     ) {
-                        Text("Start Game", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(strings.startGame, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 } else if (room.isConnected) {
                     Box(
@@ -2946,6 +3054,7 @@ fun OfflinePauseModal(
     onSaveAndExit: () -> Unit,
     onRestartMatch: () -> Unit,
 ) {
+    val strings = LocalDakStrings.current
     Dialog(
         onDismissRequest = onResume,
         properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false),
@@ -2961,7 +3070,7 @@ fun OfflinePauseModal(
                 .padding(18.dp),
         ) {
             Text(
-                text = "Match Paused",
+                text = strings.gamePaused,
                 color = DakColors.GoldSoft,
                 fontSize = 17.sp,
                 fontWeight = FontWeight.Black,
@@ -2980,7 +3089,7 @@ fun OfflinePauseModal(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().height(40.dp),
             ) {
-                Text("Resume", fontSize = 13.sp, fontWeight = FontWeight.Black)
+                Text(strings.resume, fontSize = 13.sp, fontWeight = FontWeight.Black)
             }
             Button(
                 onClick = onSaveAndExit,
@@ -2991,7 +3100,7 @@ fun OfflinePauseModal(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().height(40.dp),
             ) {
-                Text("Save & Exit", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text(strings.saveAndExit, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             }
             Button(
                 onClick = onRestartMatch,
@@ -3002,7 +3111,7 @@ fun OfflinePauseModal(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().height(40.dp),
             ) {
-                Text("Restart Match", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text(strings.restartMatch, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -3014,6 +3123,7 @@ fun OfflineResumeChoiceModal(
     onStartNew: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val strings = LocalDakStrings.current
     Dialog(onDismissRequest = onDismiss) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -3031,14 +3141,14 @@ fun OfflineResumeChoiceModal(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "Saved Offline Match",
+                    text = strings.savedOfflineTitle,
                     color = DakColors.GoldSoft,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Black,
                 )
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Close",
+                    contentDescription = strings.close,
                     tint = Color.White,
                     modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
                 )
@@ -3058,7 +3168,7 @@ fun OfflineResumeChoiceModal(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().height(40.dp),
             ) {
-                Text("Resume Saved Match", fontSize = 13.sp, fontWeight = FontWeight.Black)
+                Text(strings.resumeSaved, fontSize = 13.sp, fontWeight = FontWeight.Black)
             }
             Button(
                 onClick = onStartNew,
@@ -3069,7 +3179,7 @@ fun OfflineResumeChoiceModal(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().height(40.dp),
             ) {
-                Text("Start New Match", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text(strings.startNewMatch, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -3139,6 +3249,7 @@ fun LeaveMatchConfirmModal(
     onConfirmLeave: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    val strings = LocalDakStrings.current
     Dialog(onDismissRequest = onCancel) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -3151,13 +3262,13 @@ fun LeaveMatchConfirmModal(
                 .padding(18.dp),
         ) {
             Text(
-                text = "Leave Match?",
+                text = strings.leaveMatchTitle,
                 color = Color(0xFFFCA5A5),
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Black,
             )
             Text(
-                text = "Leaving will immediately end and dismiss this match for all players.",
+                text = strings.leaveMatchConfirm,
                 color = Color(0xFFE5F2EB),
                 fontSize = 12.sp,
                 textAlign = TextAlign.Center,
@@ -3172,7 +3283,7 @@ fun LeaveMatchConfirmModal(
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Stay", fontWeight = FontWeight.Bold)
+                    Text(strings.cancel, fontWeight = FontWeight.Bold)
                 }
                 Button(
                     onClick = onConfirmLeave,
@@ -3698,5 +3809,557 @@ fun AppUpdateModal(
         }
     }
 }
+
+@Composable
+fun LeaderboardModal(
+    entries: List<LeaderboardEntry>,
+    localPlayerName: String,
+    currentWinStreak: Int,
+    bestWinStreak: Int,
+    matchesWon: Int,
+    matchesPlayed: Int,
+    onDismiss: () -> Unit,
+) {
+    val strings = LocalDakStrings.current
+    val losses = (matchesPlayed - matchesWon).coerceAtLeast(0)
+    val localWinRate = if (matchesPlayed <= 0) 0 else ((matchesWon * 100f) / matchesPlayed).roundToInt().coerceIn(0, 100)
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 520.dp)
+                .heightIn(max = 340.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.78f), RoundedCornerShape(20.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Header
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(DakColors.GoldBright.copy(alpha = 0.16f))
+                            .border(1.dp, DakColors.GoldBright.copy(alpha = 0.7f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.EmojiEvents,
+                            contentDescription = strings.leaderboardTitle,
+                            tint = DakColors.GoldBright,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                    Text(
+                        text = strings.leaderboardTitle,
+                        color = DakColors.GoldBright,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = strings.close,
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clickable(onClick = onDismiss),
+                )
+            }
+
+            // Personal Summary Strip
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                LeaderboardStatPill(
+                    label = strings.winsLabel,
+                    value = "$matchesWon",
+                    accent = DakColors.PositiveGreen,
+                    modifier = Modifier.weight(1f),
+                )
+                LeaderboardStatPill(
+                    label = strings.lossesLabel,
+                    value = "$losses",
+                    accent = Color(0xFFFCA5A5),
+                    modifier = Modifier.weight(1f),
+                )
+                LeaderboardStatPill(
+                    label = strings.winRateLabel,
+                    value = "$localWinRate%",
+                    accent = DakColors.GoldBright,
+                    modifier = Modifier.weight(1f),
+                )
+                LeaderboardStatPill(
+                    label = strings.streakLabel,
+                    value = "$currentWinStreak",
+                    accent = Color(0xFF93C5FD),
+                    modifier = Modifier.weight(1f),
+                )
+                LeaderboardStatPill(
+                    label = strings.bestStreakLabel,
+                    value = "$bestWinStreak",
+                    accent = Color(0xFFFDE68A),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            if (entries.isEmpty()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF051B11))
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                        .padding(vertical = 26.dp, horizontal = 14.dp),
+                ) {
+                    Text(
+                        text = strings.leaderboardEmpty,
+                        color = Color(0xFFA8CCB9),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            } else {
+                // Column Headers
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Text(
+                        text = "#",
+                        color = DakColors.GoldSoft.copy(alpha = 0.8f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.width(24.dp),
+                    )
+                    Text(
+                        text = strings.playerCol,
+                        color = DakColors.GoldSoft.copy(alpha = 0.8f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1.4f),
+                    )
+                    Text(
+                        text = "${strings.winsLabel}-${strings.lossesLabel}",
+                        color = DakColors.GoldSoft.copy(alpha = 0.8f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(56.dp),
+                    )
+                    Text(
+                        text = strings.winRateLabel,
+                        color = DakColors.GoldSoft.copy(alpha = 0.8f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(46.dp),
+                    )
+                    Text(
+                        text = "${strings.streakLabel}/${strings.bestStreakLabel}",
+                        color = DakColors.GoldSoft.copy(alpha = 0.8f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.width(64.dp),
+                    )
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    entries.take(10).forEachIndexed { idx, entry ->
+                        val rank = idx + 1
+                        val isCurrentPlayer = localPlayerName.isNotBlank() &&
+                            entry.playerName.equals(localPlayerName.trim(), ignoreCase = true)
+                        val rankColor = when (rank) {
+                            1 -> DakColors.GoldBright
+                            2 -> Color(0xFFE2E8F0)
+                            3 -> Color(0xFFF59E0B)
+                            else -> Color(0xFF9FB8AC)
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isCurrentPlayer) Color(0xFF0E3A26) else Color(0xFF051B11),
+                                )
+                                .border(
+                                    width = if (isCurrentPlayer || rank == 1) 1.dp else 0.7.dp,
+                                    color = when {
+                                        isCurrentPlayer -> DakColors.GoldBright.copy(alpha = 0.72f)
+                                        rank == 1 -> DakColors.GoldWarm.copy(alpha = 0.55f)
+                                        else -> Color.White.copy(alpha = 0.12f)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = "$rank",
+                                color = rankColor,
+                                style = DakTabularStyle,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Black,
+                                modifier = Modifier.width(24.dp),
+                            )
+                            Text(
+                                text = entry.playerName,
+                                color = if (isCurrentPlayer) DakColors.GoldSoft else Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1.4f),
+                            )
+                            Text(
+                                text = "${entry.wins}-${entry.losses}",
+                                color = Color(0xFFDCECE3),
+                                style = DakTabularStyle,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.width(56.dp),
+                            )
+                            Text(
+                                text = "${entry.winRate}%",
+                                color = if (entry.winRate >= 50) DakColors.PositiveGreen else Color(0xFFFCA5A5),
+                                style = DakTabularStyle,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.width(46.dp),
+                            )
+                            Text(
+                                text = "🔥${entry.currentWinStreak} / ${entry.bestWinStreak}",
+                                color = DakColors.GoldSoft,
+                                style = DakTabularStyle,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier.width(64.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LeaderboardStatPill(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF061E13))
+            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+            .padding(vertical = 5.dp, horizontal = 4.dp),
+    ) {
+        Text(
+            text = value,
+            color = accent,
+            style = DakTabularStyle,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+        )
+        Text(
+            text = label,
+            color = Color(0xFFA8CCB9),
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+fun HowToPlayModal(
+    onDismiss: () -> Unit,
+) {
+    val strings = LocalDakStrings.current
+    val steps = strings.guideSteps
+    var stepIndex by remember { mutableIntStateOf(0) }
+    val safeIndex = stepIndex.coerceIn(0, (steps.size - 1).coerceAtLeast(0))
+    val (stepTitle, stepBody) = steps.getOrElse(safeIndex) { "" to "" }
+    val stepBadges = remember(strings.language) {
+        if (strings.language == AppLanguage.BENGALI) {
+            listOf(
+                listOf("৫ তাস", "৪ তাস", "৪ তাস", "মোট ১৩"),
+                listOf("↺ ঘড়ির বিপরীতে", "ডাক ৭–১৩", "ডিলার অটো ৭"),
+                listOf("🃏 ১ তাস গোপন", "Show Trump", "হাত ১৩ অটো"),
+                listOf("♠ রঙ অনুসরণ", "তুরুপ কাট", "বড় তাস জিত"),
+                listOf("+ডাক পয়েন্ট", "প্রতিপক্ষ ৫+ হাত", "টার্গেট ৩০/৫০/১০০"),
+            )
+        } else {
+            listOf(
+                listOf("5 Cards", "4 Cards", "4 Cards", "13 Total"),
+                listOf("↺ Counter-Clockwise", "Bid 7–13", "Dealer Auto 7"),
+                listOf("🃏 1 Hidden Card", "Show Trump", "Trick 13 Auto"),
+                listOf("♠ Follow Suit", "Trump Cuts", "High Card Wins"),
+                listOf("+Bid Points", "Defenders 5+ Tricks", "Target 30/50/100"),
+            )
+        }
+    }
+    val activeBadges = stepBadges.getOrElse(safeIndex) { emptyList() }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 500.dp)
+                .heightIn(max = 336.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.80f), RoundedCornerShape(20.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Header
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(DakColors.GoldBright.copy(alpha = 0.16f))
+                            .border(1.dp, DakColors.GoldBright.copy(alpha = 0.7f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MenuBook,
+                            contentDescription = strings.howToPlayTitle,
+                            tint = DakColors.GoldBright,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = strings.howToPlayTitle,
+                            color = DakColors.GoldBright,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                        Text(
+                            text = "${safeIndex + 1} / ${steps.size.coerceAtLeast(1)}",
+                            color = Color(0xFFA8CCB9),
+                            style = DakTabularStyle,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = strings.close,
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clickable(onClick = onDismiss),
+                )
+            }
+
+            // Interactive Step Dots
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                steps.indices.forEach { i ->
+                    val isCurrent = i == safeIndex
+                    val isDone = i < safeIndex
+                    Box(
+                        modifier = Modifier
+                            .weight(if (isCurrent) 2f else 1f)
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                when {
+                                    isCurrent -> DakColors.GoldBright
+                                    isDone -> DakColors.PositiveGreen.copy(alpha = 0.85f)
+                                    else -> Color.White.copy(alpha = 0.18f)
+                                }
+                            )
+                            .clickable { stepIndex = i },
+                    )
+                }
+            }
+
+            // Step Content Card
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF061E13))
+                    .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                    .verticalScroll(rememberScrollState())
+                    .padding(14.dp),
+            ) {
+                Text(
+                    text = stepTitle,
+                    color = DakColors.GoldSoft,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Black,
+                )
+
+                if (activeBadges.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        activeBadges.forEach { badge ->
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF0E3A26))
+                                    .border(0.9.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = badge,
+                                    color = Color(0xFFFFF6DC),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = stepBody,
+                    color = Color(0xFFE5F2EB),
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+
+            // Navigation Footer
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Button(
+                    onClick = { if (safeIndex > 0) stepIndex = safeIndex - 1 },
+                    enabled = safeIndex > 0,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF153426),
+                        contentColor = Color.White,
+                        disabledContainerColor = Color(0xFF0D2219),
+                        disabledContentColor = Color.White.copy(alpha = 0.38f),
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronLeft,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = strings.stepBack,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
+                val isLastStep = safeIndex >= steps.lastIndex
+                Button(
+                    onClick = {
+                        if (isLastStep) {
+                            onDismiss()
+                        } else {
+                            stepIndex = (safeIndex + 1).coerceAtMost(steps.lastIndex)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DakColors.GoldBright,
+                        contentColor = Color(0xFF261403),
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1.3f)
+                        .height(38.dp),
+                ) {
+                    Text(
+                        text = if (isLastStep) strings.stepGotIt else strings.stepNext,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                    if (!isLastStep) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 

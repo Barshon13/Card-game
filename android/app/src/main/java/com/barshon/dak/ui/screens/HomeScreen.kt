@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -38,8 +39,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material3.Icon
@@ -68,6 +72,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.barshon.dak.engine.AppLanguage
+import com.barshon.dak.engine.DailyChallengeState
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.Suit
 import com.barshon.dak.engine.TableTheme
@@ -80,6 +86,7 @@ import com.barshon.dak.ui.components.SponsorAdBanner
 import com.barshon.dak.ui.components.drawSuitPath
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
+import com.barshon.dak.ui.theme.LocalDakStrings
 import com.barshon.dak.ui.theme.dakPressScale
 import kotlin.math.ceil
 import kotlinx.coroutines.delay
@@ -101,16 +108,20 @@ fun HomeScreen(
     savedScore: Int,
     activeTableTheme: TableTheme = TableTheme.EMERALD,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
+    dailyChallenge: DailyChallengeState = DailyChallengeState(),
     remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
     remoteAdBitmap: Bitmap? = null,
     onOpenProfile: () -> Unit,
     onOpenRules: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenTableThemes: () -> Unit = {},
+    onOpenLeaderboard: () -> Unit = {},
+    onOpenHowToPlay: () -> Unit = {},
     onSelectPrivate: () -> Unit,
     onSelectOffline: () -> Unit,
 ) {
     val context = LocalContext.current
+    val strings = LocalDakStrings.current
     var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -221,11 +232,11 @@ fun HomeScreen(
             val cardWidth = ((availableRowWidth - 28.dp) * 0.355f).coerceIn(124.dp, 186.dp)
             val themeCardWidth = ((availableRowWidth - 28.dp) * 0.29f).coerceIn(114.dp, 162.dp)
             val cardHeight = if (showHomeAd || isCompactHeight) {
-                (maxHeight * 0.29f).coerceIn(92.dp, 114.dp)
+                (maxHeight * 0.255f).coerceIn(84.dp, 102.dp)
             } else {
-                (maxHeight * 0.34f).coerceIn(104.dp, 124.dp)
+                (maxHeight * 0.30f).coerceIn(94.dp, 114.dp)
             }
-            val titleFontSize = if (isCompactHeight || showHomeAd) 34.sp else 42.sp
+            val titleFontSize = if (isCompactHeight || showHomeAd) 30.sp else 38.sp
             val nowMs = System.currentTimeMillis()
             val activeThemeExpMs = unlockedThemeExpiresAtEpochMs[activeTableTheme] ?: 0L
             val activeThemeHoursLeft = if (activeTableTheme.isPremium && activeThemeExpMs > nowMs) {
@@ -271,7 +282,7 @@ fun HomeScreen(
                         modifier = Modifier.widthIn(max = 132.dp),
                     )
                     Text(
-                        text = "Score: $savedScore",
+                        text = "${strings.scorePrefix}: $savedScore",
                         color = DakColors.GoldSoft,
                         style = DakTabularStyle,
                         fontSize = 10.sp,
@@ -283,21 +294,59 @@ fun HomeScreen(
                 }
             }
 
-            // Top-Right: Rules & Settings circular vector buttons
+            // Top-Right: How to Play, Leaderboard, Rules & Settings buttons
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(end = 16.dp, top = 10.dp),
             ) {
+                val guideInteraction = remember { MutableInteractionSource() }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .dakPressScale(guideInteraction, pressedScale = 0.96f)
+                        .height(36.dp)
+                        .shadow(6.dp, RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
+                        .background(DakColors.PanelDarkAlpha)
+                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.72f), RoundedCornerShape(50))
+                        .clickable(
+                            interactionSource = guideInteraction,
+                            indication = null,
+                            onClick = onOpenHowToPlay,
+                        )
+                        .padding(horizontal = 11.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MenuBook,
+                        contentDescription = strings.howToPlayBtn,
+                        tint = DakColors.GoldBright,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = strings.howToPlayBtn,
+                        color = Color(0xFFFFF6DC),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+                HudCircleButton(
+                    icon = Icons.Rounded.EmojiEvents,
+                    contentDescription = strings.leaderboardTitle,
+                    onClick = onOpenLeaderboard,
+                )
                 HudCircleButton(
                     icon = Icons.Rounded.Info,
-                    contentDescription = "Rules",
+                    contentDescription = strings.rules,
                     onClick = onOpenRules,
                 )
                 HudCircleButton(
                     icon = Icons.Rounded.Settings,
-                    contentDescription = "Settings",
+                    contentDescription = strings.settings,
                     onClick = onOpenSettings,
                 )
             }
@@ -353,7 +402,7 @@ fun HomeScreen(
                             size = 20.dp,
                         )
                         Text(
-                            text = "Welcome back, $playerName!",
+                            text = strings.welcomeBack(playerName),
                             color = DakColors.GoldSoft,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -410,8 +459,8 @@ fun HomeScreen(
                         }
                     ) {
                         ModeSelectCard(
-                            title = "PRIVATE",
-                            subtitle = "Play with Friends",
+                            title = strings.privateTitle,
+                            subtitle = strings.privateSubtitle,
                             icon = Icons.Rounded.Groups,
                             cardWidth = cardWidth,
                             cardHeight = cardHeight,
@@ -440,8 +489,8 @@ fun HomeScreen(
                         }
                     ) {
                         ModeSelectCard(
-                            title = "OFFLINE",
-                            subtitle = "Solo vs Smart Bots",
+                            title = strings.offlineTitle,
+                            subtitle = strings.offlineSubtitle,
                             icon = Icons.Rounded.SmartToy,
                             cardWidth = cardWidth,
                             cardHeight = cardHeight,
@@ -478,6 +527,14 @@ fun HomeScreen(
                         )
                     }
                 }
+
+                Spacer(modifier = Modifier.height(if (showHomeAd || isCompactHeight) 7.dp else 10.dp))
+
+                DailyChallengeHomeCard(
+                    dailyChallenge = dailyChallenge,
+                    maxWidthDp = (cardWidth * 2f + themeCardWidth + 28.dp),
+                    onClick = onOpenLeaderboard,
+                )
             }
 
             if (showAdMobBanner) {
@@ -615,6 +672,7 @@ private fun TableThemeQuickCard(
     onClick: () -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
+    val strings = LocalDakStrings.current
     val compactCard = cardHeight < 112.dp
     val isVipActive = activeTheme.isPremium && activeVipHoursLeft > 0
     val badgeLabel = if (isVipActive) "VIP • ${activeVipHoursLeft}h" else "VIP 🎬"
@@ -690,7 +748,7 @@ private fun TableThemeQuickCard(
             }
             Spacer(modifier = Modifier.height(if (compactCard) 4.dp else 6.dp))
             Text(
-                text = "TABLE THEMES",
+                text = strings.tableThemesTitle,
                 color = DakColors.GoldBright,
                 fontFamily = FontFamily.SansSerif,
                 fontSize = if (compactCard) 11.5.sp else 12.5.sp,
@@ -700,7 +758,7 @@ private fun TableThemeQuickCard(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = activeTheme.displayName,
+                text = strings.tableThemeName(activeTheme),
                 color = Color(0xFFFFF6DC).copy(alpha = 0.88f),
                 fontFamily = FontFamily.SansSerif,
                 fontSize = 10.sp,
@@ -711,3 +769,187 @@ private fun TableThemeQuickCard(
         }
     }
 }
+
+@Composable
+private fun DailyChallengeHomeCard(
+    dailyChallenge: DailyChallengeState,
+    maxWidthDp: Dp,
+    onClick: () -> Unit,
+) {
+    val strings = LocalDakStrings.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val challengeTitle = if (strings.language == AppLanguage.BENGALI) {
+        dailyChallenge.challenge.titleBn
+    } else {
+        dailyChallenge.challenge.titleEn
+    }
+    val rewardTitle = if (strings.language == AppLanguage.BENGALI) {
+        dailyChallenge.challenge.rewardBadgeBn
+    } else {
+        dailyChallenge.challenge.rewardBadgeEn
+    }
+    val progressFraction = if (dailyChallenge.target > 0) {
+        (dailyChallenge.clampedProgress.toFloat() / dailyChallenge.target.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .dakPressScale(interactionSource, pressedScale = 0.98f)
+            .widthIn(min = 300.dp, max = maxWidthDp.coerceAtLeast(320.dp))
+            .shadow(8.dp, RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                if (dailyChallenge.isCompleted) {
+                    Brush.horizontalGradient(listOf(Color(0xE0063A24), Color(0xE00B4A2E)))
+                } else {
+                    Brush.horizontalGradient(listOf(Color(0xDD061E13), Color(0xDD112E1F)))
+                }
+            )
+            .border(
+                width = 1.dp,
+                color = if (dailyChallenge.isCompleted) {
+                    DakColors.PositiveGreen.copy(alpha = 0.80f)
+                } else {
+                    DakColors.GoldWarm.copy(alpha = 0.65f)
+                },
+                shape = RoundedCornerShape(14.dp),
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(
+                    if (dailyChallenge.isCompleted) {
+                        DakColors.PositiveGreen.copy(alpha = 0.22f)
+                    } else {
+                        DakColors.GoldBright.copy(alpha = 0.16f)
+                    }
+                )
+                .border(
+                    width = 1.dp,
+                    color = if (dailyChallenge.isCompleted) DakColors.PositiveGreen else DakColors.GoldBright,
+                    shape = CircleShape,
+                ),
+        ) {
+            Icon(
+                imageVector = if (dailyChallenge.isCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.EmojiEvents,
+                contentDescription = strings.dailyChallengeLabel,
+                tint = if (dailyChallenge.isCompleted) Color(0xFF86EFAC) else DakColors.GoldBright,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = strings.dailyChallengeLabel,
+                    color = if (dailyChallenge.isCompleted) Color(0xFF86EFAC) else DakColors.GoldBright,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.8.sp,
+                    maxLines = 1,
+                )
+                if (dailyChallenge.completedStreak > 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0x55F59E0B))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = strings.dailyStreakLabel(dailyChallenge.completedStreak),
+                            color = Color(0xFFFDE68A),
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            Text(
+                text = challengeTitle,
+                color = Color(0xFFFFF6DC),
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (dailyChallenge.isCompleted) {
+            Column(horizontalAlignment = Alignment.End) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(DakColors.PositiveGreen.copy(alpha = 0.24f))
+                        .border(0.9.dp, DakColors.PositiveGreen.copy(alpha = 0.85f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "✓ ${strings.dailyCompletedBadge}",
+                        color = Color(0xFF86EFAC),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    text = "🏅 $rewardTitle",
+                    color = DakColors.GoldSoft,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        } else {
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier.width(68.dp),
+            ) {
+                Text(
+                    text = "${dailyChallenge.clampedProgress}/${dailyChallenge.target}",
+                    color = DakColors.GoldBright,
+                    style = DakTabularStyle,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
+                    maxLines = 1,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.16f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progressFraction.coerceAtLeast(0.06f))
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(DakColors.GoldBright),
+                    )
+                }
+            }
+        }
+    }
+}
+

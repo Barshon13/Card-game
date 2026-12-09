@@ -90,6 +90,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.BidEntry
 import com.barshon.dak.engine.Card
 import com.barshon.dak.engine.DakRulesAndAi
@@ -113,6 +114,7 @@ import com.barshon.dak.ui.components.ChatReactionPill
 import com.barshon.dak.ui.components.FlippingTrumpCard
 import com.barshon.dak.ui.components.OpponentSeatBadge
 import com.barshon.dak.ui.components.PlayingCardCanvas
+import com.barshon.dak.ui.theme.LocalDakStrings
 import com.barshon.dak.ui.components.PlusOneTrickBadge
 import com.barshon.dak.ui.components.ReconnectingPill
 import com.barshon.dak.ui.components.drawKingCrownEmblem
@@ -829,6 +831,7 @@ fun GameTableScreen(
                 .zIndex(62f),
         ) {
             QuickChatPopup(
+                appLanguage = state.appLanguage,
                 onSelectPhrase = { phrase ->
                     quickChatOpen = false
                     onSendQuickChat(phrase)
@@ -859,12 +862,21 @@ fun GameTableScreen(
 
 @Composable
 private fun QuickChatPopup(
+    appLanguage: AppLanguage = AppLanguage.ENGLISH,
     onSelectPhrase: (String) -> Unit,
     onClose: () -> Unit,
 ) {
+    val strings = LocalDakStrings.current
+    var chatLang by remember(appLanguage) { mutableStateOf(appLanguage) }
+    val activeReactions = if (chatLang == AppLanguage.BENGALI) {
+        DakRulesAndAi.QUICK_CHAT_REACTIONS_BENGALI
+    } else {
+        DakRulesAndAi.QUICK_CHAT_REACTIONS
+    }
+
     Column(
         modifier = Modifier
-            .width(286.dp)
+            .width(304.dp)
             .shadow(16.dp, RoundedCornerShape(16.dp))
             .clip(RoundedCornerShape(16.dp))
             .background(Color(0xEB051B12))
@@ -877,26 +889,61 @@ private fun QuickChatPopup(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
-                text = "Quick Chat",
+                text = strings.quickChatTitle,
                 color = DakColors.GoldSoft,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
             )
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = "Close Quick Chat",
-                tint = Color.White.copy(alpha = 0.8f),
-                modifier = Modifier
-                    .size(18.dp)
-                    .clickable(onClick = onClose),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .border(0.8.dp, DakColors.GoldWarm.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(2.dp),
+                ) {
+                    listOf(
+                        AppLanguage.ENGLISH to "EN",
+                        AppLanguage.BENGALI to "বাংলা",
+                    ).forEach { (lang, label) ->
+                        val selected = chatLang == lang
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (selected) DakColors.GoldBright else Color.Transparent)
+                                .clickable { chatLang = lang }
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) Color(0xFF261403) else Color.White.copy(alpha = 0.85f),
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Black,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = strings.close,
+                    tint = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable(onClick = onClose),
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            DakRulesAndAi.QUICK_CHAT_REACTIONS.chunked(2).forEach { rowPhrases ->
+            activeReactions.chunked(2).forEach { rowPhrases ->
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth(),

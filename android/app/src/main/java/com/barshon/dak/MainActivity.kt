@@ -50,6 +50,8 @@ import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.UpdateManager
 import com.barshon.dak.ui.components.AppUpdateModal
+import com.barshon.dak.ui.components.HowToPlayModal
+import com.barshon.dak.ui.components.LeaderboardModal
 import com.barshon.dak.ui.components.LeaveMatchConfirmModal
 import com.barshon.dak.ui.components.MatchDismissedModal
 import com.barshon.dak.ui.components.MatchResultModal
@@ -67,6 +69,8 @@ import com.barshon.dak.ui.screens.HomeScreen
 import com.barshon.dak.ui.screens.LaunchWelcomeScreen
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTheme
+import com.barshon.dak.ui.theme.LocalDakStrings
+import com.barshon.dak.ui.theme.dakStringsFor
 
 class MainActivity : ComponentActivity() {
 
@@ -80,6 +84,7 @@ class MainActivity : ComponentActivity() {
         ConsentManager.gatherConsent(this)
         DakMessagingService.subscribeToAllPlayersTopic(this)
         DakMessagingService.handleNotificationTapIntentIfPresent(this, intent)
+        handleInviteDeepLinkIntentIfPresent(intent)
 
         // 1. Respect Large Screens & Multi-Window Resizability (only prefer landscape on compact single-window phones)
         syncPreferredOrientationForWindow()
@@ -132,6 +137,33 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         DakMessagingService.handleNotificationTapIntentIfPresent(this, intent)
+        handleInviteDeepLinkIntentIfPresent(intent)
+    }
+
+    private fun handleInviteDeepLinkIntentIfPresent(incoming: Intent?) {
+        val code = extractInviteRoomCode(incoming) ?: return
+        if (::gameViewModel.isInitialized) {
+            gameViewModel.handleInviteDeepLink(code)
+        }
+    }
+
+    private fun extractInviteRoomCode(incoming: Intent?): String? {
+        if (incoming?.action != Intent.ACTION_VIEW) return null
+        val uri = incoming.data ?: return null
+        if (!uri.scheme.equals("dak", ignoreCase = true)) return null
+        val host = uri.host?.lowercase().orEmpty()
+        val rawCode = when (host) {
+            "join" -> uri.getQueryParameter("room")
+                ?: uri.getQueryParameter("code")
+                ?: uri.pathSegments.firstOrNull()
+            "room" -> uri.pathSegments.firstOrNull()
+                ?: uri.getQueryParameter("room")
+                ?: uri.getQueryParameter("code")
+            else -> uri.getQueryParameter("room")
+                ?: uri.pathSegments.firstOrNull()
+        } ?: return null
+        val digits = rawCode.filter { it.isDigit() }.take(4)
+        return digits.takeIf { it.length == 4 }
     }
 
     override fun onStart() {
@@ -255,6 +287,8 @@ fun DakGameRoot(
     var rulesOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var tableThemesOpen by remember { mutableStateOf(false) }
+    var leaderboardOpen by remember { mutableStateOf(false) }
+    var howToPlayOpen by remember { mutableStateOf(false) }
     var privateLobbyOpen by remember { mutableStateOf(false) }
     var scoreboardOpen by remember { mutableStateOf(false) }
 
@@ -271,6 +305,23 @@ fun DakGameRoot(
         }
     }
 
+    // Open Online Room Join flow directly when launched via a dak:// invite deep link
+    LaunchedEffect(state.pendingInviteRoomCode, state.phase, state.isPrefsLoaded, showLaunchWelcome) {
+        val inviteCode = state.pendingInviteRoomCode ?: return@LaunchedEffect
+        if (inviteCode.length == 4 && state.phase == GamePhase.TITLE) {
+            if (state.isPrefsLoaded && state.localPlayerName.isNotBlank()) {
+                showLaunchWelcome = false
+                privateLobbyOpen = true
+                viewModel.consumePendingInviteRoomCode()
+            } else if (state.isPrefsLoaded && !showLaunchWelcome) {
+                privateLobbyOpen = true
+                viewModel.consumePendingInviteRoomCode()
+            }
+        } else if (state.phase != GamePhase.TITLE) {
+            viewModel.consumePendingInviteRoomCode()
+        }
+    }
+
     // Surface exact connection / network errors as a clear Toast immediately
     LaunchedEffect(state.privateRoom.errorMessage) {
         val err = state.privateRoom.errorMessage
@@ -279,6 +330,9 @@ fun DakGameRoot(
         }
     }
 
+    val activeStrings = remember(state.appLanguage) { dakStringsFor(state.appLanguage) }
+
+    CompositionLocalProvider(LocalDakStrings provides activeStrings) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -317,12 +371,15 @@ fun DakGameRoot(
                         savedScore = state.cumulativePoints[TeamId.X] ?: 0,
                         activeTableTheme = state.activeTableTheme,
                         unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
+                        dailyChallenge = state.dailyChallenge,
                         remoteAd = remoteAd,
                         remoteAdBitmap = remoteAdBitmap,
                         onOpenProfile = { profileOpen = true },
                         onOpenRules = { rulesOpen = true },
                         onOpenSettings = { settingsOpen = true },
                         onOpenTableThemes = { tableThemesOpen = true },
+                        onOpenLeaderboard = { leaderboardOpen = true },
+                        onOpenHowToPlay = { howToPlayOpen = true },
                         onSelectPrivate = {
                             privateLobbyOpen = true
                         },
@@ -394,6 +451,9 @@ fun DakGameRoot(
                 SettingsModal(
                     soundEnabled = state.soundEnabled,
                     vibrationEnabled = state.vibrationEnabled,
+                    musicEnabled = state.musicEnabled,
+                    musicVolume = state.musicVolume,
+                    appLanguage = state.appLanguage,
                     audioTheme = state.audioTheme,
                     matchTargetScore = state.matchTargetScore,
                     teamXName = state.teamNames[TeamId.X] ?: "Team X",
@@ -401,6 +461,8 @@ fun DakGameRoot(
                     selectedTableTheme = state.activeTableTheme,
                     unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
                     rewardedThemeEnabled = remoteAd.rewardedThemeEnabled,
+                    onSelectLanguage = { lang -> viewModel.updateAppLanguage(lang) },
+                    onMusicSettingsChange = { enabled, vol -> viewModel.updateMusicSettings(enabled, vol) },
                     onSelectAudioTheme = { theme -> viewModel.updateAudioTheme(theme) },
                     onOpenTableThemes = {
                         settingsOpen = false
@@ -430,6 +492,24 @@ fun DakGameRoot(
                 )
             }
 
+            if (leaderboardOpen) {
+                LeaderboardModal(
+                    entries = state.leaderboardEntries,
+                    localPlayerName = state.localPlayerName,
+                    currentWinStreak = state.currentWinStreak,
+                    bestWinStreak = state.bestWinStreak,
+                    matchesWon = state.matchesWon,
+                    matchesPlayed = state.matchesPlayed,
+                    onDismiss = { leaderboardOpen = false },
+                )
+            }
+
+            if (howToPlayOpen) {
+                HowToPlayModal(
+                    onDismiss = { howToPlayOpen = false },
+                )
+            }
+
             if (privateLobbyOpen) {
                 PrivateLobbyModal(
                     room = state.privateRoom,
@@ -446,7 +526,6 @@ fun DakGameRoot(
                     onNearbyPermissionDenied = { viewModel.onNearbyPermissionsDenied() },
                     onDisconnectRoom = { viewModel.disconnectPrivateRoom() },
                     onRegenerateCode = { viewModel.regeneratePrivateRoomCode() },
-                    onAddDemoPeer = { viewModel.addDemoPrivatePeer() },
                     onStartMatch = { viewModel.startPrivateMatch() },
                     isMatchStarted = state.phase != GamePhase.TITLE,
                     onSeatClick = { seat -> viewModel.onLobbySeatClicked(seat) },
@@ -603,6 +682,7 @@ fun DakGameRoot(
                 },
             )
         }
+    }
     }
 }
 

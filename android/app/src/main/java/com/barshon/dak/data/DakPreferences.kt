@@ -6,11 +6,16 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.barshon.dak.engine.AiLearningProfile
+import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.AudioTheme
+import com.barshon.dak.engine.DailyChallengeState
+import com.barshon.dak.engine.DailyChallengeType
+import com.barshon.dak.engine.LeaderboardEntry
 import com.barshon.dak.engine.SavedOnlineSession
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.TableTheme
@@ -18,7 +23,10 @@ import com.barshon.dak.engine.TeamId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Calendar
+import java.util.Locale
 import java.util.UUID
 
 private val Context.dakDataStore: DataStore<Preferences> by preferencesDataStore(name = "dak_prefs")
@@ -32,6 +40,9 @@ data class DakUserPrefs(
     val roundsPlayed: Int = 0,
     val soundEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
+    val musicEnabled: Boolean = true,
+    val musicVolume: Float = 0.40f,
+    val appLanguage: AppLanguage = AppLanguage.ENGLISH,
     val audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO,
     val matchTargetScore: Int = 50,
     val teamXName: String = "Team X",
@@ -41,10 +52,14 @@ data class DakUserPrefs(
     val hasSavedOfflineMatch: Boolean = false,
     val matchesPlayed: Int = 0,
     val matchesWon: Int = 0,
+    val currentWinStreak: Int = 0,
+    val bestWinStreak: Int = 0,
     val totalPoints: Int = 0,
     val careerRoundsCompleted: Int = 0,
     val careerTricksWon: Int = 0,
     val partnerMatchCounts: Map<String, Int> = emptyMap(),
+    val dailyChallenge: DailyChallengeState = DailyChallengeState(),
+    val leaderboardEntries: List<LeaderboardEntry> = emptyList(),
     val selectedTableTheme: TableTheme = TableTheme.EMERALD,
     val unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     val aiLearningProfile: AiLearningProfile = AiLearningProfile(),
@@ -77,6 +92,9 @@ class DakPreferencesRepository(private val context: Context) {
         val ROUNDS_PLAYED = intPreferencesKey("rounds_played")
         val SOUND_ENABLED = booleanPreferencesKey("sound_enabled")
         val VIBRATION_ENABLED = booleanPreferencesKey("vibration_enabled")
+        val MUSIC_ENABLED = booleanPreferencesKey("music_enabled")
+        val MUSIC_VOLUME = floatPreferencesKey("music_volume")
+        val APP_LANGUAGE = stringPreferencesKey("app_language")
         val AUDIO_THEME = stringPreferencesKey("audio_theme")
         val MATCH_TARGET = intPreferencesKey("match_target_score")
         val TEAM_X_NAME = stringPreferencesKey("team_x_name")
@@ -89,10 +107,18 @@ class DakPreferencesRepository(private val context: Context) {
         val SAVED_OFFLINE_MATCH_JSON = stringPreferencesKey("saved_offline_match_json")
         val MATCHES_PLAYED = intPreferencesKey("matches_played")
         val MATCHES_WON = intPreferencesKey("matches_won")
+        val CURRENT_WIN_STREAK = intPreferencesKey("current_win_streak")
+        val BEST_WIN_STREAK = intPreferencesKey("best_win_streak")
         val TOTAL_POINTS = intPreferencesKey("total_points")
         val CAREER_ROUNDS_COMPLETED = intPreferencesKey("career_rounds_completed")
         val CAREER_TRICKS_WON = intPreferencesKey("career_tricks_won")
         val PARTNER_MATCH_COUNTS_JSON = stringPreferencesKey("partner_match_counts_json")
+        val LEADERBOARD_ENTRIES_JSON = stringPreferencesKey("leaderboard_entries_json")
+        val DAILY_CHALLENGE_DAY_KEY = stringPreferencesKey("daily_challenge_day_key")
+        val DAILY_CHALLENGE_PROGRESS = intPreferencesKey("daily_challenge_progress")
+        val DAILY_CHALLENGE_STREAK = intPreferencesKey("daily_challenge_streak")
+        val DAILY_CHALLENGE_LAST_COMPLETED_DAY = stringPreferencesKey("daily_challenge_last_completed_day")
+        val DAILY_CHALLENGE_TOTAL_COMPLETED = intPreferencesKey("daily_challenge_total_completed")
         val SELECTED_TABLE_THEME = stringPreferencesKey("selected_table_theme")
         val UNLOCKED_THEMES_JSON = stringPreferencesKey("unlocked_themes_json")
         val AI_LEARNING_PROFILE_JSON = stringPreferencesKey("ai_learning_profile_json")
@@ -125,8 +151,31 @@ class DakPreferencesRepository(private val context: Context) {
         val savedAudioTheme = p[Keys.AUDIO_THEME]
             ?.let { runCatching { AudioTheme.valueOf(it) }.getOrNull() }
             ?: AudioTheme.CLASSIC_CASINO
+        val savedLanguage = p[Keys.APP_LANGUAGE]
+            ?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
+            ?: AppLanguage.ENGLISH
+        val savedMusicVolume = (p[Keys.MUSIC_VOLUME] ?: 0.40f).coerceIn(0f, 1f)
         val unlockedThemes = parseUnlockedThemesJson(p[Keys.UNLOCKED_THEMES_JSON])
         val partnerCounts = parsePartnerMatchCountsJson(p[Keys.PARTNER_MATCH_COUNTS_JSON])
+        val leaderboard = parseLeaderboardJson(p[Keys.LEADERBOARD_ENTRIES_JSON])
+        val todayKey = currentCalendarDayKey()
+        val storedDayKey = p[Keys.DAILY_CHALLENGE_DAY_KEY].orEmpty()
+        val todayChallenge = DailyChallengeType.forDayKey(todayKey)
+        val todayProgress = if (storedDayKey == todayKey) (p[Keys.DAILY_CHALLENGE_PROGRESS] ?: 0) else 0
+        val lastCompletedDay = p[Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY].orEmpty()
+        val rawStreak = p[Keys.DAILY_CHALLENGE_STREAK] ?: 0
+        val activeDailyStreak = if (lastCompletedDay == todayKey || lastCompletedDay == previousCalendarDayKey()) {
+            rawStreak
+        } else {
+            0
+        }
+        val dailyChallengeState = DailyChallengeState(
+            dayKey = todayKey,
+            challenge = todayChallenge,
+            progress = todayProgress,
+            completedStreak = activeDailyStreak,
+            totalCompletedDays = p[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] ?: 0,
+        )
 
         DakUserPrefs(
             playerId = p[Keys.PLAYER_ID].orEmpty(),
@@ -137,6 +186,9 @@ class DakPreferencesRepository(private val context: Context) {
             roundsPlayed = p[Keys.ROUNDS_PLAYED] ?: 0,
             soundEnabled = p[Keys.SOUND_ENABLED] ?: true,
             vibrationEnabled = p[Keys.VIBRATION_ENABLED] ?: true,
+            musicEnabled = p[Keys.MUSIC_ENABLED] ?: true,
+            musicVolume = savedMusicVolume,
+            appLanguage = savedLanguage,
             audioTheme = savedAudioTheme,
             matchTargetScore = p[Keys.MATCH_TARGET] ?: 50,
             teamXName = p[Keys.TEAM_X_NAME]?.takeIf { it.isNotBlank() } ?: "Team X",
@@ -146,10 +198,14 @@ class DakPreferencesRepository(private val context: Context) {
             hasSavedOfflineMatch = savedOffline.isNotBlank(),
             matchesPlayed = p[Keys.MATCHES_PLAYED] ?: 0,
             matchesWon = p[Keys.MATCHES_WON] ?: 0,
+            currentWinStreak = p[Keys.CURRENT_WIN_STREAK] ?: 0,
+            bestWinStreak = p[Keys.BEST_WIN_STREAK] ?: 0,
             totalPoints = p[Keys.TOTAL_POINTS] ?: 0,
             careerRoundsCompleted = p[Keys.CAREER_ROUNDS_COMPLETED] ?: 0,
             careerTricksWon = p[Keys.CAREER_TRICKS_WON] ?: 0,
             partnerMatchCounts = partnerCounts,
+            dailyChallenge = dailyChallengeState,
+            leaderboardEntries = leaderboard,
             selectedTableTheme = savedTheme,
             unlockedThemeExpiresAtEpochMs = unlockedThemes,
             aiLearningProfile = AiLearningProfile.fromJson(p[Keys.AI_LEARNING_PROFILE_JSON]),
@@ -304,6 +360,19 @@ class DakPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun saveAppLanguage(language: AppLanguage) {
+        context.dakDataStore.edit { prefs ->
+            prefs[Keys.APP_LANGUAGE] = language.name
+        }
+    }
+
+    suspend fun saveMusicSettings(enabled: Boolean, volume: Float) {
+        context.dakDataStore.edit { prefs ->
+            prefs[Keys.MUSIC_ENABLED] = enabled
+            prefs[Keys.MUSIC_VOLUME] = volume.coerceIn(0f, 1f)
+        }
+    }
+
     suspend fun saveMatchProgress(scoreX: Int, scoreY: Int, roundsPlayed: Int) {
         context.dakDataStore.edit { prefs ->
             prefs[Keys.SAVED_SCORE_X] = scoreX
@@ -334,21 +403,106 @@ class DakPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun recordMatchResult(won: Boolean, pointsEarned: Int, partnerName: String? = null) {
+    suspend fun recordMatchResult(
+        won: Boolean,
+        pointsEarned: Int,
+        partnerName: String? = null,
+        playerName: String? = null,
+    ) {
         val cleanPartner = partnerName?.trim()?.take(32).orEmpty()
+        val safePoints = pointsEarned.coerceAtLeast(0)
         context.dakDataStore.edit { prefs ->
             val prevPlayed = prefs[Keys.MATCHES_PLAYED] ?: 0
             val prevWon = prefs[Keys.MATCHES_WON] ?: 0
             val prevPts = prefs[Keys.TOTAL_POINTS] ?: 0
+            val prevStreak = prefs[Keys.CURRENT_WIN_STREAK] ?: 0
+            val prevBestStreak = prefs[Keys.BEST_WIN_STREAK] ?: 0
+            val newStreak = if (won) prevStreak + 1 else 0
+            val newBestStreak = maxOf(prevBestStreak, newStreak)
+
             prefs[Keys.MATCHES_PLAYED] = prevPlayed + 1
             if (won) {
                 prefs[Keys.MATCHES_WON] = prevWon + 1
             }
-            prefs[Keys.TOTAL_POINTS] = prevPts + pointsEarned.coerceAtLeast(0)
+            prefs[Keys.CURRENT_WIN_STREAK] = newStreak
+            prefs[Keys.BEST_WIN_STREAK] = newBestStreak
+            prefs[Keys.TOTAL_POINTS] = prevPts + safePoints
+
             if (cleanPartner.isNotEmpty()) {
                 val counts = parsePartnerMatchCountsJson(prefs[Keys.PARTNER_MATCH_COUNTS_JSON]).toMutableMap()
                 counts[cleanPartner] = (counts[cleanPartner] ?: 0) + 1
                 prefs[Keys.PARTNER_MATCH_COUNTS_JSON] = encodePartnerMatchCountsJson(counts)
+            }
+
+            // Update Top 10 Local Leaderboard entry for this player
+            val resolvedName = playerName?.trim()?.take(24)?.ifBlank { null }
+                ?: prefs[Keys.PLAYER_NAME]?.trim()?.take(24)?.ifBlank { null }
+                ?: "Player"
+            val entries = parseLeaderboardJson(prefs[Keys.LEADERBOARD_ENTRIES_JSON]).toMutableList()
+            val idx = entries.indexOfFirst { it.playerName.equals(resolvedName, ignoreCase = true) }
+            val nowMs = System.currentTimeMillis()
+            if (idx >= 0) {
+                val old = entries[idx]
+                val entryStreak = if (won) old.currentWinStreak + 1 else 0
+                entries[idx] = old.copy(
+                    playerName = resolvedName,
+                    wins = old.wins + if (won) 1 else 0,
+                    losses = old.losses + if (won) 0 else 1,
+                    currentWinStreak = entryStreak,
+                    bestWinStreak = maxOf(old.bestWinStreak, entryStreak),
+                    totalPoints = old.totalPoints + safePoints,
+                    lastPlayedEpochMs = nowMs,
+                )
+            } else {
+                entries.add(
+                    LeaderboardEntry(
+                        playerName = resolvedName,
+                        wins = if (won) 1 else 0,
+                        losses = if (won) 0 else 1,
+                        currentWinStreak = if (won) 1 else 0,
+                        bestWinStreak = if (won) 1 else 0,
+                        totalPoints = safePoints,
+                        lastPlayedEpochMs = nowMs,
+                    )
+                )
+            }
+            val topTen = entries
+                .sortedWith(
+                    compareByDescending<LeaderboardEntry> { it.wins }
+                        .thenByDescending { it.winRate }
+                        .thenByDescending { it.bestWinStreak }
+                        .thenByDescending { it.totalPoints }
+                )
+                .take(10)
+            prefs[Keys.LEADERBOARD_ENTRIES_JSON] = encodeLeaderboardJson(topTen)
+        }
+    }
+
+    suspend fun recordDailyChallengeProgress(type: DailyChallengeType, delta: Int = 1) {
+        if (delta <= 0) return
+        val todayKey = currentCalendarDayKey()
+        val todayChallenge = DailyChallengeType.forDayKey(todayKey)
+        if (todayChallenge != type) return
+        val yesterdayKey = previousCalendarDayKey()
+        context.dakDataStore.edit { prefs ->
+            val storedDay = prefs[Keys.DAILY_CHALLENGE_DAY_KEY].orEmpty()
+            val prevProgress = if (storedDay == todayKey) (prefs[Keys.DAILY_CHALLENGE_PROGRESS] ?: 0) else 0
+            val wasAlreadyCompleted = prevProgress >= todayChallenge.targetCount
+            val nextProgress = (prevProgress + delta).coerceAtMost(todayChallenge.targetCount)
+            prefs[Keys.DAILY_CHALLENGE_DAY_KEY] = todayKey
+            prefs[Keys.DAILY_CHALLENGE_PROGRESS] = nextProgress
+
+            if (!wasAlreadyCompleted && nextProgress >= todayChallenge.targetCount) {
+                val lastCompletedDay = prefs[Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY].orEmpty()
+                val prevStreak = prefs[Keys.DAILY_CHALLENGE_STREAK] ?: 0
+                val nextStreak = when (lastCompletedDay) {
+                    todayKey -> prevStreak.coerceAtLeast(1)
+                    yesterdayKey -> prevStreak + 1
+                    else -> 1
+                }
+                prefs[Keys.DAILY_CHALLENGE_STREAK] = nextStreak
+                prefs[Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY] = todayKey
+                prefs[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] = (prefs[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] ?: 0) + 1
             }
         }
     }
@@ -418,5 +572,75 @@ class DakPreferencesRepository(private val context: Context) {
             }
         }
         return obj.toString()
+    }
+
+    private fun currentCalendarDayKey(): String {
+        val cal = Calendar.getInstance()
+        return String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH),
+        )
+    }
+
+    private fun previousCalendarDayKey(): String {
+        val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+        return String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH),
+        )
+    }
+
+    private fun parseLeaderboardJson(raw: String?): List<LeaderboardEntry> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<LeaderboardEntry>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("playerName", "").trim()
+                if (name.isEmpty()) continue
+                list.add(
+                    LeaderboardEntry(
+                        playerName = name,
+                        wins = obj.optInt("wins", 0).coerceAtLeast(0),
+                        losses = obj.optInt("losses", 0).coerceAtLeast(0),
+                        currentWinStreak = obj.optInt("currentWinStreak", 0).coerceAtLeast(0),
+                        bestWinStreak = obj.optInt("bestWinStreak", 0).coerceAtLeast(0),
+                        totalPoints = obj.optInt("totalPoints", 0).coerceAtLeast(0),
+                        lastPlayedEpochMs = obj.optLong("lastPlayedEpochMs", 0L),
+                    )
+                )
+            }
+            list.sortedWith(
+                compareByDescending<LeaderboardEntry> { it.wins }
+                    .thenByDescending { it.winRate }
+                    .thenByDescending { it.bestWinStreak }
+                    .thenByDescending { it.totalPoints }
+            ).take(10)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeLeaderboardJson(entries: List<LeaderboardEntry>): String {
+        val arr = JSONArray()
+        entries.take(10).forEach { e ->
+            arr.put(
+                JSONObject().apply {
+                    put("playerName", e.playerName)
+                    put("wins", e.wins)
+                    put("losses", e.losses)
+                    put("currentWinStreak", e.currentWinStreak)
+                    put("bestWinStreak", e.bestWinStreak)
+                    put("totalPoints", e.totalPoints)
+                    put("lastPlayedEpochMs", e.lastPlayedEpochMs)
+                }
+            )
+        }
+        return arr.toString()
     }
 }

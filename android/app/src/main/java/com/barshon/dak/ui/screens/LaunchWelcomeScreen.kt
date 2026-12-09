@@ -78,6 +78,7 @@ import com.barshon.dak.ui.components.AvatarPortrait
 import com.barshon.dak.ui.components.PlayingCardCanvas
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
+import com.barshon.dak.ui.theme.LocalDakStrings
 import com.barshon.dak.ui.theme.dakPressScale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -181,12 +182,13 @@ fun LaunchWelcomeScreen(
         }
     }
 
-    val timeGreeting = remember {
+    val strings = LocalDakStrings.current
+    val timeGreeting = remember(strings) {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         when (hour) {
-            in 5..11 -> "Good Morning"
-            in 12..16 -> "Good Afternoon"
-            else -> "Good Evening"
+            in 5..11 -> strings.goodMorning
+            in 12..16 -> strings.goodAfternoon
+            else -> strings.goodEvening
         }
     }
 
@@ -405,14 +407,14 @@ fun LaunchWelcomeScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "Ready for a quick hand?",
+                                    text = strings.readyForQuickHand,
                                     color = Color(0xFFE5F2EB),
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 if (savedScore != 0) {
                                     Text(
-                                        text = "Saved Table Score: $savedScore pts",
+                                        text = "${strings.scorePrefix}: $savedScore pts",
                                         color = Color(0xFF9ED0B6),
                                         style = DakTabularStyle,
                                         fontSize = 10.5.sp,
@@ -440,12 +442,12 @@ fun LaunchWelcomeScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Edit,
-                                    contentDescription = "Edit Profile",
+                                    contentDescription = strings.edit,
                                     tint = DakColors.GoldSoft,
                                     modifier = Modifier.size(13.dp),
                                 )
                                 Text(
-                                    text = "Edit",
+                                    text = strings.edit,
                                     color = DakColors.GoldSoft,
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Bold,
@@ -470,7 +472,7 @@ fun LaunchWelcomeScreen(
                                 .dakPressScale(ctaInteraction, enabled = !isSweepingOut, pressedScale = 0.96f),
                         ) {
                             Text(
-                                text = "Pull Up a Chair",
+                                text = strings.pullUpAChair,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Black,
                                 letterSpacing = 0.4.sp,

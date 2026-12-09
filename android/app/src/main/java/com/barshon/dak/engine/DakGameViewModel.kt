@@ -94,6 +94,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private var hasCheckedPendingOnlineSession = false
     private var pausedTurnRemainingMs: Long = 20_000L
     private var hasRecordedCurrentMatchStats: Boolean = false
+    private var lostTrumpTrickInCurrentMatch: Boolean = false
     private var lastClientActionElapsedMs: Long = 0L
     private var resumeCheckInFlight: Boolean = false
 
@@ -378,6 +379,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 sfx.soundEnabled = prefs.soundEnabled
                 sfx.vibrationEnabled = prefs.vibrationEnabled
                 sfx.audioTheme = prefs.audioTheme
+                sfx.updateMusicSettings(prefs.musicEnabled, prefs.musicVolume)
                 aiLearningProfile = prefs.aiLearningProfile
                 _uiState.update { curr ->
                     val realName = prefs.playerName.trim()
@@ -415,10 +417,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         matchTargetScore = prefs.matchTargetScore,
                         soundEnabled = prefs.soundEnabled,
                         vibrationEnabled = prefs.vibrationEnabled,
+                        musicEnabled = prefs.musicEnabled,
+                        musicVolume = prefs.musicVolume,
+                        appLanguage = prefs.appLanguage,
                         audioTheme = prefs.audioTheme,
                         hasSavedOfflineMatch = prefs.hasSavedOfflineMatch,
                         matchesPlayed = prefs.matchesPlayed,
                         matchesWon = prefs.matchesWon,
+                        currentWinStreak = prefs.currentWinStreak,
+                        bestWinStreak = prefs.bestWinStreak,
+                        dailyChallenge = prefs.dailyChallenge,
+                        leaderboardEntries = prefs.leaderboardEntries,
                         totalPoints = prefs.totalPoints,
                         careerRoundsCompleted = prefs.careerRoundsCompleted,
                         careerTricksWon = prefs.careerTricksWon,
@@ -482,6 +491,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * (`status == "PLAYING"`), automatically bypasses Lobby/Home and jumps straight onto the live Game Table!
      */
     fun onAppResumed() {
+        sfx.resumeMusic()
         val curr = _uiState.value
         if (curr.localPlayerName.isBlank() || curr.phase != GamePhase.TITLE || resumeCheckInFlight) return
 
@@ -678,6 +688,44 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             prefsRepo.saveAudioTheme(theme)
         }
+    }
+
+    fun updateAppLanguage(language: AppLanguage) {
+        sfx.hapticClick()
+        _uiState.update { it.copy(appLanguage = language) }
+        viewModelScope.launch {
+            prefsRepo.saveAppLanguage(language)
+        }
+    }
+
+    fun updateMusicSettings(enabled: Boolean, volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        sfx.updateMusicSettings(enabled, clamped)
+        _uiState.update { it.copy(musicEnabled = enabled, musicVolume = clamped) }
+        viewModelScope.launch {
+            prefsRepo.saveMusicSettings(enabled, clamped)
+        }
+    }
+
+    fun handleInviteDeepLink(rawCode: String) {
+        val digits = rawCode.filter { it.isDigit() }.take(4)
+        if (digits.length != 4) return
+        _uiState.update { curr ->
+            curr.copy(
+                pendingInviteRoomCode = digits,
+                privateRoom = curr.privateRoom.copy(
+                    channel = PrivateChannel.ONLINE_ROOM,
+                    isHost = false,
+                    joinCodeInput = digits,
+                    errorMessage = null,
+                    statusMessage = "Invite link loaded — tap Join Room to enter #$digits",
+                ),
+            )
+        }
+    }
+
+    fun consumePendingInviteRoomCode() {
+        _uiState.update { it.copy(pendingInviteRoomCode = null) }
     }
 
     fun updateSettings(
@@ -1631,6 +1679,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             hostMoveSeq.set(0L)
             hostClockOffsetMs = 0L
             hasRecordedCurrentMatchStats = false
+            lostTrumpTrickInCurrentMatch = false
             _uiState.update { curr ->
                 val hostName = curr.localPlayerName.trim()
                 val room = curr.privateRoom
@@ -2513,6 +2562,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 humanObserver.resetForNewRound()
                 if (merged.roundNumber == 1) {
                     hasRecordedCurrentMatchStats = false
+                    lostTrumpTrickInCurrentMatch = false
                     if (merged.privateRoom.channel == PrivateChannel.ONLINE_ROOM && merged.privateRoom.roomCode.length == 4) {
                         prefsRepo.saveActiveOnlineSessionSync(
                             roomCode = merged.privateRoom.roomCode,
@@ -2612,6 +2662,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     tricksWonByMyTeam = myTeamTricks,
                     partnerName = resolvePartnerDisplayName(merged),
                 )
+                if (lastHist != null) {
+                    val callingDelta = if (lastHist.callingTeam == TeamId.X) lastHist.deltaX else lastHist.deltaY
+                    if (lastHist.callingTeam == localSeat.team && lastHist.bid >= 9 && callingDelta > 0) {
+                        prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_BID_9_PLUS, 1)
+                    }
+                }
+                if (myTeamTricks >= 8) {
+                    prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_EIGHT_TRICKS_ROUND, 1)
+                }
             }
             if (merged.phase == GamePhase.MATCH_OVER && prevSnapshot.phase != GamePhase.MATCH_OVER) {
                 val won = merged.matchWinnerTeam == localSeat.team
@@ -2700,6 +2759,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 humanObserver.resetForNewRound()
                 if (!move.keepHistory) {
                     hasRecordedCurrentMatchStats = false
+                    lostTrumpTrickInCurrentMatch = false
                 }
                 val roomCode = _uiState.value.privateRoom.roomCode
                 if (move.round == 1 && _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM && roomCode.length == 4) {
@@ -3142,6 +3202,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             winnerSeat = winnerPlay.seat,
                             winningTeam = winningTeam,
                         )
+                        val revealedTrumpSuit = snap.trump.suit
+                        if (snap.trump.isRevealed &&
+                            revealedTrumpSuit != null &&
+                            winningTeam != snap.localSeat.team &&
+                            nextPlays.any { it.card.suit == revealedTrumpSuit }
+                        ) {
+                            lostTrumpTrickInCurrentMatch = true
+                        }
                         if (snap.trickNumber < 13) {
                             val nextTrick = snap.trickNumber + 1
                             val nextTurn = if (nextTrick == 13 && !snap.trump.isRevealed) null else winnerPlay.seat
@@ -3617,6 +3685,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 humanObserver.resetForNewRound()
                 if (!action.keepHistory) {
                     hasRecordedCurrentMatchStats = false
+                    lostTrumpTrickInCurrentMatch = false
                 }
                 val roomCode = currUi.privateRoom.roomCode
                 if (started.roundNumber == 1 && currUi.privateRoom.channel == PrivateChannel.ONLINE_ROOM && roomCode.length == 4) {
@@ -4434,21 +4503,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun addDemoPrivatePeer() {
-        sfx.haptic(12)
-        val samplePeers = listOf("Rafi", "Sakib", "Tanha", "Nafis")
-        updatePrivateRoom { room ->
-            val neededSeats = SeatId.entries.filter { it != room.localSeat && it !in room.botSeats }
-            val nextEmpty = neededSeats.firstOrNull { it !in room.joinedSeats } ?: return@updatePrivateRoom room
-            val used = room.joinedSeats.values.toSet()
-            val peerName = samplePeers.firstOrNull { it !in used } ?: "Friend"
-            room.copy(
-                joinedSeats = room.joinedSeats + (nextEmpty to peerName),
-                peerPresence = room.peerPresence + (nextEmpty to true),
-            )
-        }
-    }
-
     fun onHomeOfflineClicked() {
         sfx.haptic(12)
         if (_uiState.value.hasSavedOfflineMatch) {
@@ -4593,6 +4647,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onAppBackgrounded() {
+        sfx.pauseMusic()
         val curr = _uiState.value
         if (curr.matchMode == MatchMode.OFFLINE && curr.phase != GamePhase.TITLE && curr.phase != GamePhase.MATCH_OVER) {
             autoSaveOfflineMatchAsync()
@@ -4712,6 +4767,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         sfx.hapticTurnOrReveal()
         cancelActiveJobs()
         hasRecordedCurrentMatchStats = false
+        lostTrumpTrickInCurrentMatch = false
         val curr = _uiState.value
         if (curr.matchMode == MatchMode.OFFLINE) {
             viewModelScope.launch {
@@ -4760,6 +4816,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         sfx.haptic(16)
         cancelActiveJobs()
         hasRecordedCurrentMatchStats = false
+        lostTrumpTrickInCurrentMatch = false
         viewModelScope.launch {
             prefsRepo.resetMatchProgress()
             prefsRepo.clearOfflineMatch()
@@ -4798,6 +4855,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         hostMoveSeq.set(0L)
         hostClockOffsetMs = 0L
         hasRecordedCurrentMatchStats = false
+        lostTrumpTrickInCurrentMatch = false
         if (_uiState.value.matchMode == MatchMode.PRIVATE) {
             disconnectPrivateRoom(keepInputs = false)
         }
@@ -4858,6 +4916,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (!keepHistory) {
             previousRoundHands = emptyMap()
             hasRecordedCurrentMatchStats = false
+            lostTrumpTrickInCurrentMatch = false
             val analyticsMode = when (mode) {
                 MatchMode.OFFLINE -> "offline"
                 MatchMode.PRIVATE -> if (_uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM) {
@@ -5682,6 +5741,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     winnerSeat = winnerSeat,
                     winningTeam = winningTeam,
                 )
+                val revealedTrumpSuit = snapshot.trump.suit
+                if (snapshot.trump.isRevealed &&
+                    revealedTrumpSuit != null &&
+                    winningTeam != snapshot.localSeat.team &&
+                    nextPlays.any { it.card.suit == revealedTrumpSuit }
+                ) {
+                    lostTrumpTrickInCurrentMatch = true
+                }
 
                 val collectRes = DakPureEngine.reduce(_pureState.value, EngineAction.CollectTrick)
                 if (collectRes is EngineResult.Success) {
@@ -5838,6 +5905,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 tricksWonByMyTeam = myTeamTricks,
                 partnerName = partnerDisplayName,
             )
+            if (snap.localSeat.team == callingTeam && bid >= 9 && result.callingTricks >= bid) {
+                prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_BID_9_PLUS, 1)
+            }
+            if (myTeamTricks >= 8) {
+                prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_EIGHT_TRICKS_ROUND, 1)
+            }
         }
 
         _uiState.update { prev ->
@@ -5938,12 +6011,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (hasRecordedCurrentMatchStats) return
         hasRecordedCurrentMatchStats = true
         val resolvedPartner = partnerName?.takeIf { it.isNotBlank() } ?: resolvePartnerDisplayName()
+        val resolvedPlayer = _uiState.value.localPlayerName.trim().ifBlank { "Player" }
+        val cleanTrumpVictory = didWin && !lostTrumpTrickInCurrentMatch
         viewModelScope.launch {
             prefsRepo.recordMatchResult(
                 won = didWin,
                 pointsEarned = pointsEarned,
                 partnerName = resolvedPartner,
+                playerName = resolvedPlayer,
             )
+            if (didWin) {
+                prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_TWO_MATCHES, 1)
+                if (cleanTrumpVictory) {
+                    prefsRepo.recordDailyChallengeProgress(DailyChallengeType.CLEAN_TRUMP_MATCH, 1)
+                }
+            }
         }
     }
 
@@ -6175,6 +6257,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        sfx.release()
         cancelActiveJobs()
         hostWatchdogJob?.cancel()
         onlineRoomManager.disconnect()
