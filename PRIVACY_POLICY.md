@@ -14,7 +14,8 @@ LOGICTECH STUDIO ("we", "our", or "us") built the **DAK** app as a Free/Ad-suppo
 To provide an engaging 2v2 card game experience (supporting Solo vs AI, Online Rooms, and Offline Bluetooth), we collect and process the following limited data:
 
 * **Player Nickname & Optional Custom Avatar:** When you create a profile or join an online room, you provide a local nickname (up to 32 characters) and optionally upload or select a custom avatar photo. This data is stored locally on your device via Android DataStore and shared temporarily with other players in your active multiplayer room via Firebase Realtime Database or Bluetooth Nearby to display seat names and avatars. This data is automatically cleared or reset when matches conclude or rooms are dismissed.
-* **Firebase Realtime Database & Analytics:** We use Google Firebase (Realtime Database and Analytics) to coordinate real-time 2v2 room synchronization (4-digit room codes), track active match events (e.g., match start/completion), and collect anonymized diagnostic and crash reports to improve stability.
+* **Firebase Realtime Database:** We use Firebase Realtime Database to coordinate online 2v2 rooms, including room state and temporary player nicknames and avatars.
+* **Firebase Cloud Messaging (FCM):** We use FCM to deliver app notifications.
 * **Google AdMob & Remote Ads:** The app integrates the Google Mobile Ads SDK to display banner and interstitial ads. AdMob may collect and use device identifiers (such as the Advertising ID) and IP address to serve contextually relevant or non-personalized advertisements in accordance with Google Play Developer Policies.
 * **Bluetooth & Nearby Connections Permissions:** For offline peer-to-peer multiplayer mode, the app requests Bluetooth and Nearby device permissions. These are used strictly for local device-to-device communication with zero GPS or location tracking.
 * **Screen Security (`FLAG_SECURE`):** The app enforces screen capture prevention during online matches to ensure fair play and protect room privacy.
@@ -22,7 +23,7 @@ To provide an engaging 2v2 card game experience (supporting Solo vs AI, Online R
 ---
 
 ### 2. Log Data & Diagnostics
-In the event of an error or crash in the app, we collect diagnostic data and error logs through Google Firebase Crashlytics and Analytics. This data may include your device's Internet Protocol ("IP") address, device name, operating system version, configuration of the app when utilizing our Service, the time and date of your use, and other statistics.
+We do not collect crash reports, diagnostic data, or app interaction analytics.
 
 ---
 
@@ -48,7 +49,7 @@ DAK is rated for users aged 13 and older (Teen / PEGI 3+ family-friendly card ga
 ---
 
 ### 6. Data Retention and Deletion Request
-You can clear your local profile data, game stats, and session preferences at any time by clearing app storage in your Android device settings. For online room sessions, all room data and player profiles are ephemeral and automatically expire or get deleted when the room is dismissed. To request deletion of any associated analytics or account data, contact us at `mailp6962@gmail.com`.
+You can clear your local profile data, game stats, and session preferences at any time by clearing app storage in your Android device settings. For online room sessions, all room data and player profiles are ephemeral and automatically expire or get deleted when the room is dismissed. To request deletion of online room data, contact us at `mailp6962@gmail.com`.
 
 ---
 

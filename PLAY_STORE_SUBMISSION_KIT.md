@@ -8,7 +8,7 @@ This document contains a complete, verified Google Play Console submission kit f
 
 * **App Name:** DAK: 2v2 Card Game (29 characters — within the 30-character limit)
 * **Package Name (`applicationId`):** `com.barshon.dak`
-* **Version Code:** `10`
+* **Version Code:** `17`
 * **Version Name:** `1.0.0`
 * **App Type:** Game
 * **Category:** Card
@@ -39,7 +39,7 @@ KEY FEATURES:
 ♠ OFFLINE GRANDMASTER AI: Play anytime without internet against an expert 2v2 partnership AI featuring exact expected-trick bidding (7–13), advanced card-counting, and smart hidden trump selection.
 ♣ ONLINE 4-PLAYER ROOMS: Create or join private 4-digit rooms powered by low-latency Firebase Realtime Database. Enjoy seamless seat swapping, 1-tap team shuffling, and 45s automatic host/client reconnection!
 ♦ OFFLINE BLUETOOTH / NEARBY: Connect instantly with nearby friends using Google Nearby Connections (P2P Star) for zero-lag local 2v2 multiplayer without cellular data.
-♥ FAIR-DEAL VALIDATOR (NO DEAD HANDS): Uses a deep 7-pass Fisher-Yates and riffle shuffle with a fair-deal validator that guarantees every player receives at least one Honor card (J, Q, K, A) and a playable hand every round.
+♥ FAIR TRUMP DISTRIBUTION: After trump selection, a symmetric guard checks the remaining 32 cards to keep the bidder's full hand at 3–6 trumps and prevent any non-bidding player from receiving 6 or more trumps.
 ♠ UNIFIED SHOW-TRUMP RULE: When void in the lead suit, any player can tap Show Trump to reveal the hidden trump card and play any trump suit card to turn the tide.
 ♣ CUSTOM PROFILES & PHOTO PICKER: Set your custom username and upload your photo from the gallery.
 ♦ QUICK CHAT & REACTIONS: Send instant tactical emoji reactions during online and Bluetooth matches.
@@ -97,8 +97,8 @@ To host your privacy policy for free and obtain the required public URL:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Name** (Nickname) | Yes | Yes (in-room) | Yes (HTTPS/WSS) | Yes | App functionality (Multiplayer 2v2 display) |
 | **Photos / Avatars** | Yes | Yes (in-room) | Yes (HTTPS/WSS) | Yes | App functionality (Player profile customization) |
-| **App Interactions** | Yes | No | Yes | No | Analytics (Match start/completion stats) |
-| **Crash Logs & Diagnostics** | Yes | No | Yes | No | Analytics & Performance (Crashlytics bug fixing) |
+| **App Interactions** | Yes | No | N/A | No | App functionality (local match stats) |
+| **Crash Logs & Diagnostics** | No | No | N/A | N/A | Not collected |
 | **Device or Other IDs** | Yes | Yes (AdMob) | Yes | No | Advertising & Marketing (Google AdMob SDK) |
 
 ---
@@ -118,7 +118,7 @@ The repository includes all required Google Play graphic assets in the `store-as
 
 ### B. Pre-Launch Verification Checklist
 - [x] App namespace and applicationId set to `com.barshon.dak`.
-- [x] `versionCode` bumped to `10` (`versionName = "1.0.0"`).
+- [x] `versionCode` bumped to `17` (`versionName = "1.0.0"`).
 - [x] `remote-ads.json` verified with `"admobEnabled": false` to prevent serving test/live ads during Play Console review.
 - [x] Android Manifest configured with `android:appCategory="game"` and `android:isGame="true"`.
 - [x] Privacy Policy created (`PRIVACY_POLICY.md`).

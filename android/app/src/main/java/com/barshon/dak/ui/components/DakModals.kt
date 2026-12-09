@@ -4388,7 +4388,7 @@ fun TargetScoreSelector(
     val sanitizedSelected = selectedTarget.coerceIn(15, 500)
     var customMode by remember { mutableStateOf(sanitizedSelected !in presets) }
     var customValue by remember {
-        mutableIntStateOf(if (sanitizedSelected !in presets) sanitizedSelected else 75)
+        mutableIntStateOf(if (sanitizedSelected !in presets) sanitizedSelected else 50)
     }
     var customInputText by remember {
         mutableStateOf(customValue.toString())
@@ -4512,7 +4512,7 @@ fun TargetScoreSelector(
                         val digits = raw.filter { it.isDigit() }.take(3)
                         customInputText = digits
                         val parsed = digits.toIntOrNull()
-                        if (parsed != null && parsed in 15..500) {
+                        if (parsed != null && parsed in 15..500 && parsed % 5 == 0) {
                             customValue = parsed
                             onTargetChanged(parsed)
                         }
@@ -4521,7 +4521,7 @@ fun TargetScoreSelector(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     placeholder = {
                         Text(
-                            text = "75",
+                            text = "50",
                             color = Color.White.copy(alpha = 0.4f),
                             fontSize = 12.sp,
                         )
