@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -180,12 +181,13 @@ fun GameTableScreen(
     // Live 2-second floating bid/pass bubbles next to each player's avatar (works across Offline, Online & Bluetooth)
     val visibleBidBubbles = remember(state.roundNumber) { mutableStateMapOf<SeatId, BidEntry>() }
     val shownBidKeys = remember(state.roundNumber) { mutableSetOf<String>() }
+    val bidExpiryScope = rememberCoroutineScope()
     LaunchedEffect(state.roundNumber, state.bids) {
         state.bids.forEach { (seat, entry) ->
             val bidKey = "${state.roundNumber}-${seat.name}-${entry.action.name}-${entry.amount}-${entry.isAutoSeven}"
             if (shownBidKeys.add(bidKey)) {
                 visibleBidBubbles[seat] = entry
-                launch {
+                bidExpiryScope.launch {
                     delay(2_000L)
                     if (visibleBidBubbles[seat] == entry) {
                         visibleBidBubbles.remove(seat)

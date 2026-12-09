@@ -10,7 +10,9 @@ sealed class EngineAction {
         val seed: Long,
         val dealerSeat: Int,
         val roundNumber: Int = 1,
-        val targetScore: Int = 50,
+        // 0 = keep the current target score (see DakPureEngine.reduceStartRound).
+        // Any positive value is snapped to the nearest multiple of 5 there.
+        val targetScore: Int = 0,
         val initialTeamScores: Pair<Int, Int>? = null,
         val keepHistory: Boolean = true,
     ) : EngineAction()

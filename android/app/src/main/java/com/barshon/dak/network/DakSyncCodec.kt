@@ -1497,7 +1497,7 @@ object DakSyncCodec {
             put("t", "SR")
             put("sd", action.seed)
             put("d", action.dealerSeat)
-            put("ts", action.targetScore.coerceIn(15, 500))
+            if (action.targetScore > 0) put("ts", action.targetScore.coerceIn(15, 500))
             if (action.roundNumber != 1) put("r", action.roundNumber)
             if (!action.keepHistory) put("kh", false)
             if (seq > 0L) put("seq", seq)
@@ -1560,7 +1560,7 @@ object DakSyncCodec {
                 seed = obj.getLong("sd"),
                 dealerSeat = obj.optInt("d", 0),
                 roundNumber = obj.optInt("r", 1),
-                targetScore = obj.optInt("ts", 50).let { if (it > 0) it.coerceIn(15, 500) else 50 },
+                targetScore = obj.optInt("ts", 0).let { if (it > 0) it.coerceIn(15, 500) else 0 },
                 keepHistory = obj.optBoolean("kh", obj.optInt("r", 1) > 1),
             )
             "BID" -> EngineAction.PlaceBid(

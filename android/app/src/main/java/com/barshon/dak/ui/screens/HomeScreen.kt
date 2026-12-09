@@ -119,6 +119,7 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onOpenTableThemes: () -> Unit = {},
     onOpenLeaderboard: () -> Unit = {},
+    onOpenDailyChallenge: () -> Unit = {},
     onOpenHowToPlay: () -> Unit = {},
     onSelectPrivate: () -> Unit,
     onSelectOffline: () -> Unit,
@@ -129,6 +130,7 @@ fun HomeScreen(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { _ ->
+        hasRequestedNotificationPermission = true
         DakMessagingService.subscribeToAllPlayersTopic(context)
     }
 
@@ -140,11 +142,10 @@ fun HomeScreen(
                 Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
             if (!isGranted) {
-                hasRequestedNotificationPermission = true
                 delay(650L)
                 runCatching {
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
+                }.onSuccess { hasRequestedNotificationPermission = true }
             }
         }
     }
@@ -576,7 +577,7 @@ fun HomeScreen(
                 DailyChallengeHomeCard(
                     dailyChallenge = dailyChallenge,
                     maxWidthDp = (cardWidth * 2f + themeCardWidth + 28.dp),
-                    onClick = onOpenLeaderboard,
+                    onClick = onOpenDailyChallenge,
                 )
             }
 

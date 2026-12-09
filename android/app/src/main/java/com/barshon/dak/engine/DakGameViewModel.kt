@@ -601,7 +601,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         removeCustomPhoto: Boolean = false,
     ) {
         val cleanName = name.trim().take(32)
-        if (cleanName.isEmpty()) return
+        if (cleanName.isEmpty() || cleanName.equals("You", ignoreCase = true)) return
         sfx.haptic(12)
         viewModelScope.launch {
             val app = getApplication<Application>()
@@ -720,8 +720,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun handleInviteDeepLink(rawCode: String) {
-        val digits = rawCode.filter { it.isDigit() }.take(4)
-        if (digits.length != 4) return
+        val digits = rawCode.trim()
+        if (digits.length != 4 || !digits.all { it.isDigit() }) return
         _uiState.update { curr ->
             curr.copy(
                 pendingInviteRoomCode = digits,
@@ -2122,6 +2122,37 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     fun cancelLeaveMatch() {
         _uiState.update { it.copy(leaveMatchConfirmOpen = false) }
+    }
+
+    /**
+     * Dismisses the topmost ViewModel-owned overlay, if any.
+     * Returns true if Back was consumed by a dismissal.
+     */
+    fun dismissTopViewModelOverlay(): Boolean {
+        val curr = _uiState.value
+        return when {
+            curr.leaveMatchConfirmOpen -> {
+                cancelLeaveMatch()
+                true
+            }
+            curr.offlinePauseMenuOpen -> {
+                resumeOfflineMatch()
+                true
+            }
+            curr.offlineResumePromptOpen -> {
+                dismissOfflineResumePrompt()
+                true
+            }
+            curr.rejoinPromptSession != null -> {
+                dismissSavedOnlineSessionPrompt()
+                true
+            }
+            curr.dismissedMatchReason != null -> {
+                clearDismissedMatchReason()
+                true
+            }
+            else -> false
+        }
     }
 
     fun confirmLeaveMatch() {
@@ -3595,7 +3626,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             },
             tricksWon = (ui.roundTricksWon[TeamId.X] ?: 0) to (ui.roundTricksWon[TeamId.Y] ?: 0),
             teamScores = (ui.cumulativePoints[TeamId.X] ?: 0) to (ui.cumulativePoints[TeamId.Y] ?: 0),
-            targetScore = ui.matchTargetScore,
+            targetScore = normalizeMatchTargetScore(ui.matchTargetScore),
             winnerTeam = ui.matchWinnerTeam?.let { if (it == TeamId.X) 0 else 1 },
             roundSeed = prevPure.roundSeed,
             deckQueue = deck.toList(),
@@ -3692,7 +3723,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 TeamId.X to pure.teamScores.first,
                 TeamId.Y to pure.teamScores.second,
             ),
-            matchTargetScore = pure.targetScore.coerceIn(15, 500),
+            matchTargetScore = normalizeMatchTargetScore(pure.targetScore),
             matchWinnerTeam = pure.winnerTeam?.let { if (it == 0) TeamId.X else TeamId.Y },
         )
     }
@@ -3710,9 +3741,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             is EngineAction.StartRound -> {
                 clientAnimJob?.cancel()
                 val resolvedTarget = if (action.targetScore > 0) {
-                    action.targetScore.coerceIn(15, 500)
+                    normalizeMatchTargetScore(action.targetScore)
                 } else {
-                    currUi.matchTargetScore.coerceIn(15, 500)
+                    normalizeMatchTargetScore(currUi.matchTargetScore)
                 }
                 val startWithScores = action.copy(
                     targetScore = resolvedTarget,
@@ -4798,7 +4829,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun startNextRound() {
-        if (isRemoteClient()) return
+        if (isRemoteClient() || _uiState.value.phase != GamePhase.ROUND_SUMMARY) return
         sfx.haptic(14)
         val curr = _uiState.value
         startRound(
@@ -4812,6 +4843,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun rematchCurrentMatch() {
+        if (_uiState.value.phase != GamePhase.MATCH_OVER) return
         if (isRemoteClient()) {
             requestRematch()
             return
@@ -5034,7 +5066,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         } else {
             0 to 0
         }
-        val resolvedTarget = currSnap.matchTargetScore.coerceIn(15, 500)
+        val resolvedTarget = normalizeMatchTargetScore(currSnap.matchTargetScore)
         val startAction = EngineAction.StartRound(
             seed = chosenSeed,
             dealerSeat = dealerSeat.seatIndex,
