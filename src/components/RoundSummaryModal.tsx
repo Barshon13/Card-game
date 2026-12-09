@@ -1,6 +1,6 @@
 import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowRight, Crown, X } from 'lucide-react';
+import { ArrowRight, Crown, RotateCcw, X } from 'lucide-react';
 import { SUIT_INFO } from '../engine/deck';
 import { useLanguage } from '../engine/i18n';
 import { MatchTargetScore } from '../engine/profileStorage';
@@ -18,8 +18,12 @@ interface RoundSummaryModalProps {
   roundHistory: RoundHistoryEntry[];
   /** True when opened mid-game from top-right white Notepad icon or menu */
   historyOnlyMode?: boolean;
+  /** True only when the match ended with a clear winner (phase 'MATCH_END'). A tie at/above target is NOT match-over. */
+  isMatchOver?: boolean;
   onNextRound: () => void;
   onResetMatch?: () => void;
+  onNewMatch?: () => void;
+  onRematch?: () => void;
   onClose?: () => void;
 }
 
@@ -34,7 +38,10 @@ export const RoundSummaryModal: React.FC<RoundSummaryModalProps> = ({
   cumulativePoints,
   roundHistory,
   historyOnlyMode = false,
+  isMatchOver = false,
   onNextRound,
+  onNewMatch,
+  onRematch,
   onClose,
 }) => {
   const { localizeDefaultName } = useLanguage();
@@ -242,8 +249,8 @@ export const RoundSummaryModal: React.FC<RoundSummaryModalProps> = ({
                 </div>
               </div>
 
-              {/* Minimal Bottom Footer: ONLY centered golden "Next Round →" when a round ends */}
-              {!historyOnlyMode && (
+              {/* Bottom Footer: "Next Round" after a normal round; "New Match" + "Rematch" when the match has ended — never "Next Round" then. */}
+              {!historyOnlyMode && !isMatchOver && (
                 <div className="relative z-10 shrink-0 px-4 py-2 border-t border-[#60A5FA]/25 bg-[#081A45]/95 flex items-center justify-center">
                   <button
                     type="button"
@@ -252,6 +259,25 @@ export const RoundSummaryModal: React.FC<RoundSummaryModalProps> = ({
                   >
                     <span>Next Round</span>
                     <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+              {!historyOnlyMode && isMatchOver && (
+                <div className="relative z-10 shrink-0 px-4 py-2 border-t border-[#60A5FA]/25 bg-[#081A45]/95 flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onNewMatch}
+                    className="h-8 sm:h-9 px-5 rounded-lg text-xs sm:text-sm font-extrabold text-white bg-white/10 border border-white/25 inline-flex items-center gap-1.5 cursor-pointer hover:bg-white/20 active:scale-[0.98] transition-all whitespace-nowrap"
+                  >
+                    <span>New Match</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onRematch}
+                    className="dak-gold-button h-8 sm:h-9 px-6 rounded-lg text-xs sm:text-sm font-extrabold text-[#251503] inline-flex items-center gap-1.5 cursor-pointer hover:brightness-105 active:scale-[0.98] transition-all whitespace-nowrap shadow-lg"
+                  >
+                    <span>Rematch</span>
+                    <RotateCcw className="w-3.5 h-3.5" />
                   </button>
                 </div>
               )}

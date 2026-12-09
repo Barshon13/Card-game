@@ -781,6 +781,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
 
+              <div className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-[#0A3120] border border-white/10">
+                <div className="flex items-center gap-2.5">
+                  <Globe className="w-4.5 h-4.5 text-[#F6D365]" />
+                  <span className="font-semibold text-[#F0F7F3]">
+                    {t('ভাষা (Language)', 'Language')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSettings({ ...settings, language: 'bn' })}
+                    aria-pressed={settings.language === 'bn'}
+                    className={`h-7 px-3 rounded-full text-xs font-extrabold transition-colors cursor-pointer ${
+                      settings.language === 'bn'
+                        ? 'dak-gold-button text-[#251403]'
+                        : 'bg-[#051B11] text-[#C6DFD2] border border-white/10 hover:bg-[#0D2E1F]'
+                    }`}
+                  >
+                    বাংলা
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSettings({ ...settings, language: 'en' })}
+                    aria-pressed={settings.language === 'en'}
+                    className={`h-7 px-3 rounded-full text-xs font-extrabold transition-colors cursor-pointer ${
+                      settings.language === 'en'
+                        ? 'dak-gold-button text-[#251403]'
+                        : 'bg-[#051B11] text-[#C6DFD2] border border-white/10 hover:bg-[#0D2E1F]'
+                    }`}
+                  >
+                    English
+                  </button>
+                </div>
+              </div>
+
               <div className="px-3 py-2.5 rounded-xl bg-[#0A3120] border border-white/10 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="block text-xs font-semibold text-[#A8CCB9]">

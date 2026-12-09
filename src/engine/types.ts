@@ -54,7 +54,8 @@ export type GamePhase =
   | 'DEALING_WAVE_3' // Phase 4b: Final 4 cards each (total 13 per player)
   | 'TRICK_PLAY' // Tricks 1..13 active play
   | 'TRICK_RESOLVING' // 600ms hold + collapse & sweep of completed 4-card trick
-  | 'ROUND_SUMMARY'; // End of 13 tricks — Bid-vs-5 scoring & history modal
+  | 'ROUND_SUMMARY' // End of 13 tricks — Bid-vs-5 scoring & history modal
+  | 'MATCH_END'; // Target reached with a clear winner — winner screen, no Next Round
 
 export type TrumpRevealStage = 'none' | 'hidden' | 'flipping' | 'gliding_back' | 'returned';
 

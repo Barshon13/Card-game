@@ -504,6 +504,7 @@ export function useDakGame(
 
   const startNextRound = useCallback(() => {
     const curr = stateRef.current;
+    if (curr.phase === 'MATCH_END') return;
     const nextDealer = getNextClockwiseSeat(curr.dealerSeat);
     const nextRound = curr.roundNumber + 1;
     beginRoundDeal(nextDealer, nextRound, true);
@@ -522,6 +523,10 @@ export function useDakGame(
         };
         if (prev.matchMode === 'PRIVATE') {
           networkManager.leaveRoom();
+          return createInitialState(nextIdentity);
+        }
+        if (prev.phase === 'MATCH_END') {
+          // Finished match: start clean on the lobby, do not carry its totals/history.
           return createInitialState(nextIdentity);
         }
         return {
@@ -1174,23 +1179,30 @@ export function useDakGame(
 
           const nextHistory = [...snapshot.roundHistory, historyEntry];
 
+          const activeMatchTarget = sanitizeMatchTargetScore(matchTargetScoreRef.current);
+          const isMatchOver =
+            (nextCumulative.X >= activeMatchTarget || nextCumulative.Y >= activeMatchTarget) &&
+            nextCumulative.X !== nextCumulative.Y;
+
           if (snapshot.matchMode === 'OFFLINE') {
-            savePersistedMatch({
-              cumulativePoints: nextCumulative,
-              roundHistory: nextHistory,
-              nextRoundNumber: snapshot.roundNumber + 1,
-              nextDealerSeat: getNextClockwiseSeat(snapshot.dealerSeat),
-            });
+            if (isMatchOver) {
+              // Finished match must not resume: drop the saved mid-match state.
+              clearPersistedMatch();
+            } else {
+              savePersistedMatch({
+                cumulativePoints: nextCumulative,
+                roundHistory: nextHistory,
+                nextRoundNumber: snapshot.roundNumber + 1,
+                nextDealerSeat: getNextClockwiseSeat(snapshot.dealerSeat),
+              });
+            }
           }
 
-          const activeMatchTarget = sanitizeMatchTargetScore(matchTargetScoreRef.current);
-          const isMatchTargetReached =
-            nextCumulative.X >= activeMatchTarget || nextCumulative.Y >= activeMatchTarget;
           recordCareerRoundAndMatchStats({
             tricksWonByMyTeam: updatedTricksWon.X,
             partnerName: snapshot.playerNames.north || 'AI Partner (Bot)',
             pointsDelta: scoreResult.teamXDelta,
-            isMatchCompleted: isMatchTargetReached && nextCumulative.X !== nextCumulative.Y,
+            isMatchCompleted: isMatchOver,
             didWinMatch: nextCumulative.X > nextCumulative.Y,
           });
 
@@ -1202,7 +1214,7 @@ export function useDakGame(
 
           setState((prev) => ({
             ...prev,
-            phase: 'ROUND_SUMMARY',
+            phase: isMatchOver ? 'MATCH_END' : 'ROUND_SUMMARY',
             cumulativePoints: nextCumulative,
             lastRoundScore: scoreResult,
             roundHistory: nextHistory,

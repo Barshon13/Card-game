@@ -443,6 +443,7 @@ function AppStage({
             {/* Minimal Top HUD Strip: Back (<) on Top-Left & Settings (⚙) on Top-Right */}
             <TopHud
               onBack={handleReturnToTitle}
+              onOpenMenu={() => setMenuOpen(true)}
               onOpenSettings={() => setSettingsOpen(true)}
             />
 
@@ -763,7 +764,7 @@ function AppStage({
 
       {/* Round Summary Modal (End of 13 Tricks) */}
       <RoundSummaryModal
-        open={state.phase === 'ROUND_SUMMARY'}
+        open={state.phase === 'ROUND_SUMMARY' || state.phase === 'MATCH_END'}
         roundNumber={state.roundNumber}
         dealerSeat={state.dealerSeat}
         playerNames={state.playerNames}
@@ -772,13 +773,16 @@ function AppStage({
         scoreResult={state.lastRoundScore}
         cumulativePoints={state.cumulativePoints}
         roundHistory={state.roundHistory}
+        isMatchOver={state.phase === 'MATCH_END'}
         onNextRound={startNextRound}
         onResetMatch={() => resetMatch('south')}
+        onNewMatch={handleReturnToTitle}
+        onRematch={() => resetMatch('south')}
       />
 
       {/* Royal-Blue Scoreboard & History Inspection Modal */}
       <RoundSummaryModal
-        open={historyOpen && state.phase !== 'ROUND_SUMMARY'}
+        open={historyOpen && state.phase !== 'ROUND_SUMMARY' && state.phase !== 'MATCH_END'}
         roundNumber={state.roundNumber}
         dealerSeat={state.dealerSeat}
         playerNames={state.playerNames}

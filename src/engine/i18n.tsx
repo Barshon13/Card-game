@@ -12,6 +12,13 @@ const SUIT_NAME_EN: Record<Suit, string> = {
   diamonds: 'Diamonds',
 };
 
+const SUIT_NAME_BN: Record<Suit, string> = {
+  spades: 'ইস্কাপন',
+  hearts: 'হরতন',
+  clubs: 'চিড়িতন',
+  diamonds: 'রুইতন',
+};
+
 const DEFAULT_NAME_EN_MAP: Record<string, string> = {
   'আপনি': 'You',
   'পার্টনার (বট)': 'Partner',
@@ -279,26 +286,29 @@ export const LanguageProvider: React.FC<{
   language: AppLanguage;
   onChangeLanguage: (next: AppLanguage) => void;
   children: React.ReactNode;
-}> = ({ onChangeLanguage, children }) => {
+}> = ({ language, onChangeLanguage, children }) => {
   const value = useMemo<LanguageContextValue>(() => {
+    const isBn = language === 'bn';
     return {
-      lang: 'en',
-      isEn: true,
+      lang: language,
+      isEn: !isBn,
       setLang: onChangeLanguage,
-      toggleLang: () => onChangeLanguage('en'),
-      t: (_bn, en) => en,
-      formatNum: (val) => toEnDigits(val),
+      toggleLang: () => onChangeLanguage(isBn ? 'en' : 'bn'),
+      t: (bn, en) => (isBn ? bn : en),
+      formatNum: (val) => (isBn ? toBnDigits(val) : toEnDigits(val)),
       formatCard: (card) => {
         const suit = SUIT_INFO[card.suit];
         const rankStr = formatRank(card.rank);
-        return `${rankStr}${suit.symbol} (${SUIT_NAME_EN[card.suit]})`;
+        return `${rankStr}${suit.symbol} (${isBn ? SUIT_NAME_BN[card.suit] : SUIT_NAME_EN[card.suit]})`;
       },
       localizeDefaultName: (name) => {
-        return DEFAULT_NAME_EN_MAP[name] ?? replaceKnownBnTokens(name);
+        if (!isBn) return DEFAULT_NAME_EN_MAP[name] ?? replaceKnownBnTokens(name);
+        const bnEntry = Object.entries(DEFAULT_NAME_EN_MAP).find(([, en]) => en === name);
+        return bnEntry ? bnEntry[0] : name;
       },
-      translateDynamic: (bnText) => translateEngineMessage(bnText, 'en'),
+      translateDynamic: (bnText) => translateEngineMessage(bnText, language),
     };
-  }, [onChangeLanguage]);
+  }, [language, onChangeLanguage]);
 
   return <LanguageContext.Provider value={value}>{children}</LanguageContext.Provider>;
 };

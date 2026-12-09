@@ -228,7 +228,7 @@ export function loadGameSettings(): GameSettings {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
-    const language: AppLanguage = 'en';
+    const language: AppLanguage = parsed.language === 'bn' ? 'bn' : 'en';
     const vibrationEnabled =
       typeof parsed.vibrationEnabled === 'boolean'
         ? parsed.vibrationEnabled
@@ -281,7 +281,7 @@ export function saveGameSettings(settings: GameSettings): void {
   if (typeof window === 'undefined') return;
   try {
     const normalized: GameSettings = {
-      language: 'en',
+      language: settings.language === 'bn' ? 'bn' : 'en',
       vibrationEnabled: settings.vibrationEnabled,
       matchTargetScore: sanitizeMatchTargetScore(settings.matchTargetScore),
       offlineTeamNames: {
