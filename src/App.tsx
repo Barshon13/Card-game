@@ -80,7 +80,7 @@ export default function App() {
     playCard,
     triggerShowTrump,
     performOfflineRewardedUndo,
-  } = useDakGame(offlineIdentity);
+  } = useDakGame(offlineIdentity, settings.matchTargetScore);
 
   useEffect(() => {
     syncOfflineIdentity(offlineIdentity);

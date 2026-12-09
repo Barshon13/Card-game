@@ -42,6 +42,7 @@ import {
 import {
   AvatarId,
   CareerStats,
+  DEFAULT_MATCH_TARGET_SCORE,
   DEFAULT_OFFLINE_TEAM_NAMES,
   DEFAULT_PRIVATE_TEAM_NAMES,
   GameSettings,
@@ -49,9 +50,13 @@ import {
   isTableThemeUnlocked,
   loadCareerStats,
   MatchTargetScore,
+  MAX_MATCH_TARGET_SCORE,
   MAX_TEAM_NAME_LENGTH,
   MAX_USERNAME_LENGTH,
+  MIN_MATCH_TARGET_SCORE,
   PlayerProfile,
+  PRESET_MATCH_TARGETS,
+  sanitizeMatchTargetScore,
   sanitizeTeamName,
   sanitizeUsername,
   TABLE_THEMES,
@@ -606,12 +611,14 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-const TARGET_OPTIONS: { value: MatchTargetScore; labelBn: string; labelEn: string }[] = [
+const TARGET_PRESET_OPTIONS: { value: MatchTargetScore; labelBn: string; labelEn: string }[] = [
+  { value: 30, labelBn: '৩০', labelEn: '30' },
   { value: 50, labelBn: '৫০', labelEn: '50' },
   { value: 100, labelBn: '১০০', labelEn: '100' },
-  { value: 150, labelBn: '১৫০', labelEn: '150' },
-  { value: 0, labelBn: 'অসীম', labelEn: 'Unlimited' },
 ];
+
+const isPresetTarget = (value: number): boolean =>
+  (PRESET_MATCH_TARGETS as readonly number[]).includes(value);
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
@@ -626,19 +633,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
   const [teamXDraft, setTeamXDraft] = useState(settings.offlineTeamNames.X);
   const [teamYDraft, setTeamYDraft] = useState(settings.offlineTeamNames.Y);
+  const [customTargetMode, setCustomTargetMode] = useState<boolean>(
+    () => !isPresetTarget(settings.matchTargetScore)
+  );
+  const [customTargetDraft, setCustomTargetDraft] = useState<string>(
+    () => String(sanitizeMatchTargetScore(settings.matchTargetScore))
+  );
   const activeTableTheme = getActiveTableTheme(settings);
   const [previewTheme, setPreviewTheme] = useState<TableThemeId>(activeTableTheme);
   const [unlockingThemeAd, setUnlockingThemeAd] = useState<TableThemeId | null>(null);
 
   useEffect(() => {
     if (open) {
+      const normalizedTarget = sanitizeMatchTargetScore(settings.matchTargetScore);
       setTeamXDraft(settings.offlineTeamNames.X);
       setTeamYDraft(settings.offlineTeamNames.Y);
+      setCustomTargetMode(!isPresetTarget(normalizedTarget));
+      setCustomTargetDraft(String(normalizedTarget));
       setPreviewTheme(getActiveTableTheme(settings));
       setUnlockingThemeAd(null);
       setConfirmReset(false);
     }
-  }, [open, settings.offlineTeamNames.X, settings.offlineTeamNames.Y]);
+  }, [open, settings.matchTargetScore, settings.offlineTeamNames.X, settings.offlineTeamNames.Y]);
 
   const handleUnlockThemeWithAd = (themeId: TableThemeId) => {
     if (unlockingThemeAd) return;
@@ -776,20 +792,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
 
-              <div className="px-3 py-2.5 rounded-xl bg-[#0A3120] border border-white/10">
-                <span className="block text-xs font-semibold text-[#A8CCB9] mb-2">
-                  {t('ম্যাচ টার্গেট স্কোর', 'Match Target Score')}
-                </span>
+              <div className="px-3 py-2.5 rounded-xl bg-[#0A3120] border border-white/10 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="block text-xs font-semibold text-[#A8CCB9]">
+                    {t('ম্যাচ টার্গেট স্কোর', 'Match Target Score')}
+                  </span>
+                  <span className="text-[11px] font-extrabold text-[#F6D365] tabular-nums">
+                    {sanitizeMatchTargetScore(settings.matchTargetScore)}
+                  </span>
+                </div>
                 <div className="grid grid-cols-4 gap-1.5">
-                  {TARGET_OPTIONS.map((opt) => {
-                    const active = settings.matchTargetScore === opt.value;
+                  {TARGET_PRESET_OPTIONS.map((opt) => {
+                    const active = !customTargetMode && settings.matchTargetScore === opt.value;
                     return (
                       <button
                         key={opt.value}
                         type="button"
-                        onClick={() =>
-                          onUpdateSettings({ ...settings, matchTargetScore: opt.value })
-                        }
+                        onClick={() => {
+                          setCustomTargetMode(false);
+                          setCustomTargetDraft(String(opt.value));
+                          onUpdateSettings({ ...settings, matchTargetScore: opt.value });
+                        }}
                         className={`h-9 rounded-lg text-xs font-extrabold tabular-nums transition-colors cursor-pointer ${
                           active
                             ? 'dak-gold-button text-[#251403]'
@@ -800,7 +823,97 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </button>
                     );
                   })}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextCustom = isPresetTarget(settings.matchTargetScore)
+                        ? 75
+                        : sanitizeMatchTargetScore(settings.matchTargetScore);
+                      setCustomTargetMode(true);
+                      setCustomTargetDraft(String(nextCustom));
+                      onUpdateSettings({ ...settings, matchTargetScore: nextCustom });
+                    }}
+                    className={`h-9 rounded-lg text-xs font-extrabold transition-colors cursor-pointer ${
+                      customTargetMode
+                        ? 'dak-gold-button text-[#251403]'
+                        : 'bg-[#051B11] text-[#C6DFD2] border border-white/10 hover:bg-[#0D2E1F]'
+                    }`}
+                  >
+                    {t('কাস্টম', 'Custom')}
+                  </button>
                 </div>
+
+                {customTargetMode && (
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="text-[10.5px] font-semibold text-[#9CC2AE] whitespace-nowrap">
+                      {t(`কাস্টম (${MIN_MATCH_TARGET_SCORE}-${MAX_MATCH_TARGET_SCORE})`, `Custom (${MIN_MATCH_TARGET_SCORE}-${MAX_MATCH_TARGET_SCORE})`)}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-label="Decrease target score"
+                        onClick={() => {
+                          const next = sanitizeMatchTargetScore(
+                            sanitizeMatchTargetScore(settings.matchTargetScore) - 5
+                          );
+                          setCustomTargetDraft(String(next));
+                          onUpdateSettings({ ...settings, matchTargetScore: next });
+                        }}
+                        className="w-8 h-8 rounded-lg bg-[#051B11] hover:bg-[#0D2E1F] border border-white/15 text-sm font-black text-[#F6D365] cursor-pointer"
+                      >
+                        -
+                      </button>
+                      <input
+                        type="number"
+                        min={MIN_MATCH_TARGET_SCORE}
+                        max={MAX_MATCH_TARGET_SCORE}
+                        step={5}
+                        value={customTargetDraft}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setCustomTargetDraft(raw);
+                          const parsed = Number(raw);
+                          if (
+                            Number.isFinite(parsed) &&
+                            parsed >= MIN_MATCH_TARGET_SCORE &&
+                            parsed <= MAX_MATCH_TARGET_SCORE
+                          ) {
+                            onUpdateSettings({
+                              ...settings,
+                              matchTargetScore: Math.round(parsed),
+                            });
+                          }
+                        }}
+                        onBlur={() => {
+                          const normalized = sanitizeMatchTargetScore(
+                            customTargetDraft.trim() === ''
+                              ? DEFAULT_MATCH_TARGET_SCORE
+                              : Number(customTargetDraft)
+                          );
+                          setCustomTargetDraft(String(normalized));
+                          onUpdateSettings({ ...settings, matchTargetScore: normalized });
+                        }}
+                        aria-label={t('কাস্টম টার্গেট স্কোর', 'Custom target score')}
+                        className="w-16 h-8 px-2 rounded-lg bg-[#051B11] border border-white/20 text-center text-xs font-extrabold text-white tabular-nums focus:outline-none focus:border-[#F6D365]"
+                        style={{ userSelect: 'text', WebkitUserSelect: 'text' }}
+                      />
+                      <button
+                        type="button"
+                        aria-label="Increase target score"
+                        onClick={() => {
+                          const next = sanitizeMatchTargetScore(
+                            sanitizeMatchTargetScore(settings.matchTargetScore) + 5
+                          );
+                          setCustomTargetDraft(String(next));
+                          onUpdateSettings({ ...settings, matchTargetScore: next });
+                        }}
+                        className="w-8 h-8 rounded-lg bg-[#051B11] hover:bg-[#0D2E1F] border border-white/15 text-sm font-black text-[#F6D365] cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Editable Offline Team Names */}
@@ -1458,16 +1571,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
     window.setTimeout(() => setCopiedIp(false), 1600);
   };
 
-  const handleAddDemoPeer = () => {
-    const res = networkManager.addDemoPeer();
-    if (res.added && res.peerName) {
-      showLobbyToast(
-        t(`${res.peerName} রুমে যোগ দিয়েছে!`, `${res.peerName} joined the room!`),
-        'gold'
-      );
-    }
-  };
-
   const handleJoinOnlineAttempt = async () => {
     setJoinError(null);
     setJoinStatus(null);
@@ -1738,16 +1841,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                       )}
                     </span>
                   </div>
-                  {showSeatRoster && isLocalHost && !counts.isReady && (
-                    <button
-                      type="button"
-                      onClick={handleAddDemoPeer}
-                      className="px-2.5 py-1 rounded-lg bg-[#14532D] hover:bg-[#166534] border border-[#4ADE80]/45 text-[10.5px] font-extrabold text-[#DCFCE7] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer shrink-0"
-                    >
-                      <UserPlus className="w-3 h-3" />
-                      <span>{t('ডেমো প্লেয়ার যোগ করুন', 'Add Demo Player')}</span>
-                    </button>
-                  )}
                 </div>
               )}
 
@@ -1937,16 +2030,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                         {copiedIp ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                         <span>{copiedIp ? t('কপি হয়েছে', 'Copied') : t('কপি', 'Copy')}</span>
                       </button>
-                      {isLocalHost && !counts.isReady && (
-                        <button
-                          type="button"
-                          onClick={handleAddDemoPeer}
-                          className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/18 border border-white/15 text-[10px] font-bold text-[#D1FAE5] inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <UserPlus className="w-3 h-3" />
-                          <span>{t('ডেমো পিয়ার যোগ করুন', 'Add Demo Peer')}</span>
-                        </button>
-                      )}
                     </div>
                   </div>
                   <HotspotQrSvg seed={`${hostEndpointLabel}-${roomCode}`} />
@@ -1974,16 +2057,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                       </span>
                     </div>
                   </div>
-                  {isLocalHost && !counts.isReady && (
-                    <button
-                      type="button"
-                      onClick={handleAddDemoPeer}
-                      className="px-2.5 py-1.5 rounded-lg bg-[#14532D] hover:bg-[#166534] border border-[#4ADE80]/40 text-[10.5px] font-extrabold text-[#DCFCE7] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer shrink-0"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" />
-                      <span>{t('ডেমো পিয়ার যোগ করুন', 'Add Demo Peer')}</span>
-                    </button>
-                  )}
                 </div>
               )}
 
@@ -2369,29 +2442,43 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                   </div>
 
                   <div className="space-y-2">
-                    {nearbyHosts.map((host) => (
-                      <button
-                        key={host.id}
-                        type="button"
-                        onClick={() => handleJoinNearbyHost(host)}
-                        className="w-full px-3 py-2 rounded-xl bg-[#09291B] hover:bg-[#103D29] border border-[#34D399]/35 hover:border-[#FACC15]/70 flex items-center justify-between gap-2 text-left transition-all cursor-pointer group"
-                      >
-                        <div className="min-w-0">
-                          <span className="block text-xs font-extrabold text-[#F8FAFC] truncate">
-                            {t(`${host.hostName}-এর রুম`, `${host.hostName}'s Room`)}
-                          </span>
-                          <span className="block text-[10px] text-[#9ED0B6] tabular-nums">
-                            {t(
-                              `কোড: ${host.roomCode} · ${formatNum(host.playerCount)}/${formatNum(host.maxPlayers)} জন`,
-                              `Code: ${host.roomCode} · ${host.playerCount}/${host.maxPlayers} players`
-                            )}
-                          </span>
-                        </div>
-                        <span className="px-2.5 py-1 rounded-full bg-[#15803D] group-hover:bg-[#16A34A] text-[10.5px] font-extrabold text-white whitespace-nowrap shrink-0">
-                          {t('কানেক্ট করুন', 'Connect')}
+                    {nearbyHosts.length === 0 ? (
+                      <div className="px-3 py-4 rounded-xl bg-[#072115] border border-dashed border-white/15 text-center">
+                        <span className="block text-xs font-bold text-[#9EC2B0]">
+                          {t('কাছাকাছি কোনো হোস্ট পাওয়া যায়নি', 'No nearby hosts found yet')}
                         </span>
-                      </button>
-                    ))}
+                        <span className="block text-[10.5px] text-[#789F8B] mt-0.5">
+                          {t(
+                            'বন্ধুকে রুম তৈরি করতে বলুন এবং রিস্ক্যান চাপুন',
+                            'Ask a friend to create a room and tap Rescan'
+                          )}
+                        </span>
+                      </div>
+                    ) : (
+                      nearbyHosts.map((host) => (
+                        <button
+                          key={host.id}
+                          type="button"
+                          onClick={() => handleJoinNearbyHost(host)}
+                          className="w-full px-3 py-2 rounded-xl bg-[#09291B] hover:bg-[#103D29] border border-[#34D399]/35 hover:border-[#FACC15]/70 flex items-center justify-between gap-2 text-left transition-all cursor-pointer group"
+                        >
+                          <div className="min-w-0">
+                            <span className="block text-xs font-extrabold text-[#F8FAFC] truncate">
+                              {t(`${host.hostName}-এর রুম`, `${host.hostName}'s Room`)}
+                            </span>
+                            <span className="block text-[10px] text-[#9ED0B6] tabular-nums">
+                              {t(
+                                `কোড: ${host.roomCode} · ${formatNum(host.playerCount)}/${formatNum(host.maxPlayers)} জন`,
+                                `Code: ${host.roomCode} · ${host.playerCount}/${host.maxPlayers} players`
+                              )}
+                            </span>
+                          </div>
+                          <span className="px-2.5 py-1 rounded-full bg-[#15803D] group-hover:bg-[#16A34A] text-[10.5px] font-extrabold text-white whitespace-nowrap shrink-0">
+                            {t('কানেক্ট করুন', 'Connect')}
+                          </span>
+                        </button>
+                      ))
+                    )}
                   </div>
                 </div>
               ) : (

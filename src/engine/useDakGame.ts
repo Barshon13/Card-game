@@ -19,8 +19,11 @@ import {
 } from './playAi';
 import { networkManager, PeerConnectionStatus } from './networkManager';
 import {
+  DEFAULT_MATCH_TARGET_SCORE,
   DEFAULT_OFFLINE_TEAM_NAMES,
+  MatchTargetScore,
   recordCareerRoundAndMatchStats,
+  sanitizeMatchTargetScore,
 } from './profileStorage';
 import { calculateRoundScore, OPPOSITE_TEAM_FIXED_TARGET } from './scoring';
 import { clearPersistedMatch, loadPersistedMatch, savePersistedMatch } from './storage';
@@ -122,7 +125,10 @@ function createInitialState(identity?: MatchIdentityConfig): DakGameState {
   };
 }
 
-export function useDakGame(initialIdentity?: MatchIdentityConfig) {
+export function useDakGame(
+  initialIdentity?: MatchIdentityConfig,
+  matchTargetScore: MatchTargetScore = DEFAULT_MATCH_TARGET_SCORE
+) {
   const [state, setState] = useState<DakGameState>(() => createInitialState(initialIdentity));
   const [isMuted, setIsMuted] = useState<boolean>(() => sfx.isMuted());
   const [seatReactions, setSeatReactions] = useState<
@@ -148,6 +154,8 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
   const pulseCounterRef = useRef<number>(0);
   const stateRef = useRef<DakGameState>(state);
   stateRef.current = state;
+  const matchTargetScoreRef = useRef<number>(sanitizeMatchTargetScore(matchTargetScore));
+  matchTargetScoreRef.current = sanitizeMatchTargetScore(matchTargetScore);
   const offlineUndoSnapshotRef = useRef<DakGameState | null>(null);
   const [hasUsedOfflineUndo, setHasUsedOfflineUndo] = useState<boolean>(false);
   const [canOfferOfflineUndo, setCanOfferOfflineUndo] = useState<boolean>(false);
@@ -1175,8 +1183,9 @@ export function useDakGame(initialIdentity?: MatchIdentityConfig) {
             });
           }
 
+          const activeMatchTarget = sanitizeMatchTargetScore(matchTargetScoreRef.current);
           const isMatchTargetReached =
-            nextCumulative.X >= 50 || nextCumulative.Y >= 50;
+            nextCumulative.X >= activeMatchTarget || nextCumulative.Y >= activeMatchTarget;
           recordCareerRoundAndMatchStats({
             tricksWonByMyTeam: updatedTricksWon.X,
             partnerName: snapshot.playerNames.north || 'AI Partner (Bot)',

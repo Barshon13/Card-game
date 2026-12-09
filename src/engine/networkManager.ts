@@ -57,7 +57,6 @@ export interface NearbyHostInfo {
   playerCount: number;
   maxPlayers: number;
   signalStrength: 'strong' | 'medium';
-  isDemo?: boolean;
 }
 
 export interface IncomingChatReaction {
@@ -211,13 +210,6 @@ type PrivateHandListener = (hand: Card[]) => void;
 const BROADCAST_CHANNEL_NAME = 'dak_network_manager_v3';
 const STORAGE_ROOM_PREFIX = 'dak_private_room_v2_';
 const SESSION_STORAGE_KEY = 'dak_private_session_v1';
-
-const DEMO_PEER_PROFILES: { name: string; avatarId: AvatarId }[] = [
-  { name: 'Rafi', avatarId: 1 },
-  { name: 'Sakib', avatarId: 3 },
-  { name: 'Tanha', avatarId: 4 },
-  { name: 'Nafis', avatarId: 5 },
-];
 
 interface CapacitorNearbyConnectionsPlugin {
   startAdvertising?: (options: {
@@ -409,7 +401,6 @@ class DakNetworkManager {
   private bc: BroadcastChannel | null = null;
   private hotspotSocket: WebSocket | null = null;
   private nearbyListenerBound = false;
-  private demoPeerCounter = 0;
 
   // Active Firebase RTDB listener cleanup handles for `rooms/{roomCode}`
   private activeFirebaseRoomCode: string | null = null;
@@ -1408,46 +1399,7 @@ class DakNetworkManager {
   }
 
   /**
-   * Safe browser-preview helper: adds a simulated friend peer into the next open human seat
-   * so Online / Hotspot / Bluetooth lobbies can be previewed end-to-end without extra devices.
-   */
-  public addDemoPeer(): { added: boolean; peerName?: string } {
-    const room = this.currentRoom;
-    if (!room || room.hostPlayerId !== this.localPlayerId) {
-      return { added: false };
-    }
-    const seatPriority: SeatId[] = ['west', 'north', 'east'];
-    const openSeatId = seatPriority.find(
-      (id) => !room.seats[id].isBot && !room.seats[id].connected
-    );
-    if (!openSeatId) {
-      return { added: false };
-    }
-
-    const preset = DEMO_PEER_PROFILES[this.demoPeerCounter % DEMO_PEER_PROFILES.length];
-    this.demoPeerCounter += 1;
-
-    const updated: PrivateRoomState = {
-      ...room,
-      seats: {
-        ...room.seats,
-        [openSeatId]: {
-          ...room.seats[openSeatId],
-          playerId: `demo-peer-${Date.now()}-${this.demoPeerCounter}`,
-          username: preset.name,
-          avatarId: preset.avatarId,
-          connected: true,
-        },
-      },
-      updatedAt: Date.now(),
-    };
-
-    this.commitHostRoom(updated);
-    return { added: true, peerName: preset.name };
-  }
-
-  /**
-   * Lists locally active & demo nearby Bluetooth hosts for the Join radar view.
+   * Lists locally active nearby Bluetooth hosts for the Join radar view.
    */
   public discoverNearbyHosts(): NearbyHostInfo[] {
     const discovered: NearbyHostInfo[] = [];
@@ -1474,29 +1426,6 @@ class DakNetworkManager {
       } catch {
         // Ignore storage read errors
       }
-    }
-
-    if (discovered.length === 0) {
-      discovered.push(
-        {
-          id: 'demo-nearby-1',
-          hostName: 'Rafi',
-          roomCode: '4829',
-          playerCount: 1,
-          maxPlayers: 4,
-          signalStrength: 'strong',
-          isDemo: true,
-        },
-        {
-          id: 'demo-nearby-2',
-          hostName: 'Sakib',
-          roomCode: '7315',
-          playerCount: 1,
-          maxPlayers: 2,
-          signalStrength: 'medium',
-          isDemo: true,
-        }
-      );
     }
 
     return discovered;
@@ -1599,15 +1528,13 @@ class DakNetworkManager {
     username: string,
     avatarId: AvatarId
   ): PrivateRoomState {
-    if (!host.isDemo) {
-      this.joinRoom({
-        roomCode: host.roomCode,
-        channel: 'bluetooth',
-        username,
-        avatarId,
-      });
-      if (this.currentRoom) return this.currentRoom;
-    }
+    this.joinRoom({
+      roomCode: host.roomCode,
+      channel: 'bluetooth',
+      username,
+      avatarId,
+    });
+    if (this.currentRoom) return this.currentRoom;
 
     const matchFormat: PrivateMatchFormat =
       host.maxPlayers === 2 ? '2_HUMANS_2_BOTS' : '4_HUMANS';

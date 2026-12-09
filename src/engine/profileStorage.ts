@@ -1,5 +1,9 @@
 export type AvatarId = 0 | 1 | 2 | 3 | 4 | 5;
-export type MatchTargetScore = 50 | 100 | 150 | 0; // 0 = Unlimited
+export type MatchTargetScore = number;
+export const PRESET_MATCH_TARGETS = [30, 50, 100] as const;
+export const MIN_MATCH_TARGET_SCORE = 15;
+export const MAX_MATCH_TARGET_SCORE = 500;
+export const DEFAULT_MATCH_TARGET_SCORE = 50;
 export type AppLanguage = 'bn' | 'en';
 export type TableThemeId = 'EMERALD' | 'ROYAL_BLUE' | 'CLASSIC_MAROON' | 'GOLDEN_VIP';
 
@@ -160,6 +164,12 @@ export function sanitizeTeamName(raw: string, fallback: string): string {
   return trimmed.length > 0 ? trimmed : fallback;
 }
 
+export function sanitizeMatchTargetScore(raw: unknown): MatchTargetScore {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MATCH_TARGET_SCORE;
+  return Math.min(MAX_MATCH_TARGET_SCORE, Math.max(MIN_MATCH_TARGET_SCORE, Math.round(n)));
+}
+
 /**
  * Returns true if the player has already set and saved their username in localStorage.
  */
@@ -223,10 +233,7 @@ export function loadGameSettings(): GameSettings {
       typeof parsed.vibrationEnabled === 'boolean'
         ? parsed.vibrationEnabled
         : DEFAULT_SETTINGS.vibrationEnabled;
-    const validTargets: MatchTargetScore[] = [50, 100, 150, 0];
-    const matchTargetScore = validTargets.includes(parsed.matchTargetScore as MatchTargetScore)
-      ? (parsed.matchTargetScore as MatchTargetScore)
-      : DEFAULT_SETTINGS.matchTargetScore;
+    const matchTargetScore = sanitizeMatchTargetScore(parsed.matchTargetScore);
 
     const rawTeamNames = parsed.offlineTeamNames;
     const offlineTeamNames: TeamNames = {
@@ -276,7 +283,7 @@ export function saveGameSettings(settings: GameSettings): void {
     const normalized: GameSettings = {
       language: 'en',
       vibrationEnabled: settings.vibrationEnabled,
-      matchTargetScore: settings.matchTargetScore,
+      matchTargetScore: sanitizeMatchTargetScore(settings.matchTargetScore),
       offlineTeamNames: {
         X: sanitizeTeamName(settings.offlineTeamNames.X, DEFAULT_OFFLINE_TEAM_NAMES.X),
         Y: sanitizeTeamName(settings.offlineTeamNames.Y, DEFAULT_OFFLINE_TEAM_NAMES.Y),
