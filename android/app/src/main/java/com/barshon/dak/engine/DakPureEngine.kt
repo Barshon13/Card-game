@@ -107,7 +107,8 @@ object DakPureEngine {
     fun isDealerForcedSeven(state: PureGameState, seat: Int): Boolean {
         return state.phase == PureGamePhase.BIDDING &&
             state.biddingTurnSeat == seat &&
-            (seat == state.dealerSeat || state.bidTurnIndex == 3) &&
+            seat == state.dealerSeat &&
+            state.bidTurnIndex == 3 &&
             state.highestBid == null &&
             state.passedSeats.size >= 3
     }
@@ -258,7 +259,8 @@ object DakPureEngine {
         val baseScores = action.initialTeamScores
             ?: if (action.keepHistory) state.teamScores else (0 to 0)
         val baseHistory = if (action.keepHistory) state.roundHistory else emptyList()
-        val target = if (action.targetScore > 0) action.targetScore else state.targetScore
+        val rawTarget = if (action.targetScore > 0) action.targetScore else state.targetScore
+        val target = if (rawTarget > 0) rawTarget.coerceIn(15, 500) else 50
 
         val newState = PureGameState(
             roundNumber = action.roundNumber.coerceAtLeast(1),
@@ -317,17 +319,16 @@ object DakPureEngine {
         if (state.phase != PureGamePhase.BIDDING) {
             return EngineResult.Rejected("Cannot place bid in phase ${state.phase}")
         }
-        val expectedSeat = state.biddingTurnSeat
-            ?: return EngineResult.Rejected("No active bidding turn seat")
-        if (action.seat != expectedSeat) {
+        if (state.bidTurnIndex !in 0..3) {
+            return EngineResult.Rejected("Bidding already completed (bidTurnIndex=${state.bidTurnIndex})")
+        }
+        val expectedSeat = (state.dealerSeat + 1 + state.bidTurnIndex) and 3
+        if (state.biddingTurnSeat != expectedSeat || action.seat != expectedSeat) {
             return EngineResult.Rejected("Out of turn bid by seat ${action.seat}; expected $expectedSeat")
         }
-        if (action.bidAmount !in 7..13) {
-            return EngineResult.Rejected("Bid amount ${action.bidAmount} must be in 7..13")
-        }
-        val currentHigh = state.highestBid
-        if (currentHigh != null && action.bidAmount <= currentHigh) {
-            return EngineResult.Rejected("Bid ${action.bidAmount} must be strictly higher than $currentHigh")
+        val currentMinBid = if (state.highestBid == null) 7 else (state.highestBid + 1)
+        if (action.bidAmount !in currentMinBid..13) {
+            return EngineResult.Rejected("Bid amount ${action.bidAmount} must be in $currentMinBid..13")
         }
 
         val isForced7 = isDealerForcedSeven(state, action.seat) && action.bidAmount == 7
@@ -369,7 +370,7 @@ object DakPureEngine {
                 ),
             )
         } else {
-            val nextSeat = PureGameState.nextCounterClockwiseSeat(action.seat)
+            val nextSeat = (state.dealerSeat + 1 + nextIndex) and 3
             val newState = state.copy(
                 biddingTurnSeat = nextSeat,
                 bidTurnIndex = nextIndex,
@@ -400,13 +401,17 @@ object DakPureEngine {
         if (state.phase != PureGamePhase.BIDDING) {
             return EngineResult.Rejected("Cannot pass bid in phase ${state.phase}")
         }
-        val expectedSeat = state.biddingTurnSeat
-            ?: return EngineResult.Rejected("No active bidding turn seat")
-        if (action.seat != expectedSeat) {
+        if (state.bidTurnIndex !in 0..3) {
+            return EngineResult.Rejected("Bidding already completed (bidTurnIndex=${state.bidTurnIndex})")
+        }
+        val expectedSeat = (state.dealerSeat + 1 + state.bidTurnIndex) and 3
+        if (state.biddingTurnSeat != expectedSeat || action.seat != expectedSeat) {
             return EngineResult.Rejected("Out of turn pass by seat ${action.seat}; expected $expectedSeat")
         }
+        // All-Pass Rule: if first 3 players passed and Dealer tries to pass, auto-assign minimum bid of 7
+        // so bidding can never stall or soft-lock.
         if (isDealerForcedSeven(state, action.seat)) {
-            return EngineResult.Rejected("Dealer cannot pass when first 3 players pass (Forced: 7)")
+            return reducePlaceBid(state, EngineAction.PlaceBid(seat = action.seat, bidAmount = 7))
         }
 
         val record = PureBidRecord(
@@ -447,7 +452,7 @@ object DakPureEngine {
                 ),
             )
         } else {
-            val nextSeat = PureGameState.nextCounterClockwiseSeat(action.seat)
+            val nextSeat = (state.dealerSeat + 1 + nextIndex) and 3
             val newState = state.copy(
                 biddingTurnSeat = nextSeat,
                 bidTurnIndex = nextIndex,
@@ -839,8 +844,8 @@ object DakPureEngine {
         )
 
         val nextDealerSeat = PureGameState.nextCounterClockwiseSeat(state.dealerSeat)
-        val reachedTarget = state.targetScore > 0 &&
-            (newScore0 >= state.targetScore || newScore1 >= state.targetScore) &&
+        val effectiveTarget = if (state.targetScore > 0) state.targetScore.coerceIn(15, 500) else 50
+        val reachedTarget = (newScore0 >= effectiveTarget || newScore1 >= effectiveTarget) &&
             newScore0 != newScore1
         val matchWinner = if (reachedTarget) (if (newScore0 > newScore1) 0 else 1) else null
         val nextPhase = if (reachedTarget) PureGamePhase.MATCH_OVER else PureGamePhase.ROUND_OVER

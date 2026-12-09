@@ -41,6 +41,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MenuBook
@@ -106,12 +107,14 @@ fun HomeScreen(
     avatarIndex: Int,
     localAvatarBase64: String? = null,
     savedScore: Int,
+    matchTargetScore: Int = 50,
     activeTableTheme: TableTheme = TableTheme.EMERALD,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     dailyChallenge: DailyChallengeState = DailyChallengeState(),
     remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
     remoteAdBitmap: Bitmap? = null,
     onOpenProfile: () -> Unit,
+    onOpenTargetPoints: () -> Unit = {},
     onOpenRules: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenTableThemes: () -> Unit = {},
@@ -245,51 +248,91 @@ fun HomeScreen(
                 0
             }
 
-            // Top-Left: Profile Avatar + Score (persisted via DataStore)
+            // Top-Left: Profile Avatar + Score & Target Points Quick Selector Pill
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(start = 16.dp, top = 10.dp)
-                    .dakPressScale(profileInteraction, pressedScale = 0.96f)
-                    .clip(RoundedCornerShape(50))
-                    .background(DakColors.PanelDarkAlpha)
-                    .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.65f), RoundedCornerShape(50))
-                    .clickable(
-                        interactionSource = profileInteraction,
-                        indication = null,
-                        onClick = onOpenProfile,
-                    )
-                    .padding(start = 4.dp, end = 14.dp, top = 3.dp, bottom = 3.dp),
+                    .padding(start = 16.dp, top = 10.dp),
             ) {
-                AvatarPortrait(
-                    seat = SeatId.SOUTH,
-                    avatarIndex = avatarIndex,
-                    avatarBase64 = localAvatarBase64,
-                    size = 32.dp,
-                )
-                Column {
-                    Text(
-                        text = playerName,
-                        color = Color(0xFFFFF6DC),
-                        fontFamily = FontFamily.SansSerif,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        lineHeight = 14.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 132.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .dakPressScale(profileInteraction, pressedScale = 0.96f)
+                        .clip(RoundedCornerShape(50))
+                        .background(DakColors.PanelDarkAlpha)
+                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.65f), RoundedCornerShape(50))
+                        .clickable(
+                            interactionSource = profileInteraction,
+                            indication = null,
+                            onClick = onOpenProfile,
+                        )
+                        .padding(start = 4.dp, end = 14.dp, top = 3.dp, bottom = 3.dp),
+                ) {
+                    AvatarPortrait(
+                        seat = SeatId.SOUTH,
+                        avatarIndex = avatarIndex,
+                        avatarBase64 = localAvatarBase64,
+                        size = 32.dp,
+                    )
+                    Column {
+                        Text(
+                            text = playerName,
+                            color = Color(0xFFFFF6DC),
+                            fontFamily = FontFamily.SansSerif,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 120.dp),
+                        )
+                        Text(
+                            text = "${strings.scorePrefix}: $savedScore",
+                            color = DakColors.GoldSoft,
+                            style = DakTabularStyle,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                val targetInteraction = remember { MutableInteractionSource() }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .dakPressScale(targetInteraction, pressedScale = 0.96f)
+                        .height(36.dp)
+                        .shadow(6.dp, RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
+                        .background(DakColors.PanelDarkAlpha)
+                        .border(1.dp, DakColors.GoldBright.copy(alpha = 0.72f), RoundedCornerShape(50))
+                        .clickable(
+                            interactionSource = targetInteraction,
+                            indication = null,
+                            onClick = onOpenTargetPoints,
+                        )
+                        .padding(horizontal = 11.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Flag,
+                        contentDescription = strings.matchTargetScore,
+                        tint = DakColors.GoldBright,
+                        modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = "${strings.scorePrefix}: $savedScore",
+                        text = "${strings.targetShortLabel}: ${matchTargetScore.coerceIn(15, 500)}",
                         color = DakColors.GoldSoft,
                         style = DakTabularStyle,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        lineHeight = 12.sp,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Black,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }

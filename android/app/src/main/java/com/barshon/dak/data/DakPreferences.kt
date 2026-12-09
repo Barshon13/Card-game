@@ -190,7 +190,7 @@ class DakPreferencesRepository(private val context: Context) {
             musicVolume = savedMusicVolume,
             appLanguage = savedLanguage,
             audioTheme = savedAudioTheme,
-            matchTargetScore = p[Keys.MATCH_TARGET] ?: 50,
+            matchTargetScore = (p[Keys.MATCH_TARGET] ?: 50).let { if (it <= 0) 50 else it.coerceIn(15, 500) },
             teamXName = p[Keys.TEAM_X_NAME]?.takeIf { it.isNotBlank() } ?: "Team X",
             teamYName = p[Keys.TEAM_Y_NAME]?.takeIf { it.isNotBlank() } ?: "Team Y",
             lastOnlineRoomCode = p[Keys.LAST_ONLINE_ROOM_CODE].orEmpty(),
@@ -348,9 +348,15 @@ class DakPreferencesRepository(private val context: Context) {
         context.dakDataStore.edit { prefs ->
             prefs[Keys.SOUND_ENABLED] = soundEnabled
             prefs[Keys.VIBRATION_ENABLED] = vibrationEnabled
-            prefs[Keys.MATCH_TARGET] = matchTargetScore
+            prefs[Keys.MATCH_TARGET] = matchTargetScore.coerceIn(15, 500)
             prefs[Keys.TEAM_X_NAME] = teamXName.trim().take(14).ifEmpty { "Team X" }
             prefs[Keys.TEAM_Y_NAME] = teamYName.trim().take(14).ifEmpty { "Team Y" }
+        }
+    }
+
+    suspend fun saveMatchTargetScore(targetScore: Int) {
+        context.dakDataStore.edit { prefs ->
+            prefs[Keys.MATCH_TARGET] = targetScore.coerceIn(15, 500)
         }
     }
 

@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import android.app.Activity
 import android.content.ClipData
@@ -51,6 +52,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronLeft
@@ -59,11 +61,13 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
@@ -110,6 +114,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -140,7 +145,7 @@ import com.barshon.dak.ui.theme.dakPressScale
 /**
  * Clean Royal-Blue `SCORE` / Round Summary Modal:
  * - Centered `SCORE` header
- * - Left vertical `TARGET: 50` (or `TARGET: ∞`) strip
+ * - Left vertical `TARGET: N` strip
  * - Clean table: `Rnd | Bid | Team X | Team Y` + `TOTAL` row + `Next Round →` CTA
  */
 @Composable
@@ -193,7 +198,7 @@ fun ScoreboardModal(
                         .fillMaxHeight()
                         .background(Color(0xFF071336)),
                 ) {
-                    val targetLabel = if (matchTargetScore <= 0) "TARGET: ∞" else "TARGET: $matchTargetScore"
+                    val targetLabel = "TARGET: ${matchTargetScore.coerceIn(15, 500)}"
                     Text(
                         text = targetLabel,
                         color = DakColors.GoldSoft,
@@ -1064,7 +1069,7 @@ fun SettingsModal(
     var musicVol by remember(musicVolume) { mutableStateOf(musicVolume.coerceIn(0f, 1f)) }
     var selectedLanguage by remember(appLanguage) { mutableStateOf(appLanguage) }
     var selectedAudioTheme by remember(audioTheme) { mutableStateOf(audioTheme) }
-    var target by remember(matchTargetScore) { mutableIntStateOf(matchTargetScore) }
+    var target by remember(matchTargetScore) { mutableIntStateOf(matchTargetScore.coerceIn(15, 500)) }
     var teamX by remember(teamXName) { mutableStateOf(teamXName) }
     var teamY by remember(teamYName) { mutableStateOf(teamYName) }
 
@@ -1282,27 +1287,11 @@ fun SettingsModal(
             }
 
             Text(strings.matchTargetScore, color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                listOf(30 to "30", 50 to "50", 100 to "100", 0 to "∞").forEach { (value, label) ->
-                    val active = target == value
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (active) DakColors.GoldBright else Color(0xFF051B11))
-                            .clickable { target = value },
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (active) Color(0xFF261403) else Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Black,
-                        )
-                    }
-                }
-            }
+            TargetScoreSelector(
+                selectedTarget = target,
+                onTargetChanged = { target = it },
+                modifier = Modifier.fillMaxWidth(),
+            )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedTextField(
@@ -2062,6 +2051,8 @@ fun PrivateLobbyModal(
     onRegenerateCode: () -> Unit,
     onStartMatch: () -> Unit,
     isMatchStarted: Boolean = false,
+    matchTargetScore: Int = 50,
+    onChangeMatchTargetScore: (Int) -> Unit = {},
     onSeatClick: (SeatId) -> Unit = {},
     onRespondSwapRequest: (Boolean) -> Unit = {},
     onShuffleTeams: () -> Unit = {},
@@ -2901,6 +2892,31 @@ fun PrivateLobbyModal(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+            }
+
+            // Match Target Score setup for Host
+            if (room.isHost && !isMatchStarted) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF051B11))
+                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = strings.matchTargetScore,
+                        color = DakColors.GoldSoft,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    TargetScoreSelector(
+                        selectedTarget = matchTargetScore,
+                        onTargetChanged = onChangeMatchTargetScore,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
 
@@ -4360,6 +4376,298 @@ fun HowToPlayModal(
         }
     }
 }
+
+@Composable
+fun TargetScoreSelector(
+    selectedTarget: Int,
+    onTargetChanged: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val strings = LocalDakStrings.current
+    val presets = listOf(30, 50, 100)
+    val sanitizedSelected = selectedTarget.coerceIn(15, 500)
+    var customMode by remember { mutableStateOf(sanitizedSelected !in presets) }
+    var customValue by remember {
+        mutableIntStateOf(if (sanitizedSelected !in presets) sanitizedSelected else 75)
+    }
+    var customInputText by remember {
+        mutableStateOf(customValue.toString())
+    }
+
+    LaunchedEffect(sanitizedSelected) {
+        if (sanitizedSelected !in presets) {
+            customMode = true
+            customValue = sanitizedSelected
+            customInputText = sanitizedSelected.toString()
+        }
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            presets.forEach { preset ->
+                val active = !customMode && sanitizedSelected == preset
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (active) DakColors.GoldBright else Color(0xFF061E13))
+                        .border(
+                            width = if (active) 1.4.dp else 1.dp,
+                            color = if (active) DakColors.GoldBright else Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(9.dp),
+                        )
+                        .clickable {
+                            customMode = false
+                            onTargetChanged(preset)
+                        },
+                ) {
+                    Text(
+                        text = "$preset",
+                        color = if (active) Color(0xFF261403) else Color.White,
+                        style = DakTabularStyle,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1.25f)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (customMode) DakColors.GoldBright else Color(0xFF061E13))
+                    .border(
+                        width = if (customMode) 1.4.dp else 1.dp,
+                        color = if (customMode) DakColors.GoldBright else DakColors.GoldWarm.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(9.dp),
+                    )
+                    .clickable {
+                        if (!customMode) {
+                            customMode = true
+                            val nextVal = customValue.coerceIn(15, 500)
+                            customValue = nextVal
+                            customInputText = nextVal.toString()
+                            onTargetChanged(nextVal)
+                        }
+                    },
+            ) {
+                Text(
+                    text = if (customMode) "${strings.customTargetLabel} ($customValue)" else strings.customTargetLabel,
+                    color = if (customMode) Color(0xFF261403) else DakColors.GoldSoft,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (customMode) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF061E13))
+                    .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.50f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF123C29))
+                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                        .clickable {
+                            val nextVal = (customValue - 5).coerceIn(15, 500)
+                            customValue = nextVal
+                            customInputText = nextVal.toString()
+                            onTargetChanged(nextVal)
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Remove,
+                        contentDescription = "-5",
+                        tint = DakColors.GoldBright,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                OutlinedTextField(
+                    value = customInputText,
+                    onValueChange = { raw ->
+                        val digits = raw.filter { it.isDigit() }.take(3)
+                        customInputText = digits
+                        val parsed = digits.toIntOrNull()
+                        if (parsed != null && parsed in 15..500) {
+                            customValue = parsed
+                            onTargetChanged(parsed)
+                        }
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    placeholder = {
+                        Text(
+                            text = "75",
+                            color = Color.White.copy(alpha = 0.4f),
+                            fontSize = 12.sp,
+                        )
+                    },
+                    supportingText = null,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DakColors.GoldBright,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                        focusedTextColor = DakColors.GoldBright,
+                        unfocusedTextColor = Color.White,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF123C29))
+                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                        .clickable {
+                            val nextVal = (customValue + 5).coerceIn(15, 500)
+                            customValue = nextVal
+                            customInputText = nextVal.toString()
+                            onTargetChanged(nextVal)
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "+5",
+                        tint = DakColors.GoldBright,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                Text(
+                    text = strings.customTargetRangeHint,
+                    color = Color(0xFFA8CCB9),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun TargetPointsModal(
+    selectedTarget: Int,
+    onSelectTarget: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val strings = LocalDakStrings.current
+    var draftTarget by remember(selectedTarget) { mutableIntStateOf(selectedTarget.coerceIn(15, 500)) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.90f)
+                .widthIn(max = 430.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.80f), RoundedCornerShape(20.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(DakColors.GoldBright.copy(alpha = 0.16f))
+                            .border(1.dp, DakColors.GoldBright.copy(alpha = 0.7f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Flag,
+                            contentDescription = strings.matchTargetScore,
+                            tint = DakColors.GoldBright,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Text(
+                        text = strings.matchTargetScore,
+                        color = DakColors.GoldBright,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = strings.close,
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clickable(onClick = onDismiss),
+                )
+            }
+
+            TargetScoreSelector(
+                selectedTarget = draftTarget,
+                onTargetChanged = { newVal ->
+                    draftTarget = newVal
+                    onSelectTarget(newVal)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Button(
+                onClick = {
+                    onSelectTarget(draftTarget)
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = DakColors.GoldBright,
+                    contentColor = Color(0xFF261403),
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp),
+            ) {
+                Text(
+                    text = "${strings.save} (${strings.targetShortLabel}: $draftTarget)",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Black,
+                )
+            }
+        }
+    }
+}
+
 
 
 

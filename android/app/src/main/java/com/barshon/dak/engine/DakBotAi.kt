@@ -387,67 +387,57 @@ object DakBotAi {
         val suit: Suit,
         val suitCards: List<Card>,
         val trumpSuitScore: Double,
-        val expectedTeamTricks: Double,
+        val maxSafeBid: Int,
         val hasAce: Boolean,
         val hasKing: Boolean,
         val hasQueen: Boolean,
         val hasJack: Boolean,
     )
 
+    /**
+     * Exact 5-card suit valuation as potential trump:
+     * - Ace = 2.0, King = 1.5, Queen = 1.0, Jack = 0.5
+     * - +0.75 for each card beyond 2 in that suit
+     * - +1.0 for each off-suit Ace
+     * Max Safe Bid mapping:
+     * - score < 4.5  -> PASS (0)
+     * - 4.5 .. 5.99  -> up to 7
+     * - 6.0 .. 7.49  -> up to 8
+     * - 7.5 .. 8.99  -> up to 9
+     * - >= 9.0       -> up to 10
+     */
     private fun evaluateSuitAsTrump(hand: List<Card>, candidateSuit: Suit): SuitEvaluation {
-        val suitGroups = hand.groupBy { it.suit }
-        val trumpCards = suitGroups[candidateSuit].orEmpty()
-        val suitCount = trumpCards.size
+        val suitCards = hand.filter { it.suit == candidateSuit }
+        val suitCount = suitCards.size
 
-        val hasAce = trumpCards.any { it.rank == 14 }
-        val hasKing = trumpCards.any { it.rank == 13 }
-        val hasQueen = trumpCards.any { it.rank == 12 }
-        val hasJack = trumpCards.any { it.rank == 11 }
+        val hasAce = suitCards.any { it.rank == 14 }
+        val hasKing = suitCards.any { it.rank == 13 }
+        val hasQueen = suitCards.any { it.rank == 12 }
+        val hasJack = suitCards.any { it.rank == 11 }
 
-        var sideAces = 0
-        var protectedSideKings = 0
-        var sideVoids = 0
-        for (s in Suit.entries) {
-            if (s == candidateSuit) continue
-            val sc = suitGroups[s].orEmpty()
-            if (sc.isEmpty()) {
-                sideVoids++
-            } else {
-                if (sc.any { it.rank == 14 }) sideAces++
-                if (sc.any { it.rank == 13 } && sc.size >= 2) protectedSideKings++
-            }
+        val honorScore =
+            (if (hasAce) 2.0 else 0.0) +
+                (if (hasKing) 1.5 else 0.0) +
+                (if (hasQueen) 1.0 else 0.0) +
+                (if (hasJack) 0.5 else 0.0)
+
+        val extraLengthBonus = (suitCount - 2).coerceAtLeast(0) * 0.75
+        val offSuitAcesBonus = hand.count { it.suit != candidateSuit && it.rank == 14 } * 1.0
+        val totalScore = honorScore + extraLengthBonus + offSuitAcesBonus
+
+        val maxSafeBid = when {
+            totalScore < 4.5 -> 0
+            totalScore < 6.0 -> 7
+            totalScore < 7.5 -> 8
+            totalScore < 9.0 -> 9
+            else -> 10
         }
-
-        val trumpSuitScore =
-            (suitCount * 2.2) +
-                (if (hasAce) 2.5 else 0.0) +
-                (if (hasKing) 1.8 else 0.0) +
-                (if (hasQueen) 1.2 else 0.0) +
-                (if (hasJack) 0.7 else 0.0) +
-                (sideAces * 1.0) +
-                (sideVoids * 0.6)
-
-        val projectedTrumps = suitCount + ((13 - suitCount) * 0.28)
-        val topTrumpHonorBonus =
-            (if (hasAce) 1.20 else 0.0) +
-                (if (hasKing) 0.95 else 0.0) +
-                (if (hasQueen) 0.65 else 0.0) +
-                (if (hasJack) 0.30 else 0.0) +
-                (if (hasAce && hasKing) 0.25 else 0.0) +
-                when {
-                    suitCount >= 5 -> 1.10
-                    suitCount == 4 -> 0.45
-                    else -> 0.0
-                }
-        val trumpTricks = kotlin.math.min(projectedTrumps, 4.5) * 0.75 + topTrumpHonorBonus
-        val sideTricks = (sideAces * 0.9) + (protectedSideKings * 0.55)
-        val totalExpectedTricks = trumpTricks + sideTricks + 1.5
 
         return SuitEvaluation(
             suit = candidateSuit,
-            suitCards = trumpCards,
-            trumpSuitScore = trumpSuitScore,
-            expectedTeamTricks = totalExpectedTricks,
+            suitCards = suitCards,
+            trumpSuitScore = totalScore,
+            maxSafeBid = maxSafeBid,
             hasAce = hasAce,
             hasKing = hasKing,
             hasQueen = hasQueen,
@@ -457,14 +447,9 @@ object DakBotAi {
 
     private fun pickBestCandidateTrumpEval(hand: List<Card>): SuitEvaluation? {
         if (hand.isEmpty()) return null
-        val suitGroups = hand.groupBy { it.suit }
-        val hasMultiCardSuit = suitGroups.values.any { it.size >= 2 }
-        val eligibleSuits = if (hasMultiCardSuit) {
-            suitGroups.filterValues { it.size >= 2 }.keys.toList()
-        } else {
-            suitGroups.keys.toList()
-        }
-        return eligibleSuits.map { evaluateSuitAsTrump(hand, it) }.maxWithOrNull(
+        val presentSuits = Suit.entries.filter { suit -> hand.any { it.suit == suit } }
+        if (presentSuits.isEmpty()) return null
+        return presentSuits.map { evaluateSuitAsTrump(hand, it) }.maxWithOrNull(
             compareBy<SuitEvaluation> { it.trumpSuitScore }
                 .thenBy { it.suitCards.size }
                 .thenBy { it.suitCards.maxOfOrNull { c -> c.rank } ?: 0 }
@@ -472,9 +457,9 @@ object DakBotAi {
     }
 
     /**
-     * Pro Hidden Trump Suit Selection from initial 5 cards:
-     * Scores each suit by length, A/K/Q/J honors, side Aces, and side voids,
-     * strictly requiring `>= 2` cards in suit (never hiding a singleton) whenever any `>= 2` suit exists.
+     * Bot Trump Selection from initial 5 cards:
+     * Automatically selects the highest-scoring suit from its 5 cards and hides its lowest card
+     * so high honors remain active in hand until reveal.
      */
     fun chooseHiddenTrumpCard(hand: List<Card>): Card? {
         if (hand.isEmpty()) return null
@@ -483,10 +468,11 @@ object DakBotAi {
     }
 
     /**
-     * Disciplined Realistic Expected-Trick Bidding (`7..13` or `PASS`, plus mandatory Auto-7):
-     * - Opens `7` iff `floor(totalExpectedTricks) >= 7`
-     * - Overbids (`8..13`) ONLY when `floor(totalExpectedTricks) >= currentBid + 1` AND AI holds
-     *   `>= 3` trumps (or `A+K` of trump) in its initial 5 cards; otherwise `PASS`.
+     * Disciplined 5-Card Bot Bid Evaluation:
+     * - Evaluates all 4 suits using exact honor + length (>2) + off-suit Ace scoring
+     * - Maps best score to maxSafeBid (0=PASS, 7, 8, 9, or 10)
+     * - Increments strictly by +1 (`currentMinBid = (highestBid ?: 6) + 1`), never jumping wildly
+     * - Mandatory Dealer Auto-7 when first 3 players all PASS
      */
     fun computeBidDecision(
         hand: List<Card>,
@@ -498,26 +484,13 @@ object DakBotAi {
         if (hand.isEmpty()) return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
 
         val bestEval = pickBestCandidateTrumpEval(hand) ?: return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
-        val initialTrumpCount = bestEval.suitCards.size
-        val learnedAdj = if (profile.matchesObserved > 0) {
-            ((profile.bidAggressionWeight.toDouble() - 1.0) * 0.8).coerceIn(-0.25, 0.25)
-        } else {
-            0.0
-        }
-        val expectedFloor = kotlin.math.floor(bestEval.expectedTeamTricks + learnedAdj).toInt()
-
-        if (highestBid == null) {
-            return if (expectedFloor >= 7) {
-                DakRulesAndAi.AiBidDecision(BidActionType.BID, 7)
-            } else {
-                DakRulesAndAi.AiBidDecision(BidActionType.PASS)
-            }
+        val currentMinBid = if (highestBid == null) 7 else (highestBid + 1)
+        if (currentMinBid !in 7..13) {
+            return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }
 
-        val nextBid = highestBid + 1
-        val hasOverbidTrumpCore = initialTrumpCount >= 3 || (bestEval.hasAce && bestEval.hasKing)
-        return if (nextBid in 8..13 && expectedFloor >= nextBid && hasOverbidTrumpCore) {
-            DakRulesAndAi.AiBidDecision(BidActionType.BID, nextBid)
+        return if (bestEval.maxSafeBid >= currentMinBid) {
+            DakRulesAndAi.AiBidDecision(BidActionType.BID, currentMinBid)
         } else {
             DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }
@@ -688,40 +661,6 @@ object DakBotAi {
             return DakRulesAndAi.AiTrickDecision.PlayCard(legal.first())
         }
 
-        // Fast Endgame Minimax / Rollout Solver for final 5 tricks when trump is revealed
-        if (trump.isRevealed && activeTrumpSuit != null && hand.size in 2..5) {
-            val heuristicFallback = chooseTacticalCard(
-                seat = seat,
-                myTeam = myTeam,
-                hand = hand,
-                legal = legal,
-                currentTrickPlays = currentTrickPlays,
-                leadSuit = leadSuit,
-                trump = trump,
-                activeTrumpSuit = activeTrumpSuit,
-                ownKnownHidden = ownKnownHidden,
-                callingTeam = callingTeam,
-                bidderSeat = bidderSeat,
-                bidAmount = bidAmount,
-                memory = memory,
-                profile = profile,
-            )
-            val solvedCard = EndgameSolver.findBestMove(
-                mySeat = seat,
-                myHand = hand,
-                legal = legal,
-                currentTrickPlays = currentTrickPlays,
-                leadSuit = leadSuit,
-                activeTrumpSuit = activeTrumpSuit,
-                memory = memory,
-                tieBreakerPreferred = heuristicFallback,
-            )
-            if (solvedCard != null && legal.any { it.id == solvedCard.id }) {
-                return DakRulesAndAi.AiTrickDecision.PlayCard(solvedCard)
-            }
-            return DakRulesAndAi.AiTrickDecision.PlayCard(heuristicFallback)
-        }
-
         val chosen = chooseTacticalCard(
             seat = seat,
             myTeam = myTeam,
@@ -742,6 +681,12 @@ object DakBotAi {
         return DakRulesAndAi.AiTrickDecision.PlayCard(safeChosen)
     }
 
+    /**
+     * Hidden-Trump Reveal Decision when Bot is Void in Led Suit:
+     * - Case A: NEVER reveal trump if partner (`(botSeat + 2) % 4`) is currently winning the trick.
+     * - Case B: Opponent is winning -> trigger Reveal Trump iff bot holds a trump card that can win the trick
+     *   (if bot is the bidder who hid trump, the hidden card returns on reveal so bot is guaranteed to hold trump).
+     */
     private fun evaluateShowTrumpTiming(
         seat: SeatId,
         myTeam: TeamId,
@@ -756,44 +701,39 @@ object DakBotAi {
         ownKnownHidden: Card?,
     ): Boolean {
         val currentWinner = DakRulesAndAi.determineTrickWinner(currentTrickPlays, null)
-        val partnerWinning = currentWinner != null && currentWinner.seat.team == myTeam
-        val isLastToAct = currentTrickPlays.size == 3
+        val partnerSeat = SeatId.fromIndex((seat.seatIndex + 2) % 4)
+        val partnerWinning = currentWinner != null && currentWinner.seat == partnerSeat
 
-        // Never waste Show Trump when partner is already winning securely!
-        if (partnerWinning && currentWinner != null) {
-            val partnerMaster = memory.isMasterCard(currentWinner.card, hand, ownKnownHidden)
-            if (isLastToAct || partnerMaster || currentWinner.card.rank >= 13) {
-                return false
-            }
-            // In 3rd seat, if partner led Q/J/10 and 4th seat might beat, reveal only if bidder or aggressive
-            if (currentTrickPlays.size == 2 && currentWinner.card.rank >= 11) {
-                return false
-            }
+        // Case A: Partner is currently winning -> NEVER reveal or trump partner's winning trick!
+        if (partnerWinning) {
+            return false
         }
 
-        // If Bot is the bidder who hid trump:
-        // Reveal to ruff opponent's winner (or protect partner's vulnerable <= 10 lead in 3rd seat),
-        // provided we will have a trump card after our hidden card returns (which is guaranteed since we hid one!).
-        if (trump.hiddenBy == seat) {
-            return !partnerWinning || (currentTrickPlays.size == 2 && (currentWinner?.card?.rank ?: 0) <= 10)
+        // Case B: Opponent is currently winning & bot is void in led suit.
+        // Only reveal trump if bot holds a trump card that can cut and win this trick.
+        val hiddenSuit = trump.suit ?: trump.hiddenCard?.suit ?: return false
+        val willHaveTrumpAfterReveal = (trump.hiddenBy == seat && trump.hiddenCard != null) ||
+            hand.any { it.suit == hiddenSuit }
+        if (!willHaveTrumpAfterReveal) {
+            return false
         }
 
-        // Non-bidder opponent winning trick: reveal to take control cleanly
-        if (!partnerWinning) {
-            // Slight learned hesitation on very early tricks (tricks 1..2) when callingTeam is our own team
-            // and current opponent winner is below Queen so bidder keeps secrecy slightly longer if preferred
-            val holdEarly = trickNumber <= 2 &&
-                callingTeam == myTeam &&
-                profile.trumpRevealThreshold >= 0.68f &&
-                (currentWinner?.card?.rank ?: 0) < 12
-            return !holdEarly
-        }
-
-        return currentTrickPlays.size == 2 &&
-            (currentWinner?.card?.rank ?: 0) <= 9 &&
-            profile.trumpRevealThreshold <= 0.42f
+        // Note: Since trump is currently hidden, no revealed trump has been played yet;
+        // any trump card in bot's hand wins the trick if the lead suit is not the hidden trump suit
+        // (or if bot holds a trump higher than the led card if leadSuit == hiddenSuit, impossible since void).
+        return leadSuit != hiddenSuit
     }
 
+    /**
+     * Partner-Aware Tactical Card Play:
+     * - Case C (Leading): Lead unplayed non-trump Ace first; else if declarer with strong trumps (A/K) lead trump
+     *   to draw opponent trumps; else lead from longest suit.
+     * - Case A (Partner Winning): Follow suit with lowest-rank card; if void discard lowest-rank non-trump card
+     *   and NEVER trump partner's winning trick.
+     * - Case B (Opponent Winning):
+     *   * Follow suit: play lowest winning card (or safe Ace over high honor), else dump lowest-rank card.
+     *   * Void: play lowest trump higher than any table trump to ruff/cut, else discard lowest-rank non-trump card.
+     */
     private fun chooseTacticalCard(
         seat: SeatId,
         myTeam: TeamId,
@@ -810,7 +750,7 @@ object DakBotAi {
         memory: CardMemorySnapshot,
         profile: AiLearningProfile,
     ): Card {
-        // 1. LEADING A TRICK
+        // CASE C: BOT IS LEADING THE TRICK (first card on table)
         if (currentTrickPlays.isEmpty()) {
             return chooseBestLead(
                 seat = seat,
@@ -827,264 +767,121 @@ object DakBotAi {
             )
         }
 
-        // 2. FOLLOWING / VOID IN TRICK
+        val partnerSeat = SeatId.fromIndex((seat.seatIndex + 2) % 4)
         val currentWinner = DakRulesAndAi.determineTrickWinner(currentTrickPlays, activeTrumpSuit)
-        val partnerWinning = currentWinner != null && currentWinner.seat.team == myTeam
-        val seatPosition = currentTrickPlays.size + 1 // 2=2nd, 3=3rd, 4=4th
+        val partnerWinning = currentWinner != null && currentWinner.seat == partnerSeat
+        val seatPosition = currentTrickPlays.size + 1 // 2, 3, or 4
         val isLastToAct = seatPosition == 4
-        val hasLeadSuit = leadSuit != null && hand.any { it.suit == leadSuit }
+        val hasLeadSuit = leadSuit != null && legal.any { it.suit == leadSuit }
 
-        // 2A. MUST FOLLOW LEAD SUIT
+        // ============================================================
+        // FOLLOW SUIT (bot holds cards of the led suit)
+        // ============================================================
         if (hasLeadSuit && leadSuit != null) {
             val asc = legal.sortedBy { it.rank }
-            val winnerCutWithTrump = activeTrumpSuit != null &&
+
+            // CASE A: Partner is currently winning the trick (3rd/4th to act, or winning with Ace/high trump)
+            if (partnerWinning && currentWinner != null) {
+                val partnerWithHighCard = currentWinner.card.rank == 14 ||
+                    (activeTrumpSuit != null && currentWinner.card.suit == activeTrumpSuit)
+                if (seatPosition >= 3 || partnerWithHighCard) {
+                    // Never waste Ace/King over partner's winning card -> play lowest-rank legal card
+                    return asc.first()
+                }
+            }
+
+            // CASE B: Opponent is currently winning the trick
+            val opponentCutWithTrump = activeTrumpSuit != null &&
                 currentWinner != null &&
                 currentWinner.card.suit == activeTrumpSuit &&
                 leadSuit != activeTrumpSuit
 
-            if (partnerWinning && currentWinner != null) {
-                val fourthSeat = seat.nextRightSeat()
-                val fourthVoidInLead = memory.isSeatVoidIn(fourthSeat, leadSuit)
-                val fourthCanRuff = activeTrumpSuit != null &&
-                    leadSuit != activeTrumpSuit &&
-                    fourthVoidInLead &&
-                    !memory.isSeatVoidIn(fourthSeat, activeTrumpSuit) &&
-                    memory.unseenCountInSuit(activeTrumpSuit, hand, ownKnownHidden) > 0
-                val partnerMaster = memory.isMasterCard(currentWinner.card, hand, ownKnownHidden)
-
-                val partnerSafe = isLastToAct ||
-                    winnerCutWithTrump ||
-                    (partnerMaster && !fourthCanRuff) ||
-                    (seatPosition == 3 && currentWinner.card.rank >= 13 && !fourthCanRuff)
-
-                if (partnerSafe) {
-                    // Partner winning safely -> conserve high cards, play lowest
-                    return asc.first()
-                }
-
-                // 3rd Seat Third-Hand High: partner led low/medium; beat current winner & force 4th seat's Ace/highest!
-                if (seatPosition == 3) {
-                    val beatingPartner = asc.filter { it.rank > currentWinner.card.rank }
-                    if (beatingPartner.isNotEmpty() && !fourthCanRuff) {
-                        val highestInSuit = beatingPartner.last()
-                        // If we hold touching top sequence (e.g. K-Q or Q-J), play lowest of the touching top honors!
-                        return lowestOfTouchingTopGroup(asc, highestInSuit)
-                    }
-                }
+            if (opponentCutWithTrump) {
+                // Cannot beat opponent's trump while forced to follow a non-trump suit -> dump lowest
                 return asc.first()
             }
 
-            // Opponent cut with trump on non-trump lead -> cannot overtake in follow-suit, dump lowest
-            if (winnerCutWithTrump) {
+            val highestTableRank = currentWinner?.card?.rank ?: 0
+            val beatingCards = asc.filter { it.rank > highestTableRank }
+            if (beatingCards.isEmpty()) {
+                // Cannot beat current table card -> dump lowest-rank card of led suit
                 return asc.first()
             }
-
-            val targetRank = currentWinner?.card?.rank ?: 0
-            val beating = asc.filter { it.rank > targetRank }
 
             if (isLastToAct) {
-                // 4th Seat: win as cheaply as possible if opponent is winning, else dump lowest
-                return beating.firstOrNull() ?: asc.first()
+                // 4th to act: win as cheaply as possible with the lowest card that still beats the table
+                return beatingCards.first()
             }
 
-            if (seatPosition == 2) {
-                // 2nd Seat: Second-Hand Low by default!
-                // Only play high if holding a guaranteed master over opponent's high lead (e.g. Ace over K/Q)
-                // or a promoted master in suit when 2nd seat needs to seize lead.
-                val oppLedRank = currentTrickPlays.first().card.rank
-                val beatingMaster = beating.firstOrNull { memory.isMasterCard(it, hand, ownKnownHidden) }
-                if (beatingMaster != null && (oppLedRank >= 12 || (beatingMaster.rank == 14 && oppLedRank >= 11))) {
-                    return beatingMaster
-                }
-                return asc.first()
+            // 2nd or 3rd to act: if safe Ace is available against opponent's high card (Q/K) and nobody behind can ruff,
+            // cash the Ace safely; otherwise play the lowest winning card.
+            val safeAce = beatingCards.firstOrNull { it.rank == 14 }
+            val oppBehindCanRuff = activeTrumpSuit != null &&
+                leadSuit != activeTrumpSuit &&
+                memory.canOpponentBehindOverRuff(
+                    mySeat = seat,
+                    currentTrickPlays = currentTrickPlays,
+                    leadSuit = leadSuit,
+                    activeTrumpSuit = activeTrumpSuit,
+                    myHand = hand,
+                    knownHiddenCard = ownKnownHidden,
+                )
+            if (safeAce != null && highestTableRank >= 12 && !oppBehindCanRuff) {
+                return safeAce
             }
-
-            // 3rd Seat & Opponent (2nd seat) overtook Partner's lead:
-            if (beating.isNotEmpty()) {
-                val fourthSeat = seat.nextRightSeat()
-                val fourthCanRuff = activeTrumpSuit != null &&
-                    leadSuit != activeTrumpSuit &&
-                    memory.isSeatVoidIn(fourthSeat, leadSuit) &&
-                    !memory.isSeatVoidIn(fourthSeat, activeTrumpSuit)
-                if (!fourthCanRuff) {
-                    val masterWin = beating.firstOrNull { memory.isMasterCard(it, hand, ownKnownHidden) }
-                    if (masterWin != null) return masterWin
-                    // Force 4th seat's highest card using lowest of top touching honors that beats 2nd seat
-                    val highest = beating.last()
-                    val thirdHandCard = lowestOfTouchingTopGroup(asc, highest)
-                    if (thirdHandCard.rank > targetRank) return thirdHandCard
-                }
-                return beating.first()
-            }
-
-            return asc.first()
+            return beatingCards.first()
         }
 
-        // 2B. VOID IN LEAD SUIT — UNIFIED SHOW-TRUMP SAME-TURN OR REGULAR RUFF / SLOUGH
+        // ============================================================
+        // VOID IN LED SUIT
+        // ============================================================
         val myTrumps = if (activeTrumpSuit != null) {
             legal.filter { it.suit == activeTrumpSuit }.sortedBy { it.rank }
         } else {
             emptyList()
         }
-
-        // Same-turn unified Show-Trump play: any trump card is legal if held (must beat winning trump if any)
-        if (trump.isRevealed && trump.mustPlayRevealerSeat == seat && myTrumps.isNotEmpty() && activeTrumpSuit != null) {
-            return chooseOptimalRuffCard(
-                mySeat = seat,
-                myTrumps = myTrumps,
-                currentTrickPlays = currentTrickPlays,
-                currentWinner = currentWinner,
-                leadSuit = leadSuit,
-                activeTrumpSuit = activeTrumpSuit,
-                hand = hand,
-                ownKnownHidden = ownKnownHidden,
-                memory = memory,
-            )
-        }
-
-        if (partnerWinning && currentWinner != null) {
-            val partnerCutWithTrump = activeTrumpSuit != null && currentWinner.card.suit == activeTrumpSuit
-            val partnerMaster = memory.isMasterCard(currentWinner.card, hand, ownKnownHidden)
-            val oppBehindVoidInLead = leadSuit != null && memory.remainingOpponentsAfterMe(seat, currentTrickPlays)
-                .any { memory.isSeatVoidIn(it, leadSuit) }
-
-            val partnerSafe = isLastToAct ||
-                partnerCutWithTrump ||
-                (partnerMaster && !oppBehindVoidInLead) ||
-                (seatPosition == 3 && currentWinner.card.rank >= 13 && !oppBehindVoidInLead)
-
-            if (partnerSafe || myTrumps.isEmpty()) {
-                // Partner winning safely (especially 4th seat!) -> slough from 1-2 card weak side suit to build void!
-                return chooseSmartDiscard(hand, legal, activeTrumpSuit, ownKnownHidden, memory, callingTeam != null && callingTeam != myTeam)
-            }
-
-            // Partner's lead is vulnerable in 2nd/3rd seat and opponent behind threatens -> ruff smartly
-            if (myTrumps.first().rank <= 11 || oppBehindVoidInLead) {
-                return chooseOptimalRuffCard(
-                    mySeat = seat,
-                    myTrumps = myTrumps,
-                    currentTrickPlays = currentTrickPlays,
-                    currentWinner = currentWinner,
-                    leadSuit = leadSuit,
-                    activeTrumpSuit = activeTrumpSuit,
-                    hand = hand,
-                    ownKnownHidden = ownKnownHidden,
-                    memory = memory,
-                )
-            }
-            return chooseSmartDiscard(hand, legal, activeTrumpSuit, ownKnownHidden, memory, callingTeam != null && callingTeam != myTeam)
-        }
-
-        // Opponent is winning & we are void in lead suit
-        if (myTrumps.isNotEmpty() && activeTrumpSuit != null) {
-            val winnerIsTrump = currentWinner?.card?.suit == activeTrumpSuit
-            if (winnerIsTrump && currentWinner != null) {
-                val overTrumps = myTrumps.filter { it.rank > currentWinner.card.rank }
-                if (overTrumps.isEmpty()) {
-                    // Cannot over-trump -> NEVER waste a losing trump; slough intelligently
-                    return chooseSmartDiscard(hand, legal, activeTrumpSuit, ownKnownHidden, memory, callingTeam != null && callingTeam != myTeam)
-                }
-                return chooseOptimalRuffCard(
-                    mySeat = seat,
-                    myTrumps = overTrumps,
-                    currentTrickPlays = currentTrickPlays,
-                    currentWinner = currentWinner,
-                    leadSuit = leadSuit,
-                    activeTrumpSuit = activeTrumpSuit,
-                    hand = hand,
-                    ownKnownHidden = ownKnownHidden,
-                    memory = memory,
-                )
-            }
-
-            return chooseOptimalRuffCard(
-                mySeat = seat,
-                myTrumps = myTrumps,
-                currentTrickPlays = currentTrickPlays,
-                currentWinner = currentWinner,
-                leadSuit = leadSuit,
-                activeTrumpSuit = activeTrumpSuit,
-                hand = hand,
-                ownKnownHidden = ownKnownHidden,
-                memory = memory,
-            )
-        }
-
-        return chooseSmartDiscard(hand, legal, activeTrumpSuit, ownKnownHidden, memory, callingTeam != null && callingTeam != myTeam)
-    }
-
-    /**
-     * Lowest of touching equal cards starting at `topCard` (e.g., plays Q from K-Q, J from Q-J-10).
-     */
-    private fun lowestOfTouchingTopGroup(ascSuit: List<Card>, topCard: Card): Card {
-        var current = topCard
-        for (i in ascSuit.lastIndex downTo 0) {
-            val cand = ascSuit[i]
-            if (cand.rank < current.rank) {
-                if (current.rank - cand.rank == 1 && cand.rank >= 10) {
-                    current = cand
-                } else {
-                    break
-                }
-            }
-        }
-        return current
-    }
-
-    /**
-     * Smart Trump Cutting & Over-Ruff Prevention:
-     * - Normally ruffs with the lowest winning trump (`candidates.first()`).
-     * - If an unplayed opponent behind us is deduced ALSO void in `leadSuit` and can over-ruff,
-     *   steps up to a higher trump (`J`/`Q`/`K`, or highest safe honor < unseen master or master itself)
-     *   to prevent a cheap over-ruff!
-     */
-    private fun chooseOptimalRuffCard(
-        mySeat: SeatId,
-        myTrumps: List<Card>,
-        currentTrickPlays: List<TrickPlay>,
-        currentWinner: TrickPlay?,
-        leadSuit: Suit?,
-        activeTrumpSuit: Suit?,
-        hand: List<Card>,
-        ownKnownHidden: Card?,
-        memory: CardMemorySnapshot,
-    ): Card {
-        val sortedAsc = myTrumps.sortedBy { it.rank }
-        val minRequiredRank = if (activeTrumpSuit != null && currentWinner?.card?.suit == activeTrumpSuit) {
-            currentWinner.card.rank + 1
+        val nonTrumpLegal = if (activeTrumpSuit != null) {
+            legal.filter { it.suit != activeTrumpSuit }
         } else {
-            2
-        }
-        val winningTrumps = sortedAsc.filter { it.rank >= minRequiredRank }.ifEmpty { sortedAsc }
-
-        val overRuffThreat = memory.canOpponentBehindOverRuff(
-            mySeat = mySeat,
-            currentTrickPlays = currentTrickPlays,
-            leadSuit = leadSuit,
-            activeTrumpSuit = activeTrumpSuit,
-            myHand = hand,
-            knownHiddenCard = ownKnownHidden,
-        )
-
-        if (overRuffThreat && winningTrumps.size >= 2) {
-            // Guard against over-ruff with J / Q / K (or top trump honor if needed)
-            val guardHonor = winningTrumps.lastOrNull { it.rank in 11..13 }
-                ?: winningTrumps.firstOrNull { memory.isMasterCard(it, hand, ownKnownHidden) }
-                ?: winningTrumps.last()
-            return guardHonor
+            legal
         }
 
-        // Standard: win cheaply with lowest winning trump
-        return winningTrumps.first()
+        // Same-turn unified Show-Trump legal obligation (bot just revealed trump and must play a trump if held)
+        if (trump.isRevealed && trump.mustPlayRevealerSeat == seat && myTrumps.isNotEmpty() && activeTrumpSuit != null) {
+            val highestTableTrumpRank = currentTrickPlays
+                .filter { it.card.suit == activeTrumpSuit }
+                .maxOfOrNull { it.card.rank } ?: 0
+            val winningTrumps = myTrumps.filter { it.rank > highestTableTrumpRank }
+            return winningTrumps.firstOrNull() ?: myTrumps.first()
+        }
+
+        // CASE A: Partner is currently winning -> NEVER trump partner's winning trick!
+        // Discard the lowest-rank non-trump card.
+        if (partnerWinning) {
+            return nonTrumpLegal.minByOrNull { it.rank } ?: legal.minByOrNull { it.rank } ?: legal.first()
+        }
+
+        // CASE B: Opponent is currently winning & bot is void in led suit
+        if (activeTrumpSuit != null && myTrumps.isNotEmpty()) {
+            val highestTableTrumpRank = currentTrickPlays
+                .filter { it.card.suit == activeTrumpSuit }
+                .maxOfOrNull { it.card.rank } ?: 0
+            val winningTrumps = myTrumps.filter { it.rank > highestTableTrumpRank }
+            if (winningTrumps.isNotEmpty()) {
+                // Ruff / cut with the lowest winning trump higher than any trump on the table
+                return winningTrumps.first()
+            }
+        }
+
+        // Cannot beat with trump (or no trumps / trump hidden) -> discard lowest-rank non-trump card
+        return nonTrumpLegal.minByOrNull { it.rank } ?: legal.minByOrNull { it.rank } ?: legal.first()
     }
 
     /**
-     * Opening Lead Mastery:
-     * - Bot's Team Won Bid & Trump Revealed: lead high trumps (A/K/Q) immediately to bleed opponents' trumps
-     *   before cashing side Aces/Kings.
-     * - Bot's Team Won Bid & Trump Hidden: cash unbid side-suit Aces first, or lead from a strong 4+ card side suit.
-     * - Opponents Won Bid (Defending): cash unbid side-suit Aces early, lead a singleton or doubleton to create
-     *   immediate ruffing voids, and avoid leading the bidder's suspected/revealed trump suit.
+     * CASE C — Leading the Trick (first card on table):
+     * 1. Lead an unplayed Ace of a non-trump suit first.
+     * 2. If bot's team is the declarer and holds strong trumps (A/K), lead trump to draw out opponent trumps.
+     * 3. Otherwise lead from bot's longest suit.
      */
     private fun chooseBestLead(
         seat: SeatId,
@@ -1099,141 +896,57 @@ object DakBotAi {
         memory: CardMemorySnapshot,
         profile: AiLearningProfile,
     ): Card {
-        val botTeamWonBid = callingTeam == myTeam
-        val defending = callingTeam != null && callingTeam != myTeam
-
+        val isDeclarerTeam = callingTeam == myTeam
         val myTrumps = if (activeTrumpSuit != null) {
             legal.filter { it.suit == activeTrumpSuit }.sortedByDescending { it.rank }
         } else {
             emptyList()
         }
-        val nonTrumpLegal = legal.filter { it.suit != activeTrumpSuit }.ifEmpty { legal }
-        val suspectedBidderTrump = if (defending) {
-            memory.inferSuspectedBidderTrumpSuit(bidderSeat, activeTrumpSuit, hand, ownKnownHidden)
-        } else {
-            ownKnownHidden?.suit
+        val nonTrumpLegal = legal.filter { card ->
+            card.suit != activeTrumpSuit && card.suit != ownKnownHidden?.suit
+        }.ifEmpty {
+            legal.filter { it.suit != activeTrumpSuit }.ifEmpty { legal }
         }
 
-        // CASE 1: BOT'S TEAM WON THE BID & TRUMP REVEALED -> Bleed Opponents' Trumps First!
-        if (botTeamWonBid && activeTrumpSuit != null && myTrumps.isNotEmpty()) {
-            val unseenTrumps = memory.unseenCountInSuit(activeTrumpSuit, hand, ownKnownHidden)
-            val oppHoldTrumps = memory.opponentsLikelyHoldingSuit(seat, activeTrumpSuit, hand, ownKnownHidden)
-            if (oppHoldTrumps && unseenTrumps > 0) {
-                val topTrump = myTrumps.first()
-                // Lead high trumps (A/K/Q or master trump) immediately to draw opponent trumps
-                if (topTrump.rank >= 12 || memory.isMasterCard(topTrump, hand, ownKnownHidden)) {
-                    return topTrump
-                }
-                // Or lead low trump toward partner's likely trump control if we have 3+ trumps
-                if (myTrumps.size >= 3 && !memory.isPartnerVoidIn(seat, activeTrumpSuit)) {
-                    return myTrumps.last()
-                }
-            }
-        }
-
-        // CASE 2: CASH SAFE SIDE-SUIT ACES & PROMOTED MASTERS (both Declarer after trumps & Defender early cash)
-        val masterNonTrumps = nonTrumpLegal.filter { card ->
-            memory.isMasterCard(card, hand, ownKnownHidden) &&
-                card.suit != ownKnownHidden?.suit &&
-                (!defending || card.suit != suspectedBidderTrump)
-        }.sortedByDescending { it.rank }
-
-        if (masterNonTrumps.isNotEmpty() && profile.leadHighCardWeight >= 0.80f) {
-            val safeMaster = masterNonTrumps.firstOrNull { card ->
-                val oppVoid = memory.anyOpponentVoidIn(seat, card.suit)
+        // 1. Lead an unplayed Ace of a non-trump suit first
+        val nonTrumpAces = nonTrumpLegal.filter { it.rank == 14 }
+        if (nonTrumpAces.isNotEmpty()) {
+            val safeAce = nonTrumpAces.firstOrNull { ace ->
                 val oppCanRuff = activeTrumpSuit != null &&
-                    oppVoid &&
+                    memory.anyOpponentVoidIn(seat, ace.suit) &&
                     memory.opponentsLikelyHoldingSuit(seat, activeTrumpSuit, hand, ownKnownHidden)
                 !oppCanRuff
             }
-            if (safeMaster != null) return safeMaster
+            return safeAce ?: nonTrumpAces.first()
         }
 
-        // CASE 3: BOT'S TEAM WON BID & TRUMP STILL HIDDEN -> Lead strong 4+ card side suit to force out opponent cards
-        if (botTeamWonBid && activeTrumpSuit == null) {
-            val nonHiddenSuits = nonTrumpLegal
-                .filter { it.suit != ownKnownHidden?.suit }
-                .groupBy { it.suit }
-            val strongFourPlus = nonHiddenSuits.values
-                .filter { it.size >= 4 }
-                .maxByOrNull { cards ->
-                    cards.size * 10 + cards.count { it.rank >= 11 } * 4
-                }
-            if (strongFourPlus != null) {
-                val desc = strongFourPlus.sortedByDescending { it.rank }
-                if (desc.size >= 2 && desc[0].rank >= 12 && desc[0].rank - desc[1].rank == 1) {
-                    return desc.first() // K from K-Q-x-x or Q from Q-J-x-x
-                }
-                return desc.last() // 4th-best/low from long suit to preserve K/Q tenace
+        // 2. If bot's team is the declarer and holds strong trumps (A/K), lead trump to draw out opponent trumps
+        if (isDeclarerTeam && activeTrumpSuit != null && myTrumps.isNotEmpty()) {
+            val strongTrump = myTrumps.firstOrNull { it.rank >= 13 } // Ace (14) or King (13)
+            val unseenTrumps = memory.unseenCountInSuit(activeTrumpSuit, hand, ownKnownHidden)
+            val oppLikelyHoldTrumps = memory.opponentsLikelyHoldingSuit(seat, activeTrumpSuit, hand, ownKnownHidden)
+            if (strongTrump != null && unseenTrumps > 0 && oppLikelyHoldTrumps) {
+                return strongTrump
             }
         }
 
-        // CASE 4: DEFENDING (OPPONENTS WON BID) -> Lead Singleton or Doubleton to build immediate ruffing void!
-        if (defending) {
-            // Feed partner's already-known void first if trump revealed and partner isn't out of trump
-            if (activeTrumpSuit != null && !memory.isPartnerVoidIn(seat, activeTrumpSuit)) {
-                val feedPartner = nonTrumpLegal.firstOrNull { c ->
-                    c.suit != activeTrumpSuit &&
-                        memory.isPartnerVoidIn(seat, c.suit) &&
-                        !memory.isMasterCard(c, hand, ownKnownHidden)
-                }
-                if (feedPartner != null) return feedPartner
-            }
+        // 3. Otherwise lead from bot's longest suit
+        val grouped = nonTrumpLegal.groupBy { it.suit }
+        val longestSuitCards = grouped.values.maxWithOrNull(
+            compareBy<List<Card>> { it.size }
+                .thenBy { cards -> cards.maxOfOrNull { it.rank } ?: 0 }
+                .thenBy { cards -> cards.sumOf { it.rank } }
+        ) ?: nonTrumpLegal
 
-            // Prefer non-trump singleton (non-A/K) when avoiding bidder's suspected trump suit
-            val defPool = nonTrumpLegal.filter { it.suit != suspectedBidderTrump }.ifEmpty { nonTrumpLegal }
-            val defGroups = defPool.groupBy { it.suit }
-
-            val singleton = defGroups.values
-                .filter { it.size == 1 && it.first().rank <= 11 }
-                .minByOrNull { it.first().rank }
-                ?.first()
-            if (singleton != null) return singleton
-
-            val doubleton = defGroups.values
-                .filter { it.size == 2 && it.none { c -> c.rank >= 13 } }
-                .minByOrNull { it.sumOf { c -> c.rank } }
-                ?.minByOrNull { it.rank }
-            if (doubleton != null) return doubleton
+        val desc = longestSuitCards.sortedByDescending { it.rank }
+        // If holding a master card in the longest suit (e.g. promoted King after Ace played), cash it;
+        // if holding touching top honors (K-Q or Q-J), lead the top honor; otherwise lead lowest of longest suit.
+        val masterInLongest = desc.firstOrNull { memory.isMasterCard(it, hand, ownKnownHidden) }
+        if (masterInLongest != null) return masterInLongest
+        if (desc.size >= 2 && desc[0].rank >= 12 && desc[0].rank - desc[1].rank == 1) {
+            return desc.first()
         }
-
-        // CASE 5: Feed Partner's Known Void (for Declarers too once trumps pulled or side short)
-        if (activeTrumpSuit != null && !memory.isPartnerVoidIn(seat, activeTrumpSuit)) {
-            val partnerVoidCard = nonTrumpLegal.filter { card ->
-                memory.isPartnerVoidIn(seat, card.suit) &&
-                    !memory.isMasterCard(card, hand, ownKnownHidden) &&
-                    memory.opponentsLikelyHoldingSuit(seat, card.suit, hand, ownKnownHidden)
-            }.minByOrNull { it.rank }
-            if (partnerVoidCard != null) return partnerVoidCard
-        }
-
-        // CASE 6: Touching Honor Sequence Lead (K-Q, Q-J, J-10) avoiding bidder's suspected trump
-        val groupedBySuit = nonTrumpLegal.groupBy { it.suit }
-        val seqLead = groupedBySuit.entries
-            .filter { (suit, _) -> !defending || suit != suspectedBidderTrump }
-            .mapNotNull { (_, suitCards) ->
-                val desc = suitCards.sortedByDescending { it.rank }
-                if (desc.size >= 2 && desc[0].rank >= 11 && desc[0].rank - desc[1].rank == 1) {
-                    val oppCanRuff = activeTrumpSuit != null &&
-                        memory.anyOpponentVoidIn(seat, desc[0].suit) &&
-                        memory.opponentsLikelyHoldingSuit(seat, activeTrumpSuit, hand, ownKnownHidden)
-                    if (!oppCanRuff) desc.first() else null
-                } else null
-            }
-            .maxByOrNull { it.rank }
-        if (seqLead != null && profile.leadHighCardWeight >= 0.90f) return seqLead
-
-        // CASE 7: Safe Long Suit Lead (avoiding bidder's suspected trump & avoiding leading into opponent ruffs)
-        val rankedSuits = groupedBySuit.entries.sortedByDescending { (suit, cards) ->
-            var score = cards.size * 10
-            if (defending && suit == suspectedBidderTrump) score -= 35
-            if (suit == ownKnownHidden?.suit) score -= 24
-            if (activeTrumpSuit != null && memory.anyOpponentVoidIn(seat, suit)) score -= 20
-            if (cards.size == 2 && cards.any { it.rank in 12..13 } && cards.none { it.rank == 14 }) score -= 8
-            score
-        }
-        val chosenGroup = rankedSuits.firstOrNull()?.value ?: nonTrumpLegal
-        return chosenGroup.minByOrNull { it.rank } ?: legal.first()
+        return desc.lastOrNull() ?: legal.first()
     }
 
     /**

@@ -64,6 +64,7 @@ import com.barshon.dak.ui.components.RulesModal
 import com.barshon.dak.ui.components.ScoreboardModal
 import com.barshon.dak.ui.components.SettingsModal
 import com.barshon.dak.ui.components.TableThemeModal
+import com.barshon.dak.ui.components.TargetPointsModal
 import com.barshon.dak.ui.screens.GameTableScreen
 import com.barshon.dak.ui.screens.HomeScreen
 import com.barshon.dak.ui.screens.LaunchWelcomeScreen
@@ -287,6 +288,7 @@ fun DakGameRoot(
     var rulesOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var tableThemesOpen by remember { mutableStateOf(false) }
+    var targetPointsOpen by remember { mutableStateOf(false) }
     var leaderboardOpen by remember { mutableStateOf(false) }
     var howToPlayOpen by remember { mutableStateOf(false) }
     var privateLobbyOpen by remember { mutableStateOf(false) }
@@ -369,12 +371,14 @@ fun DakGameRoot(
                         avatarIndex = state.avatarIndex,
                         localAvatarBase64 = state.localAvatarBase64,
                         savedScore = state.cumulativePoints[TeamId.X] ?: 0,
+                        matchTargetScore = state.matchTargetScore,
                         activeTableTheme = state.activeTableTheme,
                         unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
                         dailyChallenge = state.dailyChallenge,
                         remoteAd = remoteAd,
                         remoteAdBitmap = remoteAdBitmap,
                         onOpenProfile = { profileOpen = true },
+                        onOpenTargetPoints = { targetPointsOpen = true },
                         onOpenRules = { rulesOpen = true },
                         onOpenSettings = { settingsOpen = true },
                         onOpenTableThemes = { tableThemesOpen = true },
@@ -510,6 +514,14 @@ fun DakGameRoot(
                 )
             }
 
+            if (targetPointsOpen) {
+                TargetPointsModal(
+                    selectedTarget = state.matchTargetScore,
+                    onSelectTarget = { pts -> viewModel.updateMatchTargetScore(pts) },
+                    onDismiss = { targetPointsOpen = false },
+                )
+            }
+
             if (privateLobbyOpen) {
                 PrivateLobbyModal(
                     room = state.privateRoom,
@@ -528,6 +540,8 @@ fun DakGameRoot(
                     onRegenerateCode = { viewModel.regeneratePrivateRoomCode() },
                     onStartMatch = { viewModel.startPrivateMatch() },
                     isMatchStarted = state.phase != GamePhase.TITLE,
+                    matchTargetScore = state.matchTargetScore,
+                    onChangeMatchTargetScore = { pts -> viewModel.updateMatchTargetScore(pts) },
                     onSeatClick = { seat -> viewModel.onLobbySeatClicked(seat) },
                     onRespondSwapRequest = { accepted -> viewModel.respondToSeatSwapRequest(accepted) },
                     onShuffleTeams = { viewModel.shuffleLobbyTeams() },

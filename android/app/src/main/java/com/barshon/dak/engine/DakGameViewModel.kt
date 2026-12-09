@@ -408,13 +408,22 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             this[curr.privateRoom.localSeat] = realName
                         }
                     }
+                    val resolvedTarget = if (
+                        curr.phase != GamePhase.TITLE &&
+                        curr.matchMode == MatchMode.PRIVATE &&
+                        !curr.privateRoom.isHost
+                    ) {
+                        curr.matchTargetScore.coerceIn(15, 500)
+                    } else {
+                        prefs.matchTargetScore.coerceIn(15, 500)
+                    }
                     curr.copy(
                         isPrefsLoaded = true,
                         localPlayerName = realName,
                         playerNames = updatedNames,
                         teamNames = updatedTeams,
                         avatarIndex = prefs.avatarIndex,
-                        matchTargetScore = prefs.matchTargetScore,
+                        matchTargetScore = resolvedTarget,
                         soundEnabled = prefs.soundEnabled,
                         vibrationEnabled = prefs.vibrationEnabled,
                         musicEnabled = prefs.musicEnabled,
@@ -728,6 +737,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(pendingInviteRoomCode = null) }
     }
 
+    fun updateMatchTargetScore(targetScore: Int) {
+        val cleanTarget = targetScore.coerceIn(15, 500)
+        sfx.haptic(10)
+        _uiState.update { it.copy(matchTargetScore = cleanTarget) }
+        _pureState.value = _pureState.value.copy(targetScore = cleanTarget)
+        viewModelScope.launch {
+            prefsRepo.saveMatchTargetScore(cleanTarget)
+        }
+    }
+
     fun updateSettings(
         soundEnabled: Boolean,
         vibrationEnabled: Boolean,
@@ -735,16 +754,32 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         teamXName: String,
         teamYName: String,
     ) {
+        val cleanTarget = matchTargetScore.coerceIn(15, 500)
+        val cleanTeamX = teamXName.trim().take(14).ifEmpty { "Team X" }
+        val cleanTeamY = teamYName.trim().take(14).ifEmpty { "Team Y" }
         sfx.soundEnabled = soundEnabled
         sfx.vibrationEnabled = vibrationEnabled
         sfx.haptic(10)
+        _uiState.update { curr ->
+            curr.copy(
+                soundEnabled = soundEnabled,
+                vibrationEnabled = vibrationEnabled,
+                matchTargetScore = cleanTarget,
+                teamNames = if (curr.matchMode == MatchMode.OFFLINE) {
+                    mapOf(TeamId.X to cleanTeamX, TeamId.Y to cleanTeamY)
+                } else {
+                    curr.teamNames
+                },
+            )
+        }
+        _pureState.value = _pureState.value.copy(targetScore = cleanTarget)
         viewModelScope.launch {
             prefsRepo.saveSettings(
                 soundEnabled = soundEnabled,
                 vibrationEnabled = vibrationEnabled,
-                matchTargetScore = matchTargetScore,
-                teamXName = teamXName,
-                teamYName = teamYName,
+                matchTargetScore = cleanTarget,
+                teamXName = cleanTeamX,
+                teamYName = cleanTeamY,
             )
         }
     }
@@ -3647,6 +3682,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 TeamId.X to pure.teamScores.first,
                 TeamId.Y to pure.teamScores.second,
             ),
+            matchTargetScore = pure.targetScore.coerceIn(15, 500),
             matchWinnerTeam = pure.winnerTeam?.let { if (it == 0) TeamId.X else TeamId.Y },
         )
     }
@@ -3663,8 +3699,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         when (action) {
             is EngineAction.StartRound -> {
                 clientAnimJob?.cancel()
+                val resolvedTarget = if (action.targetScore > 0) {
+                    action.targetScore.coerceIn(15, 500)
+                } else {
+                    currUi.matchTargetScore.coerceIn(15, 500)
+                }
                 val startWithScores = action.copy(
-                    targetScore = currUi.matchTargetScore,
+                    targetScore = resolvedTarget,
                     initialTeamScores = if (action.keepHistory) {
                         (currUi.cumulativePoints[TeamId.X] ?: 0) to (currUi.cumulativePoints[TeamId.Y] ?: 0)
                     } else {
@@ -3702,6 +3743,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     curr.copy(
                         phase = GamePhase.DEALING_WAVE_1,
                         matchMode = MatchMode.PRIVATE,
+                        matchTargetScore = resolvedTarget,
                         roundNumber = started.roundNumber,
                         dealerSeat = dealer,
                         hands = SeatId.entries.associateWith { emptyList() },
@@ -4957,11 +4999,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         } else {
             0 to 0
         }
+        val resolvedTarget = currSnap.matchTargetScore.coerceIn(15, 500)
         val startAction = EngineAction.StartRound(
             seed = chosenSeed,
             dealerSeat = dealerSeat.seatIndex,
             roundNumber = roundNumber,
-            targetScore = currSnap.matchTargetScore,
+            targetScore = resolvedTarget,
             initialTeamScores = initialScores,
             keepHistory = keepHistory,
         )
@@ -4982,6 +5025,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             curr.copy(
                 phase = GamePhase.DEALING_WAVE_1,
                 matchMode = mode,
+                matchTargetScore = resolvedTarget,
                 localSeat = resolvedLocalSeat,
                 roundNumber = roundNumber,
                 dealerSeat = dealerSeat,
@@ -5183,12 +5227,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         val curr = _uiState.value
         if (curr.phase != GamePhase.BIDDING) return false
+        if (curr.currentBidderIndex !in 0..3) return false
+        val expectedSeat = SeatId.fromIndex((curr.dealerSeat.seatIndex + 1 + curr.currentBidderIndex) and 3)
+        if (seat != expectedSeat || (curr.currentBidderSeat != null && curr.currentBidderSeat != seat)) {
+            return false
+        }
         if (_pureState.value.phase != PureGamePhase.BIDDING) {
             _pureState.value = syncPureStateFromUiState(curr, deckQueue)
         }
 
         val mustAutoSeven = DakPureEngine.isDealerForcedSeven(_pureState.value, seat.seatIndex) ||
-            ((seat == curr.dealerSeat || curr.currentBidderIndex == 3) && curr.highestBid == null)
+            (seat == curr.dealerSeat && curr.currentBidderIndex == 3 && curr.highestBid == null)
+        val currentMinBid = if (curr.highestBid == null) 7 else (curr.highestBid + 1)
         val resolvedAction = if (mustAutoSeven) BidActionType.BID else action
         val resolvedAmount = if (mustAutoSeven) {
             if (action == BidActionType.BID && amount != null && amount in 7..13) amount else 7
@@ -5198,6 +5248,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         val engineAction: EngineAction = if (resolvedAction == BidActionType.BID) {
             val bidVal = resolvedAmount ?: return false
+            if (bidVal !in currentMinBid..13) return false
             EngineAction.PlaceBid(seat = seat.seatIndex, bidAmount = bidVal)
         } else {
             EngineAction.PassBid(seat = seat.seatIndex)
@@ -5878,8 +5929,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         )
 
         val isPrivate = snap.matchMode == MatchMode.PRIVATE
-        val hasTarget = snap.matchTargetScore > 0
-        val reachedTarget = hasTarget && (newPointsX >= snap.matchTargetScore || newPointsY >= snap.matchTargetScore)
+        val effectiveTarget = snap.matchTargetScore.coerceIn(15, 500)
+        val reachedTarget = newPointsX >= effectiveTarget || newPointsY >= effectiveTarget
         val isMatchOver = reachedTarget && newPointsX != newPointsY
         val winnerTeam = if (isMatchOver) (if (newPointsX > newPointsY) TeamId.X else TeamId.Y) else null
         val deadline = if (isPrivate && !isMatchOver) System.currentTimeMillis() + 8_000L else 0L
@@ -6172,10 +6223,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (isBotControlledSeat(activeSeat)) {
             aiJob = viewModelScope.launch {
                 val thinkMs = when (curr.phase) {
-                    GamePhase.BIDDING -> Random.nextLong(650L, 1050L)
-                    GamePhase.HIDE_TRUMP -> Random.nextLong(700L, 1050L)
-                    GamePhase.TRICK_PLAY -> Random.nextLong(560L, 920L)
-                    else -> 600L
+                    GamePhase.BIDDING -> Random.nextLong(580L, 920L)
+                    GamePhase.HIDE_TRUMP -> Random.nextLong(380L, 620L)
+                    GamePhase.TRICK_PLAY -> Random.nextLong(520L, 860L)
+                    else -> 500L
                 }
                 delay(thinkMs)
                 val snap = _uiState.value

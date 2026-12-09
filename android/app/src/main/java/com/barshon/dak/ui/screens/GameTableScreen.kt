@@ -277,11 +277,15 @@ fun GameTableScreen(
                 )
             }
 
-            // 2. Scoreboard Pill (X:Y)
+            // 2. Scoreboard Pill (X | Y • Target N)
             val scoreboardInteraction = remember { MutableInteractionSource() }
+            val strings = LocalDakStrings.current
+            val scoreX = state.cumulativePoints[TeamId.X] ?: 0
+            val scoreY = state.cumulativePoints[TeamId.Y] ?: 0
+            val targetPts = state.matchTargetScore.coerceIn(15, 500)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
                     .dakPressScale(scoreboardInteraction)
                     .height(34.dp)
@@ -303,13 +307,21 @@ fun GameTableScreen(
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
-                    text = "${state.cumulativePoints[TeamId.X] ?: 0}:${state.cumulativePoints[TeamId.Y] ?: 0}",
+                    text = "$scoreX | $scoreY",
                     color = Color.White,
                     style = DakTabularStyle,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "(${strings.targetShortLabel} $targetPts)",
+                    color = DakColors.GoldSoft,
+                    style = DakTabularStyle,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
                 )
             }
 
