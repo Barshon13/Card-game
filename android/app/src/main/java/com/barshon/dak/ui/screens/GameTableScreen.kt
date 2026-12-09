@@ -676,6 +676,36 @@ fun GameTableScreen(
                             onPass = onPass,
                         )
                     }
+
+                    // 6b. Guest move in flight: the bid panel and card input hide
+                    // while waiting for the host (isHuman*Turn is false), so show
+                    // the send state in the same spot instead of a dead table.
+                    AnimatedVisibility(
+                        visible = state.isWaitingForHostAck && isPrivateMode && state.privateRoom.isConnected,
+                        enter = fadeIn(tween(180)),
+                        exit = fadeOut(tween(140)),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .zIndex(35f),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(DakColors.PanelDarkAlpha)
+                                .border(1.dp, DakColors.GoldBright, RoundedCornerShape(50))
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "Sending move to host…",
+                                color = DakColors.GoldBright,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
         }
