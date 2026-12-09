@@ -1,6 +1,0 @@
-{
-  "name": "ডাক (Dak) — 52-Card Team Trump Game",
-  "description": "Offline-first, mobile-optimized traditional Bangladeshi 52-card 2v2 team trump card game (ডাক) with SVG playing cards, procedural Web Audio SFX, 5+4+4 dealing, 7–13 bidding with Auto-7, and hidden trump mechanics.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
