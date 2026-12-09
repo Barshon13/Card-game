@@ -59,12 +59,10 @@ Download DAK today and master the ultimate 2v2 card game!
 ## 3. App Content & Policy Form Answers
 
 ### A. Privacy Policy URL
-To host your privacy policy for free and obtain the required public URL:
-1. Push `PRIVACY_POLICY.md` to your GitHub repository (`Barshon13/Card-game`).
-2. Go to your GitHub repository settings -> **Pages**.
-3. Set **Source** to `main` branch / `(root)` folder and click **Save**.
-4. Your live privacy policy URL will be:
-   `https://barshon13.github.io/Card-game/PRIVACY_POLICY.md` (or convert MD to HTML / view raw). In Play Console, paste this URL into the **Privacy policy** section.
+The privacy policy is hosted on Google Sites (the same URL linked from inside the app):
+`https://sites.google.com/view/dak-2v2cardgame/home`
+In Play Console, paste this URL into the **Privacy policy** section. Do NOT use the GitHub Pages URL — the Play Console URL must match the in-app link.
+Note: `PRIVACY_POLICY.md` in this repo is a mirror of the Google Sites page — keep its content in sync with that page.
 
 ### B. App Access
 * **Selection:** "All functionality is available without restrictions" (No login credentials or subscriptions required).
