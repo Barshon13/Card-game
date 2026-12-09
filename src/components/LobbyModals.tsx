@@ -1377,7 +1377,7 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
     if (role === 'host') {
       const existing = networkManager.getRoomState();
       if (!existing || existing.hostPlayerId !== networkManager.localPlayerId) {
-        networkManager.createRoom({
+        void networkManager.createRoom({
           channel,
           matchFormat: '4_HUMANS',
           hostUsername: profile.name,
@@ -1427,7 +1427,7 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
 
   const handleRegenerateCode = () => {
     if (!isLocalHost) return;
-    networkManager.createRoom({
+    void networkManager.createRoom({
       roomCode: generatePrivateRoomCode(),
       channel,
       matchFormat,

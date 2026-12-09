@@ -474,6 +474,19 @@ export function useDakGame(
 
   const startPrivateMatch = useCallback(
     (privateIdentity: MatchIdentityConfig) => {
+      // PRIVATE: only the host deals (and broadcasts hands/state). A non-host
+      // dealing locally would shuffle a different deck on every device.
+      // Non-hosts just enter PRIVATE mode and wait for the host's first
+      // sanitized state + private hand (see the effect above).
+      if (!networkManager.isLocalHost()) {
+        setState((prev) => ({
+          ...prev,
+          matchMode: 'PRIVATE',
+          playerNames: { ...privateIdentity.playerNames },
+          teamNames: { ...privateIdentity.teamNames },
+        }));
+        return;
+      }
       beginRoundDeal('south', 1, false, privateIdentity);
     },
     [beginRoundDeal]
@@ -658,6 +671,23 @@ export function useDakGame(
   );
 
   /**
+   * PRIVATE matches: a seat is a bot iff the room roster says so (2_HUMANS_2_BOTS
+   * marks north/east as bots; 4_HUMANS marks none). OFFLINE: the static PLAYERS
+   * table decides. Never consult PLAYERS alone in PRIVATE — it cannot see the
+   * room roster, so it would treat remote humans (west/north/east) as bots.
+   */
+  const isBotSeatInCurrentMatch = useCallback((seat: SeatId): boolean => {
+    const curr = stateRef.current;
+    if (curr.matchMode === 'PRIVATE') {
+      const room = networkManager.getRoomState();
+      const seatState = room?.seats[seat];
+      if (seatState) return seatState.isBot;
+      return seat !== networkManager.getLocalSeatId(room);
+    }
+    return !PLAYERS[seat].isHuman;
+  }, []);
+
+  /**
    * Drives Auto-7 rule and AI bidding turns during Phase 2.
    */
   useEffect(() => {
@@ -670,7 +700,7 @@ export function useDakGame(
     // AUTO-7 RULE: First 3 players passed -> If AI is Dealer, auto-assign 7 after brief pause;
     // If Human is Dealer, let the Bidding Panel open with Pass disabled and 7 highlighted!
     if (state.currentBidderIndex === 3 && state.highestBid === null) {
-      if (PLAYERS[currentSeat].isHuman) {
+      if (!isBotSeatInCurrentMatch(currentSeat)) {
         return;
       }
 
@@ -710,7 +740,10 @@ export function useDakGame(
       return () => window.clearTimeout(timerId);
     }
 
-    if (PLAYERS[currentSeat].isHuman) {
+    if (state.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) {
+      return;
+    }
+    if (!isBotSeatInCurrentMatch(currentSeat)) {
       return;
     }
 
@@ -880,7 +913,8 @@ export function useDakGame(
     if (state.phase !== 'HIDE_TRUMP') return;
     if (state.trump.hiddenCard !== null) return;
     const bidderSeat = state.highestBidder;
-    if (!bidderSeat || PLAYERS[bidderSeat].isHuman) return;
+    if (state.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) return;
+    if (!bidderSeat || !isBotSeatInCurrentMatch(bidderSeat)) return;
 
     const session = sessionIdRef.current;
     const aiTimer = schedule(
@@ -1238,6 +1272,7 @@ export function useDakGame(
    */
   useEffect(() => {
     if (state.phase !== 'TRICK_PLAY') return;
+    if (state.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) return;
     if (state.trump.isRevealed || state.trump.isAnimatingReveal) return;
     if (!state.trump.hiddenCard || !state.trump.hiddenBy) return;
 
@@ -1282,7 +1317,8 @@ export function useDakGame(
     if (state.phase !== 'TRICK_PLAY') return;
     if (state.trump.isAnimatingReveal || pendingTrick13AutoReveal) return;
     const turnSeat = state.activeTurnSeat;
-    if (!turnSeat || PLAYERS[turnSeat].isHuman) return;
+    if (state.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) return;
+    if (!turnSeat || !isBotSeatInCurrentMatch(turnSeat)) return;
 
     const hand = state.hands[turnSeat];
     if (hand.length === 0) return;
@@ -1379,6 +1415,11 @@ export function useDakGame(
 
       // Auto-play a valid legal action when the 20s timer expires (in both Offline & Private modes)
       const curr = stateRef.current;
+      // PRIVATE: only the host may auto-play on expiry. Non-hosts only display
+      // the synced timer (see the subscribeTurnTimer effect); auto-playing here
+      // would let a non-host pass/play a remote human's turn from its own
+      // divergent local state.
+      if (curr.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) return;
       const seat = curr.activeTurnSeat;
       if (!seat || seat !== activeTurnSeatForTimer) return;
 
@@ -1433,6 +1474,63 @@ export function useDakGame(
     });
   }, [state.matchMode, state.phase, turnTimer]);
 
+  /**
+   * Non-host PRIVATE clients apply the host's sanitized state (and only their
+   * own hand). No local dealing, no local AI, no local timer auto-play — see
+   * startPrivateMatch and the AI/timer effects. Deliberately NOT gated on
+   * phase === 'TITLE': the first host state is what moves a non-host out of it.
+   */
+  useEffect(() => {
+    if (state.matchMode !== 'PRIVATE') return;
+    if (networkManager.isLocalHost()) return;
+    const unsubState = networkManager.subscribeSanitizedState((publicState) => {
+      setState((prev) => ({
+        ...prev,
+        phase: publicState.phase,
+        roundNumber: publicState.roundNumber,
+        dealerSeat: publicState.dealerSeat,
+        biddingOrder: publicState.biddingOrder,
+        currentBidderIndex: publicState.currentBidderIndex,
+        bids: publicState.bids,
+        highestBid: publicState.highestBid,
+        highestBidder: publicState.highestBidder,
+        activeTurnSeat: publicState.activeTurnSeat,
+        trump: {
+          ...prev.trump,
+          suit: publicState.trumpSuitIfRevealed,
+          hiddenCard: publicState.trumpCardIfRevealed,
+          isRevealed: publicState.trumpIsRevealed,
+          hiddenBy: publicState.trumpHiddenBy,
+          revealedBy: publicState.trumpRevealedBy,
+        },
+        trickNumber: publicState.trickNumber,
+        trickLeader: publicState.trickLeader,
+        leadSuit: publicState.leadSuit,
+        currentTrickPlays: publicState.currentTrickPlays,
+        tableCards: publicState.tableCards,
+        lastCompletedTrick: publicState.lastCompletedTrick,
+        roundTricksWon: publicState.roundTricksWon,
+        cumulativePoints: publicState.cumulativePoints,
+        statusBannerBn: publicState.statusBannerBn,
+      }));
+    });
+    const unsubHand = networkManager.subscribePrivateHand((cards) => {
+      const seat = networkManager.getLocalSeatId();
+      if (!seat) return;
+      setState((prev) => ({
+        ...prev,
+        hands: {
+          ...prev.hands,
+          [seat]: seat === 'south' ? sortHand(cards) : cards,
+        },
+      }));
+    });
+    return () => {
+      unsubState();
+      unsubHand();
+    };
+  }, [state.matchMode]);
+
   const selectCardInHand = useCallback((cardId: string | null) => {
     sfx.unlock();
     if (cardId !== null) {
@@ -1463,10 +1561,13 @@ export function useDakGame(
     };
   }, [state.highestBid, state.highestBidder]);
 
+  const localSeat: SeatId =
+    state.matchMode === 'PRIVATE' ? (networkManager.getLocalSeatId() ?? 'south') : 'south';
+
   const isHumanBiddingTurn =
     state.phase === 'BIDDING' &&
     state.currentBidderIndex < 4 &&
-    state.biddingOrder[state.currentBidderIndex] === 'south';
+    state.biddingOrder[state.currentBidderIndex] === localSeat;
 
   const isHumanAutoSevenMandatory =
     isHumanBiddingTurn &&
@@ -1475,31 +1576,31 @@ export function useDakGame(
 
   const isHumanHideTrumpTurn =
     state.phase === 'HIDE_TRUMP' &&
-    state.highestBidder === 'south' &&
+    state.highestBidder === localSeat &&
     state.trump.hiddenCard === null;
 
   const isHumanTrickTurn =
     state.phase === 'TRICK_PLAY' &&
-    state.activeTurnSeat === 'south' &&
+    state.activeTurnSeat === localSeat &&
     !state.trump.isAnimatingReveal &&
     !pendingTrick13AutoReveal;
 
   const humanLegalCardIds = useMemo(() => {
     if (!isHumanTrickTurn) {
-      return new Set(state.hands.south.map((c) => c.id));
+      return new Set(state.hands[localSeat].map((c) => c.id));
     }
-    const legal = getLegalCards(state.hands.south, state.leadSuit);
+    const legal = getLegalCards(state.hands[localSeat], state.leadSuit);
     return new Set(legal.map((c) => c.id));
-  }, [isHumanTrickTurn, state.hands.south, state.leadSuit]);
+  }, [isHumanTrickTurn, state.hands, localSeat, state.leadSuit]);
 
   const canHumanShowTrump = useMemo(() => {
     if (!isHumanTrickTurn) return false;
     return canTriggerShowTrump({
-      hand: state.hands.south,
+      hand: state.hands[localSeat],
       leadSuit: state.leadSuit,
       trump: state.trump,
     });
-  }, [isHumanTrickTurn, state.hands.south, state.leadSuit, state.trump]);
+  }, [isHumanTrickTurn, state.hands, localSeat, state.leadSeat, state.trump]);
 
   const performOfflineRewardedUndo = useCallback(() => {
     const snap = offlineUndoSnapshotRef.current;

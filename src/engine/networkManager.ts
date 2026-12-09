@@ -2,9 +2,12 @@
  * ============================================================================
  * FIREBASE REALTIME DATABASE (v10+) CONFIGURATION — ONLINE ROOM MODE
  * ----------------------------------------------------------------------------
- * Paste your free Firebase Spark Plan Realtime Database keys below to enable
- * live internet multiplayer across any location via `rooms/{roomCode}`.
- * While placeholder values remain below, Dak runs safely in preview/local mode
+ * Do NOT paste keys here. Real config is supplied WITHOUT committing it:
+ *  1. Build-time: VITE_FIREBASE_* variables (see .env.example) in .env.local
+ *     or the hosting/build environment — read via import.meta.env below.
+ *  2. Runtime override: window.FIREBASE_CONFIG, set by index.html before
+ *     the app bundle loads (e.g. by the host's env substitution).
+ * While no real config is supplied, Dak runs safely in preview/local mode
  * with zero crashes and shows a gentle setup notice in the Online Room tab.
  * ============================================================================
  */
@@ -27,6 +30,8 @@ import {
   onDisconnect,
   onValue,
   ref,
+  remove,
+  runTransaction,
   set,
   update,
 } from 'firebase/database';
@@ -114,6 +119,8 @@ export interface PrivateRoomState {
   seats: Record<SeatId, NetworkSeatState>;
   matchStarted: boolean;
   updatedAt: number;
+  createdAt?: number;
+  expiresAt?: number; // createdAt + ROOM_TTL_MS (2h); stale rooms are deleted on sight
 }
 
 export interface SavedPrivateSession {
@@ -128,7 +135,8 @@ export type JoinRoomErrorCode =
   | 'INVALID_CODE'
   | 'ROOM_NOT_FOUND'
   | 'ROOM_FULL'
-  | 'MATCH_ALREADY_STARTED';
+  | 'MATCH_ALREADY_STARTED'
+  | 'ROOM_EXPIRED';
 
 export interface JoinOnlineRoomResult {
   ok: boolean;
@@ -185,6 +193,7 @@ type NetworkMessage =
     };
 
 type RoomListener = (room: PrivateRoomState | null) => void;
+type SanitizedStateListener = (publicState: SanitizedPublicGameState) => void;
 type ReactionListener = (reaction: IncomingChatReaction) => void;
 type ConnectionStatusListener = (statusMap: Record<SeatId, PeerConnectionStatus>) => void;
 type TurnTimerListener = (timer: SyncedTurnTimer | null) => void;
@@ -200,11 +209,34 @@ declare global {
   }
 }
 
+function readViteFirebaseConfig(): Partial<typeof FIREBASE_CONFIG> {
+  const env = import.meta.env;
+  const pick = (v: string | undefined): string | undefined =>
+    v && !v.includes('YOUR_') ? v : undefined;
+  const cfg: Partial<typeof FIREBASE_CONFIG> = {};
+  const apiKey = pick(env.VITE_FIREBASE_API_KEY);
+  if (apiKey) cfg.apiKey = apiKey;
+  const authDomain = pick(env.VITE_FIREBASE_AUTH_DOMAIN);
+  if (authDomain) cfg.authDomain = authDomain;
+  const databaseURL = pick(env.VITE_FIREBASE_DATABASE_URL);
+  if (databaseURL) cfg.databaseURL = databaseURL;
+  const projectId = pick(env.VITE_FIREBASE_PROJECT_ID);
+  if (projectId) cfg.projectId = projectId;
+  const storageBucket = pick(env.VITE_FIREBASE_STORAGE_BUCKET);
+  if (storageBucket) cfg.storageBucket = storageBucket;
+  const messagingSenderId = pick(env.VITE_FIREBASE_MESSAGING_SENDER_ID);
+  if (messagingSenderId) cfg.messagingSenderId = messagingSenderId;
+  const appId = pick(env.VITE_FIREBASE_APP_ID);
+  if (appId) cfg.appId = appId;
+  return cfg;
+}
+
 function getEffectiveFirebaseConfig(): typeof FIREBASE_CONFIG {
+  const merged = { ...FIREBASE_CONFIG, ...readViteFirebaseConfig() };
   if (typeof window !== 'undefined' && window.FIREBASE_CONFIG) {
-    return { ...FIREBASE_CONFIG, ...window.FIREBASE_CONFIG };
+    return { ...merged, ...window.FIREBASE_CONFIG };
   }
-  return FIREBASE_CONFIG;
+  return merged;
 }
 
 /**
@@ -278,6 +310,18 @@ export function generatePrivateRoomCode(): string {
   return String(value);
 }
 
+export const ROOM_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours, matching Android ROOM_EXPIRY
+
+export function isRoomExpired(room: PrivateRoomState | null | undefined): boolean {
+  if (!room) return true;
+  const expiresAt = room.expiresAt ?? room.updatedAt + ROOM_TTL_MS;
+  return Date.now() > expiresAt;
+}
+
+async function deleteStaleFirebaseRoom(db: Database, roomCode: string): Promise<void> {
+  await remove(ref(db, `rooms/${roomCode}`)).catch(() => {});
+}
+
 function createInitialSeats(params: {
   hostPlayerId: string;
   hostUsername: string;
@@ -348,6 +392,7 @@ class DakNetworkManager {
   private connectionListeners = new Set<ConnectionStatusListener>();
   private turnTimerListeners = new Set<TurnTimerListener>();
   private privateHandListeners = new Set<PrivateHandListener>();
+  private sanitizedStateListeners = new Set<SanitizedStateListener>();
   private peerStatus: Record<SeatId, PeerConnectionStatus> = {
     south: 'connected',
     west: 'connected',
@@ -444,6 +489,7 @@ class DakNetworkManager {
     const metaCb = onValue(metaRef, (snap) => {
       const incoming = snap.val() as PrivateRoomState | null;
       if (!incoming) return;
+      if (isRoomExpired(incoming)) return;
       if (!this.currentRoom || incoming.updatedAt >= this.currentRoom.updatedAt) {
         this.currentRoom = incoming;
         this.persistRoomSnapshot(incoming);
@@ -514,6 +560,18 @@ class DakNetworkManager {
       }
     });
     this.firebaseUnsubs.push(() => off(myHandRef, 'value', handCb));
+
+    // 7. Host-authoritative sanitized game state — non-hosts apply this (see
+    // useDakGame); hands arrive separately via privateHands/{localSeat} above.
+    const publicStateRef = ref(db, `rooms/${roomCode}/publicState`);
+    const publicStateCb = onValue(publicStateRef, (snap) => {
+      const val = snap.val() as SanitizedPublicGameState | null;
+      if (!val) return;
+      for (const listener of this.sanitizedStateListeners) {
+        listener(val);
+      }
+    });
+    this.firebaseUnsubs.push(() => off(publicStateRef, 'value', publicStateCb));
   }
 
   private syncRoomToFirebaseRtdb(room: PrivateRoomState) {
@@ -561,6 +619,11 @@ class DakNetworkManager {
       try {
         const snap = await get(ref(db, `rooms/${saved.roomCode}/meta`));
         const remoteRoom = snap.val() as PrivateRoomState | null;
+        if (remoteRoom && isRoomExpired(remoteRoom)) {
+          await deleteStaleFirebaseRoom(db, saved.roomCode);
+          writeSavedSession(null);
+          return { restored: false };
+        }
         if (remoteRoom) {
           const seat = (Object.values(remoteRoom.seats) as NetworkSeatState[]).find(
             (s) => s.playerId === saved.playerId
@@ -603,6 +666,7 @@ class DakNetworkManager {
     // 2. Fallback to local session snapshot
     const cached = this.loadRoomSnapshot(saved.roomCode);
     if (!cached) return { restored: false };
+    if (isRoomExpired(cached)) return { restored: false };
 
     const matchingSeat = (Object.values(cached.seats) as NetworkSeatState[]).find(
       (s) => s.playerId === saved.playerId
@@ -735,6 +799,13 @@ class DakNetworkManager {
     };
   }
 
+  public subscribeSanitizedState(listener: SanitizedStateListener): () => void {
+    this.sanitizedStateListeners.add(listener);
+    return () => {
+      this.sanitizedStateListeners.delete(listener);
+    };
+  }
+
   private emitConnectionStatus() {
     const snap = { ...this.peerStatus };
     for (const listener of this.connectionListeners) {
@@ -845,6 +916,14 @@ class DakNetworkManager {
       if (this.currentRoom && msg.roomCode !== this.currentRoom.roomCode) return;
       for (const listener of this.turnTimerListeners) {
         listener(msg.timer);
+      }
+      return;
+    }
+
+    if (msg.type === 'SANITIZED_STATE_SYNC') {
+      if (this.currentRoom && msg.roomCode !== this.currentRoom.roomCode) return;
+      for (const listener of this.sanitizedStateListeners) {
+        listener(msg.publicState);
       }
       return;
     }
@@ -1007,17 +1086,56 @@ class DakNetworkManager {
   /**
    * Creates & hosts a new Host-Authoritative Private Room with a unique 4-digit room code.
    */
-  public createRoom(params: {
+  public async createRoom(params: {
     roomCode?: string;
     channel: NetworkChannel;
     matchFormat: PrivateMatchFormat;
     hostUsername: string;
     hostAvatarId: AvatarId;
     teamNames?: TeamNames;
-  }): PrivateRoomState {
-    const rawCode = (params.roomCode ?? generatePrivateRoomCode()).replace(/\D/g, '');
-    const code = rawCode.length === 4 ? rawCode : generatePrivateRoomCode();
+  }): Promise<PrivateRoomState | null> {
+    const db = getFirebaseRtdb();
+    // Claim the 4-digit code atomically: abort if a live room already owns it,
+    // overwrite only a stale (expired) one, retry with a fresh code on collision.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const rawCode = (
+        attempt === 0 ? (params.roomCode ?? generatePrivateRoomCode()) : generatePrivateRoomCode()
+      ).replace(/\D/g, '');
+      const code = rawCode.length === 4 ? rawCode : generatePrivateRoomCode();
+      if (db && params.channel === 'firebase') {
+        const built = this.buildRoomForCreate(params, code);
+        const result = await runTransaction(
+          ref(db, `rooms/${code}/meta`),
+          (current: PrivateRoomState | null) => {
+            if (current === null) return built;
+            if (isRoomExpired(current)) return built;
+            return; // abort: live room already owns this code
+          }
+        ).catch(() => null);
+        if (result?.committed) {
+          this.pendingJoinCode = null;
+          this.setAllPeerStatuses('connected');
+          this.commitHostRoom(built);
+          return built;
+        }
+        if (params.roomCode) return null; // explicit code is taken; do not silently re-code
+        continue;
+      }
+      return this.createRoomLocal(params, code);
+    }
+    return null;
+  }
 
+  private buildRoomForCreate(
+    params: {
+      channel: NetworkChannel;
+      matchFormat: PrivateMatchFormat;
+      hostUsername: string;
+      hostAvatarId: AvatarId;
+      teamNames?: TeamNames;
+    },
+    code: string
+  ): PrivateRoomState {
     const teamNames: TeamNames = {
       X: sanitizeTeamName(
         params.teamNames?.X ?? DEFAULT_PRIVATE_TEAM_NAMES.X,
@@ -1028,8 +1146,8 @@ class DakNetworkManager {
         DEFAULT_PRIVATE_TEAM_NAMES.Y
       ),
     };
-
-    const room: PrivateRoomState = {
+    const now = Date.now();
+    return {
       roomCode: code,
       channel: params.channel,
       matchFormat: params.matchFormat,
@@ -1042,9 +1160,23 @@ class DakNetworkManager {
         matchFormat: params.matchFormat,
       }),
       matchStarted: false,
-      updatedAt: Date.now(),
+      updatedAt: now,
+      createdAt: now,
+      expiresAt: now + ROOM_TTL_MS,
     };
+  }
 
+  private createRoomLocal(
+    params: {
+      channel: NetworkChannel;
+      matchFormat: PrivateMatchFormat;
+      hostUsername: string;
+      hostAvatarId: AvatarId;
+      teamNames?: TeamNames;
+    },
+    code: string
+  ): PrivateRoomState {
+    const room = this.buildRoomForCreate(params, code);
     this.pendingJoinCode = null;
     this.setAllPeerStatuses('connected');
     this.commitHostRoom(room);
@@ -1094,6 +1226,17 @@ class DakNetworkManager {
         ok: false,
         errorCode: 'ROOM_NOT_FOUND',
         errorBn: 'Invalid Room Code',
+      };
+    }
+
+    if (isRoomExpired(targetRoom)) {
+      if (db) {
+        await deleteStaleFirebaseRoom(db, cleanCode);
+      }
+      return {
+        ok: false,
+        errorCode: 'ROOM_EXPIRED',
+        errorBn: 'Room expired',
       };
     }
 
@@ -1183,7 +1326,39 @@ class DakNetworkManager {
     });
 
     if (db) {
-      await set(ref(db, `rooms/${cleanCode}/meta`), updatedRoom).catch(() => {});
+      // Claim exactly the seat computed above, atomically: abort if the seat
+      // was taken, the match started, or the room expired since the read.
+      // On abort the caller retries joinOnlineRoom and is offered the next seat.
+      const result = await runTransaction(
+        ref(db, `rooms/${cleanCode}/meta`),
+        (current: PrivateRoomState | null) => {
+          if (!current || isRoomExpired(current)) return;
+          if (current.matchStarted) return;
+          const seat = current.seats[openSeatId];
+          if (!seat || seat.isBot || seat.connected || seat.playerId) return;
+          return {
+            ...current,
+            seats: {
+              ...current.seats,
+              [openSeatId]: {
+                ...seat,
+                playerId: this.localPlayerId,
+                username: cleanName,
+                avatarId: params.avatarId,
+                connected: true,
+              },
+            },
+            updatedAt: Date.now(),
+          };
+        }
+      ).catch(() => null);
+      if (!result?.committed) {
+        return {
+          ok: false,
+          errorCode: 'ROOM_FULL',
+          errorBn: 'Room is full',
+        };
+      }
       this.attachFirebaseRoomListeners(cleanCode, openSeatId);
     }
 
@@ -1368,7 +1543,7 @@ class DakNetworkManager {
     });
 
     const cached = this.loadRoomSnapshot(cleanCode);
-    if (cached) {
+    if (cached && !isRoomExpired(cached)) {
       this.currentRoom = cached;
       this.emit();
       return { foundLocalSnapshot: true };
