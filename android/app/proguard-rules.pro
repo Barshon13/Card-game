@@ -6,6 +6,11 @@
 -keep class com.barshon.dak.engine.** { *; }
 -keep class com.barshon.dak.network.** { *; }
 -keep class com.barshon.dak.data.** { *; }
+
+# Keep ALL Dak app classes (models, ViewModel, UI, crash screen) for Firebase
+# Realtime Database serialization, JSON parsing and release builds.
+-keep class com.barshon.dak.** { *; }
+-keepclassmembers class com.barshon.dak.** { *; }
 -keep class com.logictech.dak.engine.** { *; }
 -keep class com.logictech.dak.network.** { *; }
 -keep class com.logictech.dak.data.** { *; }

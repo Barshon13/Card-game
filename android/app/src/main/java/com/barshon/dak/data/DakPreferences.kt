@@ -2,10 +2,12 @@ package com.barshon.dak.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -21,6 +23,7 @@ import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -127,7 +130,24 @@ class DakPreferencesRepository(private val context: Context) {
         val AI_LEARNING_PROFILE_JSON = stringPreferencesKey("ai_learning_profile_json")
     }
 
-    val prefsFlow: Flow<DakUserPrefs> = context.dakDataStore.data.map { p ->
+    val prefsFlow: Flow<DakUserPrefs> = context.dakDataStore.data
+        .catch { e ->
+            // A corrupt DataStore file (or a stale value stored with the wrong
+            // type by an older version) must never crash startup: fall back to
+            // empty prefs, which the mapping below turns into safe defaults
+            // (matchTargetScore = 50, language = English, volume = 0.40, ...).
+            Log.w("DakPrefs", "prefs read failed, using defaults: ${e.message}")
+            emit(emptyPreferences())
+        }
+        .map { p -> safeMapPrefs(p) }
+
+    private fun safeMapPrefs(p: Preferences): DakUserPrefs {
+        // Any single stale/mistyped value (ClassCastException) must only reset
+        // prefs to defaults, never kill the prefs flow / startup.
+        return runCatching { mapPrefs(p) }.getOrDefault(DakUserPrefs())
+    }
+
+    private fun mapPrefs(p: Preferences): DakUserPrefs {
         val rawName = p[Keys.PLAYER_NAME]?.trim().orEmpty()
         val sanitized = if (rawName == "You") "" else rawName.take(32)
         val syncSession = getActiveOnlineSessionSync()
@@ -227,55 +247,65 @@ class DakPreferencesRepository(private val context: Context) {
         val cleanCode = roomCode.trim()
         val cleanId = playerId.trim()
         if (cleanCode.length != 4 || cleanId.isBlank()) return
-        syncSessionPrefs.edit()
-            .putString(SyncKeys.ACTIVE_ROOM_CODE, cleanCode)
-            .putString(SyncKeys.MY_PLAYER_ID, cleanId)
-            .putString(SyncKeys.MY_SEAT, seat.name)
-            .putString(SyncKeys.MY_TEAM_ID, teamId.name)
-            .putBoolean(SyncKeys.IS_HOST, isHost)
-            .commit()
+        runCatching {
+            syncSessionPrefs.edit()
+                .putString(SyncKeys.ACTIVE_ROOM_CODE, cleanCode)
+                .putString(SyncKeys.MY_PLAYER_ID, cleanId)
+                .putString(SyncKeys.MY_SEAT, seat.name)
+                .putString(SyncKeys.MY_TEAM_ID, teamId.name)
+                .putBoolean(SyncKeys.IS_HOST, isHost)
+                .commit()
+        }
     }
 
     fun getActiveOnlineSessionSync(): SavedOnlineSession? {
-        val code = syncSessionPrefs.getString(SyncKeys.ACTIVE_ROOM_CODE, "")?.trim().orEmpty()
-        val playerId = syncSessionPrefs.getString(SyncKeys.MY_PLAYER_ID, "")?.trim().orEmpty()
-        if (code.length != 4 || playerId.isBlank()) return null
-        val seat = syncSessionPrefs.getString(SyncKeys.MY_SEAT, SeatId.SOUTH.name)
-            ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
-            ?: SeatId.SOUTH
-        val teamId = syncSessionPrefs.getString(SyncKeys.MY_TEAM_ID, seat.team.name)
-            ?.let { runCatching { TeamId.valueOf(it) }.getOrNull() }
-            ?: seat.team
-        val isHost = syncSessionPrefs.getBoolean(SyncKeys.IS_HOST, false)
-        return SavedOnlineSession(
-            roomCode = code,
-            playerId = playerId,
-            seat = seat,
-            teamId = teamId,
-            isHost = isHost,
-        )
+        return runCatching {
+            val code = syncSessionPrefs.getString(SyncKeys.ACTIVE_ROOM_CODE, "")?.trim().orEmpty()
+            val playerId = syncSessionPrefs.getString(SyncKeys.MY_PLAYER_ID, "")?.trim().orEmpty()
+            if (code.length != 4 || playerId.isBlank()) return@runCatching null
+            val seat = syncSessionPrefs.getString(SyncKeys.MY_SEAT, SeatId.SOUTH.name)
+                ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
+                ?: SeatId.SOUTH
+            val teamId = syncSessionPrefs.getString(SyncKeys.MY_TEAM_ID, seat.team.name)
+                ?.let { runCatching { TeamId.valueOf(it) }.getOrNull() }
+                ?: seat.team
+            val isHost = syncSessionPrefs.getBoolean(SyncKeys.IS_HOST, false)
+            SavedOnlineSession(
+                roomCode = code,
+                playerId = playerId,
+                seat = seat,
+                teamId = teamId,
+                isHost = isHost,
+            )
+        }.getOrNull()
     }
 
     fun clearActiveOnlineSessionSync() {
-        syncSessionPrefs.edit().clear().commit()
+        runCatching { syncSessionPrefs.edit().clear().commit() }
     }
 
     fun saveHostDeckBackupSync(deckJson: String) {
-        syncSessionPrefs.edit()
-            .putString(SyncKeys.HOST_DECK_JSON, deckJson)
-            .commit()
+        runCatching {
+            syncSessionPrefs.edit()
+                .putString(SyncKeys.HOST_DECK_JSON, deckJson)
+                .commit()
+        }
     }
 
     fun loadHostDeckBackupSync(): String? {
-        return syncSessionPrefs.getString(SyncKeys.HOST_DECK_JSON, null)?.takeIf { it.isNotBlank() }
+        return runCatching {
+            syncSessionPrefs.getString(SyncKeys.HOST_DECK_JSON, null)?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     suspend fun getOrCreatePlayerId(): String {
-        val current = context.dakDataStore.data.first()[Keys.PLAYER_ID]
+        val current = runCatching { context.dakDataStore.data.first()[Keys.PLAYER_ID] }.getOrNull()
         if (!current.isNullOrBlank()) return current
         val generated = "dak_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-        context.dakDataStore.edit { prefs ->
-            prefs[Keys.PLAYER_ID] = generated
+        runCatching {
+            context.dakDataStore.edit { prefs ->
+                prefs[Keys.PLAYER_ID] = generated
+            }
         }
         return generated
     }

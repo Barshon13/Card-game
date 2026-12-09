@@ -68,14 +68,30 @@ class OnlineRoomManager(
     }
 
     init {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        // Never let Firebase init crash the app: a missing/invalid google-services.json
+        // must only disable online play, never kill launch.
+        runCatching {
+            if (FirebaseApp.getApps(context).isEmpty()) {
+                FirebaseApp.initializeApp(context)
+            }
         }
     }
 
-    private val db = FirebaseDatabase.getInstance(DATABASE_URL).reference.child("rooms")
-    private val serverOffsetRef = FirebaseDatabase.getInstance(DATABASE_URL).getReference(".info/serverTimeOffset")
-    private val connectedRef = FirebaseDatabase.getInstance(DATABASE_URL).getReference(".info/connected")
+    /**
+     * Firebase Realtime Database references, resolved lazily and null when Firebase
+     * cannot start (missing google-services.json, bad config). Lazy so a broken
+     * Firebase can never crash app construction / first launch; every caller
+     * null-checks before use (online play just reports unavailable).
+     */
+    private val db: DatabaseReference? by lazy {
+        runCatching { FirebaseDatabase.getInstance(DATABASE_URL).reference.child("rooms") }.getOrNull()
+    }
+    private val serverOffsetRef: DatabaseReference? by lazy {
+        runCatching { FirebaseDatabase.getInstance(DATABASE_URL).getReference(".info/serverTimeOffset") }.getOrNull()
+    }
+    private val connectedRef: DatabaseReference? by lazy {
+        runCatching { FirebaseDatabase.getInstance(DATABASE_URL).getReference(".info/connected") }.getOrNull()
+    }
     @Volatile private var serverTimeOffsetMs: Long = 0L
     private var serverOffsetListener: ValueEventListener? = null
     private var connectedListener: ValueEventListener? = null
@@ -140,10 +156,12 @@ class OnlineRoomManager(
     fun currentServerTimeMs(): Long = System.currentTimeMillis() + serverTimeOffsetMs
 
     private fun getOrCreatePlayerToken(): String? {
-        val preferences = context.getSharedPreferences("dak_device_identity_prefs", Context.MODE_PRIVATE)
-        preferences.getString("player_token", null)?.takeIf { it.isNotBlank() }?.let { return it }
-        val token = UUID.randomUUID().toString()
-        return if (preferences.edit().putString("player_token", token).commit()) token else null
+        return runCatching {
+            val preferences = context.getSharedPreferences("dak_device_identity_prefs", Context.MODE_PRIVATE)
+            preferences.getString("player_token", null)?.takeIf { it.isNotBlank() }?.let { return@runCatching it }
+            val token = UUID.randomUUID().toString()
+            if (preferences.edit().putString("player_token", token).commit()) token else null
+        }.getOrNull()
     }
 
     private fun isRoomExpired(snapshot: DataSnapshot): Boolean {
@@ -169,6 +187,11 @@ class OnlineRoomManager(
         }
         val cleanHostName = hostName.trim().ifBlank { "Host" }
         val mode = if (format == PrivateFormat.FOUR_FRIENDS) "4_HUMANS" else "2_HUMANS_2_BOTS"
+
+        val roomsDb = db ?: run {
+            onError("Online play is unavailable right now (Firebase could not start).")
+            return
+        }
 
         val completed = AtomicBoolean(false)
         val timeoutRunnable = Runnable {
@@ -215,7 +238,7 @@ class OnlineRoomManager(
             while (!attemptedCodes.add(code)) {
                 code = Random.nextInt(1000, 10000).toString()
             }
-            val ref = db.child(code)
+            val ref = roomsDb.child(code)
             val createdAt = currentServerTimeMs()
             val roomData = mapOf(
                 "hostId" to hostId,
@@ -306,7 +329,11 @@ class OnlineRoomManager(
             return
         }
         val cleanPlayerName = playerName.trim().ifBlank { "Friend" }
-        val ref = db.child(cleanCode)
+        val roomsDb = db ?: run {
+            onError("Online play is unavailable right now (Firebase could not start).")
+            return
+        }
+        val ref = roomsDb.child(cleanCode)
 
         val completed = AtomicBoolean(false)
         val timeoutRunnable = Runnable {
@@ -505,6 +532,10 @@ class OnlineRoomManager(
             onResult(false, "", false, null, null, null, null)
             return
         }
+        val roomsDb = db ?: run {
+            onResult(false, "", false, null, null, null, null)
+            return
+        }
         val completed = AtomicBoolean(false)
         val timeoutRunnable = Runnable {
             if (completed.compareAndSet(false, true)) {
@@ -514,7 +545,7 @@ class OnlineRoomManager(
         mainHandler.postDelayed(timeoutRunnable, 6_000L)
 
         runCatching {
-            db.child(cleanCode).get()
+            roomsDb.child(cleanCode).get()
                 .addOnSuccessListener { snap ->
                     if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
                     mainHandler.removeCallbacks(timeoutRunnable)
@@ -590,7 +621,11 @@ class OnlineRoomManager(
             onError("Unable to securely save this device's room token")
             return
         }
-        val ref = db.child(cleanCode)
+        val roomsDb = db ?: run {
+            onError("Online play is unavailable right now (Firebase could not start).")
+            return
+        }
+        val ref = roomsDb.child(cleanCode)
         val completed = AtomicBoolean(false)
         val timeoutRunnable = Runnable {
             if (completed.compareAndSet(false, true)) {
@@ -719,7 +754,7 @@ class OnlineRoomManager(
 
     fun dismissRoom(code: String, reason: String) {
         if (code.length != 4) return
-        val ref = db.child(code)
+        val ref = db?.child(code) ?: return
         runCatching { ref.onDisconnect().cancel() }
         ref.updateChildren(
             mapOf(
@@ -731,7 +766,7 @@ class OnlineRoomManager(
 
     fun updatePlayerProfile(code: String, playerId: String, playerName: String, avatarBase64: String?) {
         if (code.length != 4) return
-        db.child(code).child("players").child(playerId).updateChildren(
+        db?.child(code)?.child("players")?.child(playerId)?.updateChildren(
             mapOf(
                 "name" to playerName.trim().ifBlank { "Player" },
                 "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
@@ -749,7 +784,7 @@ class OnlineRoomManager(
     ) {
         if (code.length != 4) return
         val mode = if (format == PrivateFormat.FOUR_FRIENDS) "4_HUMANS" else "2_HUMANS_2_BOTS"
-        val ref = db.child(code)
+        val ref = db?.child(code) ?: return
         ref.get().addOnSuccessListener { snap ->
             if (!snap.exists()) return@addOnSuccessListener
             val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
@@ -811,7 +846,10 @@ class OnlineRoomManager(
             onResult(false, null, null)
             return
         }
-        val ref = db.child(code)
+        val ref = db?.child(code) ?: run {
+            onResult(false, null, null)
+            return
+        }
         ref.get().addOnSuccessListener { snap ->
             if (!snap.exists()) {
                 onResult(false, null, null)
@@ -878,7 +916,7 @@ class OnlineRoomManager(
 
     fun sendSwapRequest(code: String, targetPlayerId: String, request: PendingSeatSwapRequest) {
         if (code.length != 4 || targetPlayerId.isBlank()) return
-        db.child(code).child("swapRequests").child(targetPlayerId).setValue(
+        db?.child(code)?.child("swapRequests")?.child(targetPlayerId)?.setValue(
             mapOf(
                 "requestId" to request.requestId,
                 "fromSeat" to request.fromSeat.name,
@@ -891,7 +929,7 @@ class OnlineRoomManager(
 
     fun clearSwapRequest(code: String, targetPlayerId: String) {
         if (code.length != 4 || targetPlayerId.isBlank()) return
-        db.child(code).child("swapRequests").child(targetPlayerId).removeValue()
+        db?.child(code)?.child("swapRequests")?.child(targetPlayerId)?.removeValue()
     }
 
     fun acceptSwapRequest(
@@ -904,7 +942,10 @@ class OnlineRoomManager(
             onDone(false)
             return
         }
-        val ref = db.child(code)
+        val ref = db?.child(code) ?: run {
+            onDone(false)
+            return
+        }
         ref.get().addOnSuccessListener { snap ->
             if (!snap.exists()) {
                 onDone(false)
@@ -947,7 +988,10 @@ class OnlineRoomManager(
             onDone(false)
             return
         }
-        val ref = db.child(code)
+        val ref = db?.child(code) ?: run {
+            onDone(false)
+            return
+        }
         ref.get().addOnSuccessListener { snap ->
             if (!snap.exists()) {
                 onDone(false)
@@ -981,7 +1025,7 @@ class OnlineRoomManager(
     }
 
     fun markMatchStarted(code: String, hostId: String) {
-        val ref = db.child(code)
+        val ref = db?.child(code) ?: return
         ref.onDisconnect().cancel()
         val hostRef = ref.child("players").child(hostId)
         hostRef.onDisconnect().updateChildren(
@@ -1001,7 +1045,7 @@ class OnlineRoomManager(
 
     fun clearMovesForNewRound(code: String) {
         if (code.length != 4) return
-        db.child(code).updateChildren(
+        db?.child(code)?.updateChildren(
             mapOf(
                 "moves" to null,
                 "authorityHiddenTrump" to null,
@@ -1012,12 +1056,12 @@ class OnlineRoomManager(
     fun appendMove(code: String, seq: Long, moveJson: String) {
         if (code.length != 4) return
         val key = seq.toString().padStart(10, '0')
-        db.child(code).child("moves").child(key).setValue(moveJson)
+        db?.child(code)?.child("moves")?.child(key)?.setValue(moveJson)
     }
 
     fun storeAuthorityHiddenTrump(code: String, cardCode: String?) {
         if (code.length != 4) return
-        db.child(code).child("authorityHiddenTrump").setValue(cardCode)
+        db?.child(code)?.child("authorityHiddenTrump")?.setValue(cardCode)
     }
 
     /**
@@ -1034,7 +1078,10 @@ class OnlineRoomManager(
             onResult(false, null, emptyList())
             return
         }
-        val ref = db.child(code)
+        val ref = db?.child(code) ?: run {
+            onResult(false, null, emptyList())
+            return
+        }
         ref.child("hostId").runTransaction(object : Transaction.Handler {
             override fun doTransaction(currentData: MutableData): Transaction.Result {
                 val cur = currentData.getValue(String::class.java).orEmpty()
@@ -1083,7 +1130,7 @@ class OnlineRoomManager(
     }
 
     private fun switchToHostRole(code: String, newHostId: String, newHostSeat: SeatId) {
-        val ref = activeRoomRef ?: db.child(code)
+        val ref = activeRoomRef ?: db?.child(code) ?: return
         currentIsHost = true
         currentLocalSeat = newHostSeat
         cachedHostId = newHostId
@@ -1120,11 +1167,11 @@ class OnlineRoomManager(
         changedPrivateHandsBySeat.forEach { (seat, handJson) ->
             updates["privateHands/${seat.name}"] = handJson
         }
-        db.child(code).updateChildren(updates)
+        db?.child(code)?.updateChildren(updates)
     }
 
     fun sendPacket(code: String, key: String, jsonPayload: String) {
-        db.child(code).child("lastAction").child(key).setValue(jsonPayload)
+        db?.child(code)?.child("lastAction")?.child(key)?.setValue(jsonPayload)
     }
 
     /**
@@ -1137,14 +1184,14 @@ class OnlineRoomManager(
     fun sendActionRejected(code: String, seat: SeatId, rejectedSeq: Long, reason: String) {
         if (code.length != 4) return
         val json = DakSyncCodec.encodeActionRejected(seat, rejectedSeq, reason)
-        db.child(code).child("actionRejections").push().setValue(json)
+        db?.child(code)?.child("actionRejections")?.push()?.setValue(json)
     }
 
     fun sendQuickChat(code: String, chatId: String, seat: SeatId, text: String) {
         if (code.length != 4) return
         val cleanText = text.trim()
         if (cleanText.isEmpty()) return
-        db.child(code).child("quickChat").setValue(
+        db?.child(code)?.child("quickChat")?.setValue(
             mapOf(
                 "id" to chatId,
                 "ts" to currentServerTimeMs(),
@@ -1162,7 +1209,7 @@ class OnlineRoomManager(
             "username" to cleanUser,
             "timestamp" to currentServerTimeMs(),
         )
-        db.child(code).child("alerts").push().setValue(payload)
+        db?.child(code)?.child("alerts")?.push()?.setValue(payload)
     }
 
     fun updateLocalSeatListener(newSeat: SeatId) {
@@ -1370,9 +1417,9 @@ class OnlineRoomManager(
             override fun onCancelled(error: DatabaseError) = Unit
         }
         serverOffsetListener = offsetListener
-        serverOffsetRef.addValueEventListener(offsetListener)
+        serverOffsetRef?.addValueEventListener(offsetListener)
 
-        val ref = db.child(code)
+        val ref = db?.child(code) ?: return
         activeRoomRef = ref
         val playerPresenceRef = ref.child("players").child(playerId)
         activePlayerPresenceRef = playerPresenceRef
@@ -1399,7 +1446,7 @@ class OnlineRoomManager(
             override fun onCancelled(error: DatabaseError) = Unit
         }
         connectedListener = connListener
-        connectedRef.addValueEventListener(connListener)
+        connectedRef?.addValueEventListener(connListener)
 
         // 1. Targeted Status listener (LOBBY -> PLAYING -> DISMISSED)
         val stRef = ref.child("status")
@@ -1645,8 +1692,8 @@ class OnlineRoomManager(
         lastActionListener?.let { lastActionRef?.removeEventListener(it) }
         actionRejectionsListener?.let { actionRejectionsRef?.removeEventListener(it) }
         alertsListener?.let { alertsRef?.removeEventListener(it) }
-        serverOffsetListener?.let { serverOffsetRef.removeEventListener(it) }
-        connectedListener?.let { connectedRef.removeEventListener(it) }
+        serverOffsetListener?.let { serverOffsetRef?.removeEventListener(it) }
+        connectedListener?.let { connectedRef?.removeEventListener(it) }
         runCatching { activePlayerPresenceRef?.onDisconnect()?.cancel() }
         statusListener = null
         hostIdListener = null

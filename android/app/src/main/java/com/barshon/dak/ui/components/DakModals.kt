@@ -3730,6 +3730,9 @@ fun AppUpdateModal(
     onDismiss: () -> Unit = {},
 ) {
     val accentColor = if (isForceUpdate) Color(0xFFF59E0B) else DakColors.GoldBright
+    // Force update (installed < minRequiredVersionCode) is a major update and
+    // must not be dismissed: the player has to update to keep playing.
+    // Soft update (installed >= min but < latest) stays dismissible.
     Dialog(
         onDismissRequest = if (isForceUpdate) ({}) else onDismiss,
         properties = DialogProperties(

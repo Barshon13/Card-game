@@ -5,6 +5,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.barshon.dak.BuildConfig
@@ -25,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -348,11 +350,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         // Remote Sponsor Ad loader (fails silently offline)
         viewModelScope.launch {
-            val ad = RemoteAdsManager.fetchSponsorAd()
-            _remoteSponsorAd.value = ad
-            if (ad.isDisplayable && ad.imageUrl.isNotBlank()) {
-                _remoteSponsorAdBitmap.value = RemoteAdsManager.fetchAdImageBitmap(ad.imageUrl)
-            }
+            runCatching {
+                val ad = RemoteAdsManager.fetchSponsorAd()
+                _remoteSponsorAd.value = ad
+                if (ad.isDisplayable && ad.imageUrl.isNotBlank()) {
+                    _remoteSponsorAdBitmap.value = RemoteAdsManager.fetchAdImageBitmap(ad.imageUrl)
+                }
+            }.onFailure { Log.w("DakVM", "sponsor ad load failed: ${it.message}") }
         }
 
         // Load local custom profile photo thumbnail on IO if present
@@ -376,10 +380,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        // Preferences flow observer
+        // Preferences flow observer (defense in depth: the prefs flow itself
+        // never throws after the DakPreferences guards, but a failure here
+        // must never take down the app — the game runs on safe defaults).
         viewModelScope.launch {
             localPlayerId = prefsRepo.getOrCreatePlayerId()
-            prefsRepo.prefsFlow.collect { prefs ->
+            prefsRepo.prefsFlow
+                .catch { e -> Log.w("DakVM", "prefs flow failed, keeping defaults: ${e.message}") }
+                .collect { prefs ->
                 sfx.soundEnabled = prefs.soundEnabled
                 sfx.vibrationEnabled = prefs.vibrationEnabled
                 sfx.audioTheme = prefs.audioTheme
