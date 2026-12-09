@@ -200,7 +200,7 @@ class DakPreferencesRepository(private val context: Context) {
             totalCompletedDays = p[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] ?: 0,
         )
 
-        DakUserPrefs(
+        return DakUserPrefs(
             playerId = p[Keys.PLAYER_ID].orEmpty(),
             playerName = sanitized,
             avatarIndex = (p[Keys.AVATAR_INDEX] ?: 0).coerceIn(0, 5),
