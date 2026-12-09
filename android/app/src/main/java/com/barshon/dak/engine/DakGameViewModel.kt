@@ -34,6 +34,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
+private fun normalizeMatchTargetScore(score: Int): Int =
+    (((score.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class DakGameViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -738,7 +741,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateMatchTargetScore(targetScore: Int) {
-        val cleanTarget = targetScore.coerceIn(15, 500)
+        val cleanTarget = normalizeMatchTargetScore(targetScore)
         sfx.haptic(10)
         _uiState.update { it.copy(matchTargetScore = cleanTarget) }
         _pureState.value = _pureState.value.copy(targetScore = cleanTarget)
@@ -754,7 +757,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         teamXName: String,
         teamYName: String,
     ) {
-        val cleanTarget = matchTargetScore.coerceIn(15, 500)
+        val cleanTarget = normalizeMatchTargetScore(matchTargetScore)
         val cleanTeamX = teamXName.trim().take(14).ifEmpty { "Team X" }
         val cleanTeamY = teamYName.trim().take(14).ifEmpty { "Team Y" }
         sfx.soundEnabled = soundEnabled
@@ -2097,8 +2100,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { it.copy(leaveMatchConfirmOpen = true) }
             }
         } else {
-            autoSaveOfflineMatchAsync()
-            returnToHome()
+            if (curr.phase == GamePhase.MATCH_OVER) {
+                autoSaveOfflineMatchAsync()
+                returnToHome()
+            } else {
+                _uiState.update { it.copy(leaveMatchConfirmOpen = true) }
+            }
         }
     }
 
@@ -2135,6 +2142,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     viewModelScope.launch(bgCodecDispatcher) { nearbyBluetoothManager.broadcastJson(msg) }
                 }
             }
+        }
+        if (curr.matchMode == MatchMode.OFFLINE) {
+            autoSaveOfflineMatchAsync()
         }
         viewModelScope.launch { prefsRepo.clearActiveOnlineSession() }
         returnToHome()
@@ -4863,6 +4873,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             prefsRepo.resetMatchProgress()
             prefsRepo.clearOfflineMatch()
         }
+
         val curr = _uiState.value
         if (curr.phase == GamePhase.TITLE) {
             _uiState.update {
@@ -4882,6 +4893,30 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 teams = curr.teamNames,
                 keepHistory = false,
             )
+        }
+    }
+
+    fun resetLocalStats() {
+        viewModelScope.launch {
+            prefsRepo.resetLocalStats()
+            _uiState.update { state ->
+                state.copy(
+                    matchesPlayed = 0,
+                    matchesWon = 0,
+                    currentWinStreak = 0,
+                    bestWinStreak = 0,
+                    totalPoints = 0,
+                    careerRoundsCompleted = 0,
+                    careerTricksWon = 0,
+                    partnerMatchCounts = emptyMap(),
+                    leaderboardEntries = emptyList(),
+                    dailyChallenge = state.dailyChallenge.copy(
+                        progress = 0,
+                        completedStreak = 0,
+                        totalCompletedDays = 0,
+                    ),
+                )
+            }
         }
     }
 

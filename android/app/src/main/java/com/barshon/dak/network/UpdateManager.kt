@@ -214,13 +214,14 @@ object UpdateManager {
                     else -> seed.bannerEnabled
                 }
 
-                val cooldownSec = when {
-                    rc.getValue("interstitialCooldownSec").source != FirebaseRemoteConfig.VALUE_SOURCE_STATIC ->
-                        rc.getLong("interstitialCooldownSec").toInt()
-                    rc.getValue("interstitial_cooldown_sec").source != FirebaseRemoteConfig.VALUE_SOURCE_STATIC ->
-                        rc.getLong("interstitial_cooldown_sec").toInt()
-                    else -> seed.interstitialCooldownSec
-                }.coerceIn(0, 3600)
+                val cooldownSec = readRemoteLong(
+                    rc,
+                    "interstitialCooldownSec",
+                    "interstitial_cooldown_sec",
+                )
+                    ?.coerceIn(15L, 600L)
+                    ?.toInt()
+                    ?: seed.interstitialCooldownSec.coerceIn(15, 600)
 
                 val rewardedThemeEnabled = when {
                     rc.getValue("rewardedThemeEnabled").source != FirebaseRemoteConfig.VALUE_SOURCE_STATIC ->
@@ -230,21 +231,22 @@ object UpdateManager {
                     else -> seed.rewardedThemeEnabled
                 }
 
-                val minReqRaw = when {
-                    rc.getValue("minRequiredVersionCode").source != FirebaseRemoteConfig.VALUE_SOURCE_STATIC ->
-                        rc.getLong("minRequiredVersionCode").toInt()
-                    rc.getValue("min_required_version_code").source != FirebaseRemoteConfig.VALUE_SOURCE_STATIC ->
-                        rc.getLong("min_required_version_code").toInt()
-                    else -> seed.minRequiredVersionCode
-                }.coerceAtLeast(1)
+                val minReqRaw = readRemoteLong(
+                    rc,
+                    "minRequiredVersionCode",
+                    "min_required_version_code",
+                )
+                    ?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }
+                    ?.toInt()
+                    ?: seed.minRequiredVersionCode.coerceAtLeast(1)
 
-                val latestRaw = when {
-                    rc.getValue("latestVersionCode").source != FirebaseRemoteConfig.VALUE_SOURCE_STATIC ->
-                        rc.getLong("latestVersionCode").toInt()
-                    rc.getValue("latest_version_code").source != FirebaseRemoteConfig.VALUE_SOURCE_STATIC ->
-                        rc.getLong("latest_version_code").toInt()
-                    else -> seed.latestVersionCode
-                }.coerceAtLeast(minReqRaw)
+                val latestRaw = maxOf(
+                    minReqRaw,
+                    readRemoteLong(rc, "latestVersionCode", "latest_version_code")
+                        ?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }
+                        ?.toInt()
+                        ?: seed.latestVersionCode.coerceAtLeast(1),
+                )
 
                 val titleRaw = rc.getString("updateTitle").trim().ifBlank {
                     rc.getString("update_title").trim()
@@ -266,6 +268,19 @@ object UpdateManager {
                 )
             }.getOrDefault(base)
         }
+
+    private fun readRemoteLong(
+        rc: FirebaseRemoteConfig,
+        vararg keys: String,
+    ): Long? {
+        for (key in keys) {
+            val value = rc.getValue(key)
+            if (value.source != FirebaseRemoteConfig.VALUE_SOURCE_STATIC) {
+                value.asString().trim().toLongOrNull()?.let { return it }
+            }
+        }
+        return null
+    }
 
     /**
      * Initiates Google Play In-App Update (`AppUpdateType.IMMEDIATE` for Force Update,

@@ -27,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.verticalScroll
 import android.app.Activity
 import android.content.ClipData
@@ -115,6 +116,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1069,9 +1071,10 @@ fun SettingsModal(
     var musicVol by remember(musicVolume) { mutableStateOf(musicVolume.coerceIn(0f, 1f)) }
     var selectedLanguage by remember(appLanguage) { mutableStateOf(appLanguage) }
     var selectedAudioTheme by remember(audioTheme) { mutableStateOf(audioTheme) }
-    var target by remember(matchTargetScore) { mutableIntStateOf(matchTargetScore.coerceIn(15, 500)) }
+    var target by remember(matchTargetScore) { mutableIntStateOf(normalizeTargetScore(matchTargetScore)) }
     var teamX by remember(teamXName) { mutableStateOf(teamXName) }
     var teamY by remember(teamYName) { mutableStateOf(teamYName) }
+    var resetConfirmationOpen by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1401,10 +1404,7 @@ fun SettingsModal(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
-                    onClick = {
-                        onResetMatch()
-                        onDismiss()
-                    },
+                    onClick = { resetConfirmationOpen = true },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7F1D1D), contentColor = Color.White),
                     modifier = Modifier.weight(1f),
                 ) {
@@ -1420,6 +1420,23 @@ fun SettingsModal(
                 ) {
                     Text(strings.save, fontSize = 12.sp, fontWeight = FontWeight.Black)
                 }
+            }
+
+            if (resetConfirmationOpen) {
+                ResetConfirmationModal(
+                    language = appLanguage,
+                    title = if (appLanguage == AppLanguage.BENGALI) {
+                        "বর্তমান ম্যাচ রিসেট করবেন?"
+                    } else {
+                        "Reset current match?"
+                    },
+                    onConfirm = {
+                        resetConfirmationOpen = false
+                        onResetMatch()
+                        onDismiss()
+                    },
+                    onDismiss = { resetConfirmationOpen = false },
+                )
             }
         }
     }
@@ -3835,8 +3852,10 @@ fun LeaderboardModal(
     matchesWon: Int,
     matchesPlayed: Int,
     onDismiss: () -> Unit,
+    onResetStats: () -> Unit = {},
 ) {
     val strings = LocalDakStrings.current
+    var resetConfirmationOpen by remember { mutableStateOf(false) }
     val losses = (matchesPlayed - matchesWon).coerceAtLeast(0)
     val localWinRate = if (matchesPlayed <= 0) 0 else ((matchesWon * 100f) / matchesPlayed).roundToInt().coerceIn(0, 100)
 
@@ -3888,14 +3907,25 @@ fun LeaderboardModal(
                         fontWeight = FontWeight.Black,
                     )
                 }
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = strings.close,
-                    tint = Color.White,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clickable(onClick = onDismiss),
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (entries.isNotEmpty() || matchesPlayed > 0) {
+                        Text(
+                            text = if (strings.language == AppLanguage.BENGALI) "পরিসংখ্যান রিসেট" else "Reset stats",
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable { resetConfirmationOpen = true },
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = strings.close,
+                        tint = Color.White,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable(onClick = onDismiss),
+                    )
+                }
             }
 
             // Personal Summary Strip
@@ -4083,6 +4113,68 @@ fun LeaderboardModal(
                             )
                         }
                     }
+
+                }
+            }
+        }
+    }
+
+    if (resetConfirmationOpen) {
+        ResetConfirmationModal(
+            language = strings.language,
+            title = if (strings.language == AppLanguage.BENGALI) {
+                "সব স্থানীয় পরিসংখ্যান/রেকর্ড রিসেট করবেন?"
+            } else {
+                "Reset all local stats/records?"
+            },
+            onConfirm = {
+                resetConfirmationOpen = false
+                onResetStats()
+            },
+            onDismiss = { resetConfirmationOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun ResetConfirmationModal(
+    language: AppLanguage,
+    title: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .width(340.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, Color(0xFFEF4444).copy(alpha = 0.75f), RoundedCornerShape(20.dp))
+                .padding(18.dp),
+        ) {
+            Text(
+                text = title,
+                color = Color(0xFFFCA5A5),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Black,
+                textAlign = TextAlign.Center,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = onDismiss,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF153426), contentColor = Color.White),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (language == AppLanguage.BENGALI) "বাতিল" else "Cancel", fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = onConfirm,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7F1D1D), contentColor = Color.White),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (language == AppLanguage.BENGALI) "রিসেট" else "Reset", fontWeight = FontWeight.Black)
                 }
             }
         }
@@ -4385,21 +4477,32 @@ fun TargetScoreSelector(
 ) {
     val strings = LocalDakStrings.current
     val presets = listOf(30, 50, 100)
-    val sanitizedSelected = selectedTarget.coerceIn(15, 500)
+    val sanitizedSelected = normalizeTargetScore(selectedTarget)
     var customMode by remember { mutableStateOf(sanitizedSelected !in presets) }
     var customValue by remember {
-        mutableIntStateOf(if (sanitizedSelected !in presets) sanitizedSelected else 50)
+        mutableIntStateOf(normalizeTargetScore(if (sanitizedSelected !in presets) sanitizedSelected else 50))
     }
     var customInputText by remember {
         mutableStateOf(customValue.toString())
     }
+    var observedTarget by remember { mutableIntStateOf(sanitizedSelected) }
 
     LaunchedEffect(sanitizedSelected) {
-        if (sanitizedSelected !in presets) {
-            customMode = true
-            customValue = sanitizedSelected
-            customInputText = sanitizedSelected.toString()
+        if (sanitizedSelected != observedTarget) {
+            observedTarget = sanitizedSelected
+            customMode = sanitizedSelected !in presets
+            if (customMode) {
+                customValue = sanitizedSelected
+                customInputText = sanitizedSelected.toString()
+            }
         }
+    }
+
+    fun updateCustomTarget(rawValue: Int) {
+        val normalized = normalizeTargetScore(rawValue)
+        customValue = normalized
+        observedTarget = normalized
+        onTargetChanged(normalized)
     }
 
     Column(
@@ -4426,6 +4529,7 @@ fun TargetScoreSelector(
                         )
                         .clickable {
                             customMode = false
+                            observedTarget = preset
                             onTargetChanged(preset)
                         },
                 ) {
@@ -4455,10 +4559,10 @@ fun TargetScoreSelector(
                     .clickable {
                         if (!customMode) {
                             customMode = true
-                            val nextVal = customValue.coerceIn(15, 500)
+                            val nextVal = normalizeTargetScore(customValue)
                             customValue = nextVal
                             customInputText = nextVal.toString()
-                            onTargetChanged(nextVal)
+                            updateCustomTarget(nextVal)
                         }
                     },
             ) {
@@ -4492,10 +4596,9 @@ fun TargetScoreSelector(
                         .background(Color(0xFF123C29))
                         .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                         .clickable {
-                            val nextVal = (customValue - 5).coerceIn(15, 500)
-                            customValue = nextVal
+                            val nextVal = normalizeTargetScore(customValue - 5)
                             customInputText = nextVal.toString()
-                            onTargetChanged(nextVal)
+                            updateCustomTarget(nextVal)
                         },
                 ) {
                     Icon(
@@ -4511,14 +4614,11 @@ fun TargetScoreSelector(
                     onValueChange = { raw ->
                         val digits = raw.filter { it.isDigit() }.take(3)
                         customInputText = digits
-                        val parsed = digits.toIntOrNull()
-                        if (parsed != null && parsed in 15..500 && parsed % 5 == 0) {
-                            customValue = parsed
-                            onTargetChanged(parsed)
-                        }
+                        digits.toIntOrNull()?.let(::updateCustomTarget)
                     },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { customInputText = customValue.toString() }),
                     placeholder = {
                         Text(
                             text = "50",
@@ -4544,10 +4644,9 @@ fun TargetScoreSelector(
                         .background(Color(0xFF123C29))
                         .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                         .clickable {
-                            val nextVal = (customValue + 5).coerceIn(15, 500)
-                            customValue = nextVal
+                            val nextVal = normalizeTargetScore(customValue + 5)
                             customInputText = nextVal.toString()
-                            onTargetChanged(nextVal)
+                            updateCustomTarget(nextVal)
                         },
                 ) {
                     Icon(
@@ -4570,6 +4669,9 @@ fun TargetScoreSelector(
     }
 }
 
+private fun normalizeTargetScore(value: Int): Int =
+    (((value.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
+
 @Composable
 fun TargetPointsModal(
     selectedTarget: Int,
@@ -4577,7 +4679,7 @@ fun TargetPointsModal(
     onDismiss: () -> Unit,
 ) {
     val strings = LocalDakStrings.current
-    var draftTarget by remember(selectedTarget) { mutableIntStateOf(selectedTarget.coerceIn(15, 500)) }
+    var draftTarget by remember(selectedTarget) { mutableIntStateOf(normalizeTargetScore(selectedTarget)) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -4638,8 +4740,8 @@ fun TargetPointsModal(
             TargetScoreSelector(
                 selectedTarget = draftTarget,
                 onTargetChanged = { newVal ->
-                    draftTarget = newVal
-                    onSelectTarget(newVal)
+                    draftTarget = normalizeTargetScore(newVal)
+                    onSelectTarget(draftTarget)
                 },
                 modifier = Modifier.fillMaxWidth(),
             )

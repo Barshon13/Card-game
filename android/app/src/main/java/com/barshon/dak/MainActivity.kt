@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedContent
@@ -335,6 +336,13 @@ fun DakGameRoot(
     val activeStrings = remember(state.appLanguage) { dakStringsFor(state.appLanguage) }
 
     CompositionLocalProvider(LocalDakStrings provides activeStrings) {
+    BackHandler(
+        enabled = state.phase != GamePhase.TITLE &&
+            state.phase != GamePhase.MATCH_OVER &&
+            !state.leaveMatchConfirmOpen,
+    ) {
+        viewModel.onTableBackPressed()
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -505,6 +513,7 @@ fun DakGameRoot(
                     matchesWon = state.matchesWon,
                     matchesPlayed = state.matchesPlayed,
                     onDismiss = { leaderboardOpen = false },
+                    onResetStats = { viewModel.resetLocalStats() },
                 )
             }
 

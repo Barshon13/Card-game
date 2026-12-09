@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
-  Bluetooth,
   Check,
   Clock,
   Copy,
@@ -11,30 +10,20 @@ import {
   Lock,
   Pencil,
   Play,
-  Radio,
-  RefreshCw,
   RotateCcw,
   Share2,
   Shield,
-  ShieldCheck,
   Sparkles,
   UserPlus,
   Users,
   Vibrate,
   Volume2,
   VolumeX,
-  Wifi,
   X,
 } from 'lucide-react';
 import {
   generatePrivateRoomCode,
-  HOTSPOT_DEFAULT_IP,
-  HOTSPOT_DEFAULT_PORT,
-  HOTSPOT_WS_ENDPOINT,
   isFirebaseConfigured,
-  NEARBY_STRATEGY,
-  NearbyHostInfo,
-  NetworkChannel,
   networkManager,
   PrivateMatchFormat,
   PrivateRoomState,
@@ -1274,7 +1263,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
 /* ============================================================================
    3. STRICT PRIVATE MULTIPLAYER LOBBY MODAL (NetworkManager Synced)
-   Connection options: Online Room Code (Firebase) / Bluetooth Nearby / Wi-Fi Hotspot
+   Connection options: Online Room Code (Firebase)
    2 Strict Formats:
      - 4_HUMANS: "৪ জন বন্ধু (৪টি মোবাইল — 2 vs 2 Humans)" -> strictly 4 humans, 0 bots
      - 2_HUMANS_2_BOTS: "২ জন বন্ধু + ২ বট (প্রতি টিমে ১ মানুষ ও ১ বট)" -> 2 humans + 2 locked bots
@@ -1290,62 +1279,6 @@ interface PrivateLobbyModalProps {
   onStartPrivateMatch: (identity: MatchIdentityConfig) => void;
 }
 
-/**
- * Compact deterministic SVG QR pattern generated from roomCode + IP for the Wi-Fi Hotspot Host card.
- */
-const HotspotQrSvg: React.FC<{ seed: string }> = ({ seed }) => {
-  const cells: { x: number; y: number }[] = [];
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i++) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const isFinder = (x: number, y: number) =>
-    (x < 4 && y < 4) || (x > 8 && y < 4) || (x < 4 && y > 8);
-
-  for (let y = 0; y < 13; y++) {
-    for (let x = 0; x < 13; x++) {
-      if (isFinder(x, y)) continue;
-      const bit = ((hash >>> ((x * 7 + y * 13) % 24)) ^ (x * 3 + y * 5)) & 1;
-      if (bit === 1) {
-        cells.push({ x, y });
-      }
-    }
-  }
-
-  return (
-    <svg
-      viewBox="0 0 15 15"
-      className="w-16 h-16 sm:w-[68px] sm:h-[68px] rounded-lg bg-white p-1 shrink-0 shadow-md"
-      aria-hidden="true"
-    >
-      {/* 3 QR finder squares */}
-      {[
-        [1, 1],
-        [10, 1],
-        [1, 10],
-      ].map(([fx, fy]) => (
-        <g key={`${fx}-${fy}`}>
-          <rect x={fx} y={fy} width="4" height="4" rx="0.4" fill="#06281A" />
-          <rect x={fx + 0.8} y={fy + 0.8} width="2.4" height="2.4" rx="0.2" fill="#FFFFFF" />
-          <rect x={fx + 1.4} y={fy + 1.4} width="1.2" height="1.2" rx="0.15" fill="#06281A" />
-        </g>
-      ))}
-      {cells.map(({ x, y }) => (
-        <rect
-          key={`${x}-${y}`}
-          x={x + 1}
-          y={y + 1}
-          width="0.92"
-          height="0.92"
-          rx="0.12"
-          fill="#06281A"
-        />
-      ))}
-    </svg>
-  );
-};
-
 export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
   open,
   profile,
@@ -1354,13 +1287,12 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
 }) => {
   const { t, formatNum, localizeDefaultName } = useLanguage();
   const [role, setRole] = useState<LobbyRole>('host');
-  const [channel, setChannel] = useState<NetworkChannel>('firebase');
+  const channel = 'firebase' as const;
   const [room, setRoom] = useState<PrivateRoomState | null>(() => networkManager.getRoomState());
   const [joinCode, setJoinCode] = useState('');
   const [joinStatus, setJoinStatus] = useState<string | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [copiedIp, setCopiedIp] = useState(false);
   const [isJoiningOnline, setIsJoiningOnline] = useState(false);
   const [lobbyToast, setLobbyToast] = useState<{ id: number; text: string; tone: 'gold' | 'error' } | null>(null);
   const lobbyToastTimerRef = useRef<number | null>(null);
@@ -1386,15 +1318,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
     };
   }, []);
 
-  // Hotspot Join UX state
-  const [hotspotIpInput, setHotspotIpInput] = useState(HOTSPOT_DEFAULT_IP);
-  const [isConnectingHotspot, setIsConnectingHotspot] = useState(false);
-
-  // Bluetooth / Nearby UX state
-  const [btPermissionGranted, setBtPermissionGranted] = useState(false);
-  const [nearbyHosts, setNearbyHosts] = useState<NearbyHostInfo[]>([]);
-  const [isScanningNearby, setIsScanningNearby] = useState(false);
-
   // Local editable drafts for Team X & Team Y inputs so typing feels instant
   const [teamXInput, setTeamXInput] = useState(DEFAULT_PRIVATE_TEAM_NAMES.X);
   const [teamYInput, setTeamYInput] = useState(DEFAULT_PRIVATE_TEAM_NAMES.Y);
@@ -1406,7 +1329,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
     const unsubscribe = networkManager.subscribe((nextRoom) => {
       setRoom(nextRoom);
       if (nextRoom) {
-        setChannel(nextRoom.channel);
         setTeamXInput(nextRoom.teamNames.X);
         setTeamYInput(nextRoom.teamNames.Y);
       }
@@ -1436,17 +1358,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
     }
   }, [open, role, profile.name, profile.avatarId]);
 
-  // Discover nearby Bluetooth hosts when viewing Bluetooth -> Join
-  useEffect(() => {
-    if (!open || channel !== 'bluetooth' || role !== 'join') return;
-    setIsScanningNearby(true);
-    const timer = window.setTimeout(() => {
-      setNearbyHosts(networkManager.discoverNearbyHosts());
-      setIsScanningNearby(false);
-    }, 520);
-    return () => window.clearTimeout(timer);
-  }, [open, channel, role]);
-
   // If a remote guest is in a room and Host starts the match, auto-enter with synced identities
   useEffect(() => {
     if (!open || !room || !room.matchStarted) return;
@@ -1460,8 +1371,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
   const isJoinedGuest = Boolean(room && room.hostPlayerId !== networkManager.localPlayerId);
   const matchFormat: PrivateMatchFormat = room?.matchFormat ?? '4_HUMANS';
   const roomCode = room?.roomCode ?? '';
-  const hostEndpointLabel = `${room?.hostIp ?? HOTSPOT_DEFAULT_IP}:${HOTSPOT_DEFAULT_PORT}`;
-
   const counts = room
     ? networkManager.getHumanCounts(room)
     : { joinedHumans: 1, requiredHumans: matchFormat === '4_HUMANS' ? 4 : 2, isReady: false };
@@ -1475,15 +1384,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
         `অপেক্ষা করা হচ্ছে: ${formatNum(counts.joinedHumans)}/${formatNum(counts.requiredHumans)} জন`,
         `Waiting: ${counts.joinedHumans}/${counts.requiredHumans} Players`
       );
-
-  const handleSelectChannel = (nextChannel: NetworkChannel) => {
-    setChannel(nextChannel);
-    setJoinStatus(null);
-    setJoinError(null);
-    if (role === 'host' && isLocalHost) {
-      networkManager.setChannel(nextChannel);
-    }
-  };
 
   const handleSelectFormat = (nextFormat: PrivateMatchFormat) => {
     if (!isLocalHost) return;
@@ -1562,15 +1462,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
     showLobbyToast('Invite copied! Share with your friends.', 'gold');
   };
 
-  const handleCopyHostIp = () => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(hostEndpointLabel).catch(() => {});
-    }
-    setCopiedIp(true);
-    showLobbyToast(t('হোস্ট IP কপি হয়েছে!', 'Host IP copied!'), 'gold');
-    window.setTimeout(() => setCopiedIp(false), 1600);
-  };
-
   const handleJoinOnlineAttempt = async () => {
     setJoinError(null);
     setJoinStatus(null);
@@ -1618,54 +1509,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
           : t('ভুল রুম কোড', 'Invalid Room Code');
     setJoinError(localizedErr);
     showLobbyToast(localizedErr, 'error');
-  };
-
-  const handleHotspotConnect = async () => {
-    setJoinError(null);
-    setJoinStatus(null);
-    setIsConnectingHotspot(true);
-    const res = await networkManager.joinHotspotByIp({
-      hostIp: hotspotIpInput,
-      roomCode: joinCode,
-      username: profile.name,
-      avatarId: profile.avatarId,
-    });
-    setIsConnectingHotspot(false);
-    if (res.ok) {
-      setJoinStatus(
-        t(
-          `হটস্পট হোস্ট (${hotspotIpInput}:${HOTSPOT_DEFAULT_PORT})-এ কানেক্ট হয়েছে!`,
-          `Connected to Hotspot host (${hotspotIpInput}:${HOTSPOT_DEFAULT_PORT})!`
-        )
-      );
-    } else {
-      setJoinError(
-        t(
-          res.errorBn ?? 'হোস্ট সার্ভার পাওয়া যায়নি। হোস্টের Hotspot চালু আছে কি না যাচাই করুন।',
-          `Host server (${hotspotIpInput}:${HOTSPOT_DEFAULT_PORT}) unreachable. Ensure Host Hotspot is active.`
-        )
-      );
-    }
-  };
-
-  const handleRescanNearby = () => {
-    setIsScanningNearby(true);
-    window.setTimeout(() => {
-      setNearbyHosts(networkManager.discoverNearbyHosts());
-      setIsScanningNearby(false);
-    }, 520);
-  };
-
-  const handleJoinNearbyHost = (host: NearbyHostInfo) => {
-    setJoinError(null);
-    networkManager.joinNearbyHost(host, profile.name, profile.avatarId);
-    setRole('host');
-    setJoinStatus(
-      t(
-        `${host.hostName}-এর রুমে কানেক্ট হয়েছে!`,
-        `Connected to ${host.hostName}'s room!`
-      )
-    );
   };
 
   const handleStartMatch = () => {
@@ -1760,77 +1603,12 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                 )}
               </AnimatePresence>
 
-              {/* Row 1: 3 Clean Segmented Connection Tabs (Online Room Default, Hotspot LAN, Bluetooth Nearby) */}
-              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#04180F] border border-white/10">
-                <button
-                  type="button"
-                  onClick={() => handleSelectChannel('firebase')}
-                  className={`py-1.5 px-2 rounded-lg flex flex-col items-center justify-center text-center transition-all cursor-pointer ${
-                    channel === 'firebase'
-                      ? 'bg-[#15803D] text-white shadow ring-1 ring-[#4ADE80]/45'
-                      : 'text-[#A3C7B4] hover:text-white hover:bg-white/5'
-                  }`}
-                >
-                  <span className="text-[11px] sm:text-xs font-extrabold inline-flex items-center gap-1 leading-tight">
-                    <span aria-hidden="true">🌐</span>
-                    <span>{t('অনলাইন রুম', 'Online Room')}</span>
-                  </span>
-                  <span
-                    className={`text-[9.5px] leading-tight mt-0.5 truncate max-w-full ${
-                      channel === 'firebase' ? 'text-[#DCFCE7]' : 'text-[#7DA58F]'
-                    }`}
-                  >
-                    {t('দূরের বন্ধুদের সাথে ইন্টারনেটে', 'Internet · Remote Friends')}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectChannel('hotspot')}
-                  className={`py-1.5 px-2 rounded-lg flex flex-col items-center justify-center text-center transition-all cursor-pointer ${
-                    channel === 'hotspot'
-                      ? 'bg-[#0F766E] text-white shadow ring-1 ring-[#2DD4BF]/45'
-                      : 'text-[#A3C7B4] hover:text-white hover:bg-white/5'
-                  }`}
-                >
-                  <span className="text-[11px] sm:text-xs font-extrabold inline-flex items-center gap-1 leading-tight">
-                    <span aria-hidden="true">📶</span>
-                    <span>{t('হটস্পট (LAN)', 'Hotspot (LAN)')}</span>
-                  </span>
-                  <span
-                    className={`text-[9.5px] leading-tight mt-0.5 truncate max-w-full ${
-                      channel === 'hotspot' ? 'text-[#CCFBF1]' : 'text-[#7DA58F]'
-                    }`}
-                  >
-                    {t('ডাটা ছাড়া কাছাকাছি', 'Nearby · No Data')}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectChannel('bluetooth')}
-                  className={`py-1.5 px-2 rounded-lg flex flex-col items-center justify-center text-center transition-all cursor-pointer ${
-                    channel === 'bluetooth'
-                      ? 'bg-[#1D4ED8] text-white shadow ring-1 ring-[#60A5FA]/45'
-                      : 'text-[#A3C7B4] hover:text-white hover:bg-white/5'
-                  }`}
-                >
-                  <span className="text-[11px] sm:text-xs font-extrabold inline-flex items-center gap-1 leading-tight">
-                    <span aria-hidden="true">🔵</span>
-                    <span>{t('ব্লুটুথ (Nearby)', 'Bluetooth (Nearby)')}</span>
-                  </span>
-                  <span
-                    className={`text-[9.5px] leading-tight mt-0.5 truncate max-w-full ${
-                      channel === 'bluetooth' ? 'text-[#DBEAFE]' : 'text-[#7DA58F]'
-                    }`}
-                  >
-                    {t('১-ট্যাপে কাছাকাছি', '1-Tap Nearby')}
-                  </span>
-                </button>
+              <div className="px-3 py-2 rounded-xl bg-[#04180F] border border-white/10 text-xs font-extrabold text-[#DCFCE7]">
+                🌐 {t('অনলাইন রুম · Firebase', 'Online Room · Firebase')}
               </div>
 
               {/* Channel-Specific Notice / Guide Banner */}
-              {channel === 'firebase' && !firebaseReady && (
+              {!firebaseReady && (
                 <div className="px-3 py-1.5 rounded-xl bg-[#271F07]/90 border border-[#EAB308]/45 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-[10.5px] sm:text-[11px]">
                   <div className="flex items-center gap-2 min-w-0 text-[#FEF3C7] font-semibold">
                     <Globe className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
@@ -1841,52 +1619,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                       )}
                     </span>
                   </div>
-                </div>
-              )}
-
-              {channel === 'hotspot' && (
-                <div className="px-3 py-1.5 rounded-xl bg-[#082F2C]/90 border border-[#2DD4BF]/35 flex items-center gap-2 text-[10.5px] sm:text-[11px] font-semibold text-[#CCFBF1] leading-snug">
-                  <Wifi className="w-3.5 h-3.5 text-[#5EEAD4] shrink-0" />
-                  <span>
-                    {t(
-                      '১. হোস্ট ফোনের Hotspot অন করুন (ডাটা অফ) → ২. বন্ধুরা সেই Wi-Fi-তে কানেক্ট হয়ে জয়েন করুন',
-                      '1. Turn ON Host phone Hotspot (mobile data OFF) → 2. Friends connect to that Wi-Fi & join'
-                    )}
-                  </span>
-                </div>
-              )}
-
-              {channel === 'bluetooth' && (
-                <div className="px-3 py-1.5 rounded-xl bg-[#0B234A]/85 border border-[#60A5FA]/35 flex items-center justify-between gap-2 text-[10.5px] sm:text-[11px]">
-                  <div className="flex items-center gap-2 min-w-0 text-[#DBEAFE] font-semibold">
-                    <ShieldCheck
-                      className={`w-4 h-4 shrink-0 ${
-                        btPermissionGranted ? 'text-[#4ADE80]' : 'text-[#93C5FD]'
-                      }`}
-                    />
-                    <span className="truncate">
-                      {btPermissionGranted
-                        ? t(
-                            'Android Bluetooth ও Nearby Devices পারমিশন সক্রিয় আছে',
-                            'Android Bluetooth & Nearby Devices permissions ready'
-                          )
-                        : t(
-                            'শুরু করার আগে Bluetooth ও Nearby Devices পারমিশন অনুমতি দিন',
-                            'Allow Android Bluetooth & Nearby Devices permissions before starting'
-                          )}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setBtPermissionGranted(true)}
-                    className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
-                      btPermissionGranted
-                        ? 'bg-[#14532D] text-[#86EFAC] border border-[#4ADE80]/40'
-                        : 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
-                    }`}
-                  >
-                    {btPermissionGranted ? t('সক্রিয় ✓', 'Ready ✓') : t('অনুমতি দিন', 'Allow')}
-                  </button>
                 </div>
               )}
 
@@ -1925,36 +1657,10 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                   </button>
                 </div>
 
-                {showSeatRoster && channel !== 'firebase' && roomCode && (
-                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#051B11] border border-[#E7BD4B]/35">
-                    <span className="text-[10px] text-[#9CC2AE]">{t('রুম কোড:', 'Room Code:')}</span>
-                    <span className="text-xs sm:text-sm font-black tracking-widest text-[#F6D365] tabular-nums">
-                      {roomCode}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleCopyCode}
-                      aria-label={t('রুম কোড কপি করুন', 'Copy room code')}
-                      className="p-1 rounded bg-[#14532D] text-white hover:bg-[#166534] cursor-pointer"
-                    >
-                      {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    </button>
-                    {isLocalHost && (
-                      <button
-                        type="button"
-                        onClick={handleRegenerateCode}
-                        aria-label={t('নতুন কোড তৈরি করুন', 'Generate new room code')}
-                        className="p-1 rounded bg-white/8 text-[#C5DFD0] hover:bg-white/15 cursor-pointer"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                )}
               </div>
 
               {/* ONLINE ROOM HERO CODE + COPY & SHARE CARD (Host View) */}
-              {showSeatRoster && channel === 'firebase' && roomCode && (
+              {showSeatRoster && roomCode && (
                 <div className="rounded-xl bg-gradient-to-r from-[#062417] via-[#0A3422] to-[#062417] border-[1.5px] border-[#EAB308]/60 p-2.5 sm:p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 shadow-[0_6px_18px_rgba(0,0,0,0.45)]">
                   <div className="flex items-center gap-2.5">
                     <div>
@@ -1998,64 +1704,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                       <Share2 className="w-3.5 h-3.5" />
                       <span>{t('📤 শেয়ার করুন', '📤 Share')}</span>
                     </button>
-                  </div>
-                </div>
-              )}
-
-              {/* HOST CONNECTION CARD FOR HOTSPOT OR BLUETOOTH */}
-              {showSeatRoster && channel === 'hotspot' && (
-                <div className="rounded-xl bg-[#051F19] border border-[#2DD4BF]/35 p-2.5 flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[10px] font-bold text-[#99F6E4] uppercase tracking-wide">
-                        {t('হোস্ট লোকাল IP', 'Host Local IP')}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full bg-[#134E4A] border border-[#2DD4BF]/40 text-[10px] font-extrabold text-[#CCFBF1] tabular-nums">
-                        {t(
-                          `${formatNum(counts.joinedHumans)}/${formatNum(counts.requiredHumans)} জন কানেক্টেড`,
-                          `${counts.joinedHumans}/${counts.requiredHumans} Connected`
-                        )}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-sm sm:text-base font-black tracking-wide text-[#FDE047] tabular-nums">
-                        {hostEndpointLabel}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleCopyHostIp}
-                        className="px-2 py-0.5 rounded-md bg-[#0F766E] hover:bg-[#115E59] text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        {copiedIp ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                        <span>{copiedIp ? t('কপি হয়েছে', 'Copied') : t('কপি', 'Copy')}</span>
-                      </button>
-                    </div>
-                  </div>
-                  <HotspotQrSvg seed={`${hostEndpointLabel}-${roomCode}`} />
-                </div>
-              )}
-
-              {showSeatRoster && channel === 'bluetooth' && (
-                <div className="rounded-xl bg-[#071F17] border border-[#34D399]/35 p-2.5 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="relative w-10 h-10 flex items-center justify-center shrink-0">
-                      <span className="absolute inset-0 rounded-full bg-[#22C55E]/25 animate-ping" />
-                      <span className="relative w-8 h-8 rounded-full bg-[#0F3D27] border border-[#4ADE80]/70 flex items-center justify-center text-[#4ADE80]">
-                        <Radio className="w-4 h-4" />
-                      </span>
-                    </div>
-                    <div className="min-w-0">
-                      <span className="block text-xs font-extrabold text-[#ECFDF5] truncate">
-                        {t('কাছাকাছি বন্ধুদের খোঁজা হচ্ছে...', 'Searching for nearby friends...')}
-                      </span>
-                      <span className="block text-[10.5px] text-[#86EFAC] truncate">
-                        {t(
-                          `ইনকামিং রিকোয়েস্ট অটো-অ্যাক্সেপ্ট চালু · ${formatNum(counts.joinedHumans)}/${formatNum(counts.requiredHumans)} জন কানেক্টেড`,
-                          `Auto-accept ON · ${counts.joinedHumans}/${counts.requiredHumans} Connected`
-                        )}
-                      </span>
-                    </div>
                   </div>
                 </div>
               )}
@@ -2329,158 +1977,6 @@ export const PrivateLobbyModal: React.FC<PrivateLobbyModalProps> = ({
                     </div>
                   </div>
                 </>
-              ) : channel === 'hotspot' ? (
-                /* HOTSPOT JOIN VIEW: Pre-filled editable Host IP + 1-tap Connect spinner + clear error banner */
-                <div className="rounded-xl bg-[#051B11] border border-[#2DD4BF]/30 p-3.5 space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <div className="sm:col-span-2">
-                      <label className="block text-[10.5px] font-bold text-[#99F6E4] mb-1">
-                        {t('হোস্টের লোকাল IP ঠিকানা', 'Host Local IP Address')}
-                      </label>
-                      <input
-                        type="text"
-                        value={hotspotIpInput}
-                        onChange={(e) => {
-                          setHotspotIpInput(e.target.value);
-                          setJoinError(null);
-                          setJoinStatus(null);
-                        }}
-                        placeholder={HOTSPOT_DEFAULT_IP}
-                        className="w-full h-10 px-3 rounded-lg bg-[#04140D] border border-white/20 text-sm font-extrabold text-white tabular-nums focus:outline-none focus:border-[#2DD4BF]"
-                        style={{ userSelect: 'text', WebkitUserSelect: 'text' }}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10.5px] font-bold text-[#9CC2AE] mb-1">
-                        {t('রুম কোড (ঐচ্ছিক)', 'Room Code (Opt.)')}
-                      </label>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        pattern="[0-9]*"
-                        maxLength={4}
-                        value={joinCode}
-                        onChange={(e) => {
-                          setJoinCode(e.target.value.replace(/\D/g, '').slice(0, 4));
-                          setJoinError(null);
-                        }}
-                        placeholder="4829"
-                        className="w-full h-10 px-3 rounded-lg bg-[#04140D] border border-white/20 text-sm font-black tracking-[0.2em] text-white tabular-nums focus:outline-none focus:border-[#4ADE80]"
-                        style={{ userSelect: 'text', WebkitUserSelect: 'text' }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={isConnectingHotspot}
-                      onClick={handleHotspotConnect}
-                      className="h-9 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-65 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      {isConnectingHotspot ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Wifi className="w-3.5 h-3.5" />
-                      )}
-                      <span>
-                        {isConnectingHotspot
-                          ? t('কানেক্ট হচ্ছে...', 'Connecting...')
-                          : t('কানেক্ট করুন', 'Connect')}
-                      </span>
-                    </button>
-
-                    <span className="text-[10.5px] text-[#8BB3A0] tabular-nums">
-                      {HOTSPOT_WS_ENDPOINT}
-                    </span>
-                  </div>
-
-                  {joinError && (
-                    <div className="px-3 py-2 rounded-lg bg-[#3B1016]/90 border border-[#F87171]/45 text-xs font-semibold text-[#FECACA] flex items-start gap-2">
-                      <AlertCircle className="w-4 h-4 text-[#F87171] shrink-0 mt-0.5" />
-                      <span>{joinError}</span>
-                    </div>
-                  )}
-
-                  {joinStatus && (
-                    <div className="px-3 py-2 rounded-lg bg-[#0B2D1E] border border-[#4ADE80]/35 text-xs font-semibold text-[#DCFCE7]">
-                      {joinStatus}
-                    </div>
-                  )}
-                </div>
-              ) : channel === 'bluetooth' ? (
-                /* BLUETOOTH / NEARBY JOIN VIEW: Animated scanning radar + discovered nearby Host cards */
-                <div className="rounded-xl bg-[#051B11] border border-[#60A5FA]/30 p-3.5 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="relative w-9 h-9 flex items-center justify-center shrink-0">
-                        <span className="absolute inset-0 rounded-full bg-[#3B82F6]/30 animate-ping" />
-                        <span className="relative w-7 h-7 rounded-full bg-[#1E3A8A] border border-[#60A5FA]/70 flex items-center justify-center text-[#93C5FD]">
-                          <Bluetooth className="w-3.5 h-3.5" />
-                        </span>
-                      </div>
-                      <div className="min-w-0">
-                        <span className="block text-xs font-extrabold text-white truncate">
-                          {isScanningNearby
-                            ? t('কাছাকাছি হোস্ট খোঁজা হচ্ছে...', 'Scanning for nearby hosts...')
-                            : t('কাছাকাছি পাওয়া হোস্ট রুম', 'Discovered Nearby Hosts')}
-                        </span>
-                        <span className="block text-[10px] text-[#93C5FD]">
-                          {t(`Nearby (${NEARBY_STRATEGY}) সক্রিয়`, `Nearby (${NEARBY_STRATEGY}) active`)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handleRescanNearby}
-                      className="px-2.5 py-1 rounded-lg bg-[#1E3A8A]/70 hover:bg-[#1D4ED8] border border-[#60A5FA]/40 text-[10.5px] font-bold text-[#DBEAFE] inline-flex items-center gap-1 cursor-pointer shrink-0"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${isScanningNearby ? 'animate-spin' : ''}`} />
-                      <span>{t('রিস্ক্যান', 'Rescan')}</span>
-                    </button>
-                  </div>
-
-                  <div className="space-y-2">
-                    {nearbyHosts.length === 0 ? (
-                      <div className="px-3 py-4 rounded-xl bg-[#072115] border border-dashed border-white/15 text-center">
-                        <span className="block text-xs font-bold text-[#9EC2B0]">
-                          {t('কাছাকাছি কোনো হোস্ট পাওয়া যায়নি', 'No nearby hosts found yet')}
-                        </span>
-                        <span className="block text-[10.5px] text-[#789F8B] mt-0.5">
-                          {t(
-                            'বন্ধুকে রুম তৈরি করতে বলুন এবং রিস্ক্যান চাপুন',
-                            'Ask a friend to create a room and tap Rescan'
-                          )}
-                        </span>
-                      </div>
-                    ) : (
-                      nearbyHosts.map((host) => (
-                        <button
-                          key={host.id}
-                          type="button"
-                          onClick={() => handleJoinNearbyHost(host)}
-                          className="w-full px-3 py-2 rounded-xl bg-[#09291B] hover:bg-[#103D29] border border-[#34D399]/35 hover:border-[#FACC15]/70 flex items-center justify-between gap-2 text-left transition-all cursor-pointer group"
-                        >
-                          <div className="min-w-0">
-                            <span className="block text-xs font-extrabold text-[#F8FAFC] truncate">
-                              {t(`${host.hostName}-এর রুম`, `${host.hostName}'s Room`)}
-                            </span>
-                            <span className="block text-[10px] text-[#9ED0B6] tabular-nums">
-                              {t(
-                                `কোড: ${host.roomCode} · ${formatNum(host.playerCount)}/${formatNum(host.maxPlayers)} জন`,
-                                `Code: ${host.roomCode} · ${host.playerCount}/${host.maxPlayers} players`
-                              )}
-                            </span>
-                          </div>
-                          <span className="px-2.5 py-1 rounded-full bg-[#15803D] group-hover:bg-[#16A34A] text-[10.5px] font-extrabold text-white whitespace-nowrap shrink-0">
-                            {t('কানেক্ট করুন', 'Connect')}
-                          </span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                </div>
               ) : (
                 /* ONLINE FIREBASE JOIN ROOM VIEW (Large 4-Digit Input + Validated জয়েন করুন Button) */
                 <div className="rounded-xl bg-[#051B11] border border-[#EAB308]/35 p-3.5 space-y-3">
