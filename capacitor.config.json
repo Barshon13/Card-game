@@ -1,9 +1,0 @@
-{
-  "appId": "com.barshon.dak",
-  "appName": "ডাক (Dak)",
-  "webDir": "dist",
-  "bundledWebRuntime": false,
-  "server": {
-    "androidScheme": "https"
-  }
-}
