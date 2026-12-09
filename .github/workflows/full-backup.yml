@@ -19,7 +19,13 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          BACKUP_ZIP_PASSWORD: ${{ secrets.BACKUP_ZIP_PASSWORD }}
         run: |
+          if [ -z "$BACKUP_ZIP_PASSWORD" ]; then
+            echo "::error::Missing required secret: BACKUP_ZIP_PASSWORD"
+            exit 1
+          fi
+
           mkdir -p DAK_Master_Backup/codebase
           mkdir -p DAK_Master_Backup/signing_keys
 
@@ -32,13 +38,13 @@ jobs:
 
           # Save keystore credentials
           cat << EOF > DAK_Master_Backup/signing_keys/credentials.txt
-          KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD
+          KEYSTORE_PASSWORD=<STORED_IN_GITHUB_SECRETS>
           KEY_ALIAS=$KEY_ALIAS
-          KEY_PASSWORD=$KEY_PASSWORD
+          KEY_PASSWORD=<STORED_IN_GITHUB_SECRETS>
           EOF
 
           # Create password-protected master archive
-          zip -P "DakMaster2026" -r DAK_Full_Master_Backup.zip DAK_Master_Backup
+          zip -P "$BACKUP_ZIP_PASSWORD" -r DAK_Full_Master_Backup.zip DAK_Master_Backup
 
       - name: Upload Master Backup
         uses: actions/upload-artifact@v4
