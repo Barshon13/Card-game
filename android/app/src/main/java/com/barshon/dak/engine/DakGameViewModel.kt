@@ -169,6 +169,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             },
             onRoomDismissed = { reason -> handleMatchDismissed(reason) },
             onVersionMismatch = { msg -> handleVersionMismatch(msg) },
+            onActionRejected = { json -> handleActionRejectedJson(json) },
             onError = { err ->
                 pendingAckTimeoutJob?.cancel()
                 val rollback = optimisticRollbackState
@@ -601,7 +602,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         removeCustomPhoto: Boolean = false,
     ) {
         val cleanName = name.trim().take(32)
-        if (cleanName.isEmpty()) return
+        if (cleanName.isEmpty() || cleanName.equals("You", ignoreCase = true)) return
         sfx.haptic(12)
         viewModelScope.launch {
             val app = getApplication<Application>()
@@ -720,8 +721,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun handleInviteDeepLink(rawCode: String) {
-        val digits = rawCode.filter { it.isDigit() }.take(4)
-        if (digits.length != 4) return
+        val digits = rawCode.trim()
+        if (digits.length != 4 || !digits.all { it.isDigit() }) return
         _uiState.update { curr ->
             curr.copy(
                 pendingInviteRoomCode = digits,
@@ -2124,6 +2125,37 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(leaveMatchConfirmOpen = false) }
     }
 
+    /**
+     * Dismisses the topmost ViewModel-owned overlay, if any.
+     * Returns true if Back was consumed by a dismissal.
+     */
+    fun dismissTopViewModelOverlay(): Boolean {
+        val curr = _uiState.value
+        return when {
+            curr.leaveMatchConfirmOpen -> {
+                cancelLeaveMatch()
+                true
+            }
+            curr.offlinePauseMenuOpen -> {
+                resumeOfflineMatch()
+                true
+            }
+            curr.offlineResumePromptOpen -> {
+                dismissOfflineResumePrompt()
+                true
+            }
+            curr.rejoinPromptSession != null -> {
+                dismissSavedOnlineSessionPrompt()
+                true
+            }
+            curr.dismissedMatchReason != null -> {
+                clearDismissedMatchReason()
+                true
+            }
+            else -> false
+        }
+    }
+
     fun confirmLeaveMatch() {
         val curr = _uiState.value
         val room = curr.privateRoom
@@ -2199,7 +2231,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 optimisticRollbackState = null
                 _uiState.update { curr ->
                     val target = if (rollback != null && rollback.stateSeq >= curr.stateSeq) rollback else curr
-                    target.copy(isWaitingForHostAck = false, pendingActionSeq = 0L)
+                    target.copy(
+                        isWaitingForHostAck = false,
+                        pendingActionSeq = 0L,
+                        privateRoom = target.privateRoom.copy(
+                            errorMessage = "Host didn't respond — your move was not applied. Check connection and try again.",
+                        ),
+                    )
                 }
             }
         }
@@ -2385,20 +2423,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             "PUBLIC_STATE" -> handleRemotePublicState(json)
             "PRIVATE_HAND" -> handleRemotePrivateHand(json)
-            "ACTION_REJECTED" -> {
-                val rej = DakSyncCodec.decodeActionRejected(json) ?: return
-                if (rej.seat == _uiState.value.localSeat) {
-                    pendingAckTimeoutJob?.cancel()
-                    val rollback = optimisticRollbackState
-                    optimisticRollbackState = null
-                    _uiState.update { curr ->
-                        (rollback ?: curr).copy(
-                            isWaitingForHostAck = false,
-                            pendingActionSeq = 0L,
-                        )
-                    }
-                }
-            }
+            "ACTION_REJECTED" -> handleActionRejectedJson(json)
             "SWAP_REQUEST" -> {
                 val reqPacket = DakSyncCodec.decodeClientPacket(json) as? DakSyncCodec.ClientPacket.SwapRequest ?: return
                 val curr = _uiState.value
@@ -2906,9 +2931,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             is DakSyncCodec.AuthorityMove.Bid -> {
                 val seat = SeatId.fromIndex(move.seatIndex)
                 val curr = _uiState.value
-                val nextIdx = (curr.currentBidderIndex + 1).coerceAtMost(4)
-                val isAuto = (seat == curr.dealerSeat || curr.currentBidderIndex == 3) &&
-                    curr.highestBid == null && move.bid == 7
+                val orderIdx = curr.biddingOrder.indexOf(seat)
+                val nextIdx = if (orderIdx >= 0) (orderIdx + 1).coerceAtMost(4)
+                    else (curr.currentBidderIndex + 1).coerceAtMost(4)
+                val isAuto = curr.bids[seat]?.isAutoSeven == true ||
+                    ((seat == curr.dealerSeat || orderIdx == 3) &&
+                        curr.highestBid == null && move.bid == 7)
                 val entry = BidEntry(seat = seat, action = BidActionType.BID, amount = move.bid, isAutoSeven = isAuto)
                 sfx.playBidPop()
                 if (nextIdx >= 4) {
@@ -2958,7 +2986,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             is DakSyncCodec.AuthorityMove.Pass -> {
                 val seat = SeatId.fromIndex(move.seatIndex)
                 val curr = _uiState.value
-                val nextIdx = (curr.currentBidderIndex + 1).coerceAtMost(4)
+                val orderIdx = curr.biddingOrder.indexOf(seat)
+                val nextIdx = if (orderIdx >= 0) (orderIdx + 1).coerceAtMost(4)
+                    else (curr.currentBidderIndex + 1).coerceAtMost(4)
                 val entry = BidEntry(seat = seat, action = BidActionType.PASS, amount = null)
                 sfx.playBidPop()
                 if (nextIdx >= 4) {
@@ -3595,7 +3625,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             },
             tricksWon = (ui.roundTricksWon[TeamId.X] ?: 0) to (ui.roundTricksWon[TeamId.Y] ?: 0),
             teamScores = (ui.cumulativePoints[TeamId.X] ?: 0) to (ui.cumulativePoints[TeamId.Y] ?: 0),
-            targetScore = ui.matchTargetScore,
+            targetScore = normalizeMatchTargetScore(ui.matchTargetScore),
             winnerTeam = ui.matchWinnerTeam?.let { if (it == TeamId.X) 0 else 1 },
             roundSeed = prevPure.roundSeed,
             deckQueue = deck.toList(),
@@ -3692,7 +3722,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 TeamId.X to pure.teamScores.first,
                 TeamId.Y to pure.teamScores.second,
             ),
-            matchTargetScore = pure.targetScore.coerceIn(15, 500),
+            matchTargetScore = normalizeMatchTargetScore(pure.targetScore),
             matchWinnerTeam = pure.winnerTeam?.let { if (it == 0) TeamId.X else TeamId.Y },
         )
     }
@@ -3710,9 +3740,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             is EngineAction.StartRound -> {
                 clientAnimJob?.cancel()
                 val resolvedTarget = if (action.targetScore > 0) {
-                    action.targetScore.coerceIn(15, 500)
+                    normalizeMatchTargetScore(action.targetScore)
                 } else {
-                    currUi.matchTargetScore.coerceIn(15, 500)
+                    normalizeMatchTargetScore(currUi.matchTargetScore)
                 }
                 val startWithScores = action.copy(
                     targetScore = resolvedTarget,
@@ -4165,6 +4195,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val packet = DakSyncCodec.decodeClientPacket(packetJson) ?: return@launch
             val packetTs = DakSyncCodec.extractClientPacketTs(packetJson)
             val clientSeq = runCatching { JSONObject(packetJson).optLong("seq", 0L) }.getOrDefault(0L)
+            val senderPlayerId = DakSyncCodec.extractClientPacketPlayerId(packetJson)
 
             if (_uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM && packetTs > 0L) {
                 val seatForPing = when (packet) {
@@ -4331,40 +4362,28 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     is DakSyncCodec.ClientPacket.Bid -> {
-                        if (!submitBidAction(packet.seat, BidActionType.BID, packet.amount)) {
-                            notifyClientActionRejected(packet.seat, clientSeq, senderEndpointId, "Invalid bid")
+                        applyGuestMove(packet, clientSeq, senderEndpointId, senderPlayerId, "Invalid bid") {
+                            submitBidAction(packet.seat, BidActionType.BID, packet.amount)
                         }
                     }
                     is DakSyncCodec.ClientPacket.Pass -> {
-                        if (!submitBidAction(packet.seat, BidActionType.PASS)) {
-                            notifyClientActionRejected(packet.seat, clientSeq, senderEndpointId, "Pass not allowed")
+                        applyGuestMove(packet, clientSeq, senderEndpointId, senderPlayerId, "Pass not allowed") {
+                            submitBidAction(packet.seat, BidActionType.PASS)
                         }
                     }
                     is DakSyncCodec.ClientPacket.HideTrump -> {
-                        if (!commitHiddenTrump(packet.seat, packet.cardId)) {
-                            notifyClientActionRejected(packet.seat, clientSeq, senderEndpointId, "Hide trump rejected")
+                        applyGuestMove(packet, clientSeq, senderEndpointId, senderPlayerId, "Hide trump rejected") {
+                            commitHiddenTrump(packet.seat, packet.cardId)
                         }
                     }
                     is DakSyncCodec.ClientPacket.PlayCard -> {
-                        val curr = _uiState.value
-                        val accepted = if (curr.phase != GamePhase.TRICK_PLAY ||
-                            curr.activeTurnSeat != packet.seat ||
-                            curr.isTrickResolving ||
-                            curr.trickResolution != null ||
-                            curr.trump.isAnimatingReveal ||
-                            packet.seat.seatIndex in curr.centerTrickCards
-                        ) {
-                            false
-                        } else {
+                        applyGuestMove(packet, clientSeq, senderEndpointId, senderPlayerId, "Card play rejected") {
                             playCard(packet.seat, packet.cardId)
-                        }
-                        if (!accepted) {
-                            notifyClientActionRejected(packet.seat, clientSeq, senderEndpointId, "Card play rejected")
                         }
                     }
                     is DakSyncCodec.ClientPacket.ShowTrump -> {
-                        if (!triggerShowTrump(packet.seat)) {
-                            notifyClientActionRejected(packet.seat, clientSeq, senderEndpointId, "Show trump rejected")
+                        applyGuestMove(packet, clientSeq, senderEndpointId, senderPlayerId, "Show trump rejected") {
+                            triggerShowTrump(packet.seat)
                         }
                     }
                     is DakSyncCodec.ClientPacket.QuickChat -> {
@@ -4386,6 +4405,158 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Host-side gate for one guest move packet. Returns null when the move may
+     * be applied, otherwise the exact reason the guest should be shown.
+     * No state changes here: the pure engine stays the final authority, and
+     * a `false` from the apply call still rejects the move (fallback reason).
+     */
+    private fun guestMoveRejectionReason(
+        packet: DakSyncCodec.ClientPacket,
+        senderEndpointId: String?,
+        senderPlayerId: String?,
+    ): String? {
+        val curr = _uiState.value
+        val room = curr.privateRoom
+        if (!room.isHost) return "Only the host applies moves"
+        val seat = when (packet) {
+            is DakSyncCodec.ClientPacket.Bid -> packet.seat
+            is DakSyncCodec.ClientPacket.Pass -> packet.seat
+            is DakSyncCodec.ClientPacket.HideTrump -> packet.seat
+            is DakSyncCodec.ClientPacket.PlayCard -> packet.seat
+            is DakSyncCodec.ClientPacket.ShowTrump -> packet.seat
+            else -> return "Unknown move"
+        }
+        // A guest may only move for its own seat: never the host's seat or a bot seat.
+        if (seat == room.localSeat) return "That seat belongs to the host"
+        if (seat in room.botSeats) return "Bots move on the host"
+        if (seat !in remoteHumanSeats && seat !in room.joinedSeats) return "Seat not in this room"
+        // Bluetooth: the sender endpoint must be the one the host seated there.
+        if (senderEndpointId != null) {
+            val expectedEndpoint = nearbyEndpointBySeat[seat]
+            if (expectedEndpoint != null && expectedEndpoint != senderEndpointId) {
+                return "Move not from your seat"
+            }
+        }
+        // Online: the sender player id must be the one the host seated there.
+        if (!senderPlayerId.isNullOrBlank()) {
+            val expectedPlayerId = playerIdBySeat[seat]
+            if (expectedPlayerId != null && expectedPlayerId != senderPlayerId) {
+                return "Move not from your seat"
+            }
+        }
+        when (packet) {
+            is DakSyncCodec.ClientPacket.Bid -> {
+                if (curr.phase != GamePhase.BIDDING) return "Bidding is over"
+                val expectedSeat = SeatId.fromIndex((curr.dealerSeat.seatIndex + 1 + curr.currentBidderIndex) and 3)
+                if (seat != expectedSeat) return "Not your turn to bid"
+                if (packet.amount !in 7..13) return "Bid must be between 7 and 13"
+                val highest = curr.highestBid
+                if (highest != null && packet.amount <= highest) return "Bid must be higher than $highest"
+            }
+            is DakSyncCodec.ClientPacket.Pass -> {
+                if (curr.phase != GamePhase.BIDDING) return "Bidding is over"
+                val expectedSeat = SeatId.fromIndex((curr.dealerSeat.seatIndex + 1 + curr.currentBidderIndex) and 3)
+                if (seat != expectedSeat) return "Not your turn to bid"
+            }
+            is DakSyncCodec.ClientPacket.HideTrump -> {
+                if (curr.phase != GamePhase.HIDE_TRUMP) return "Not time to hide trump"
+                if (curr.highestBidder != seat) return "Only the highest bidder hides trump"
+                if (curr.hands[seat].orEmpty().none { it.id == packet.cardId }) return "That card is not in your hand"
+            }
+            is DakSyncCodec.ClientPacket.PlayCard -> {
+                if (curr.phase != GamePhase.TRICK_PLAY) return "Not time to play a card"
+                if (curr.activeTurnSeat != seat) return "Not your turn to play"
+                if (curr.isTrickResolving || curr.trickResolution != null || curr.trump.isAnimatingReveal) {
+                    return "Wait for the trick to finish"
+                }
+                if (seat.seatIndex in curr.centerTrickCards) return "You already played this trick"
+                val legal = DakRulesAndAi.getLegalCards(curr.hands[seat].orEmpty(), curr.leadSuit, curr.trump, seat)
+                if (legal.none { it.id == packet.cardId }) {
+                    return if (curr.hands[seat].orEmpty().none { it.id == packet.cardId }) {
+                        "That card is not in your hand"
+                    } else {
+                        "You must follow suit"
+                    }
+                }
+            }
+            is DakSyncCodec.ClientPacket.ShowTrump -> {
+                if (curr.phase != GamePhase.TRICK_PLAY) return "Not time to show trump"
+                if (curr.trump.isRevealed) return "Trump is already revealed"
+                if (!DakRulesAndAi.canTriggerShowTrump(curr.hands[seat].orEmpty(), curr.leadSuit, curr.trump)) {
+                    return "You cannot show trump now"
+                }
+            }
+            else -> return "Unknown move"
+        }
+        return null
+    }
+
+    /**
+     * Host-side entry point for one guest move packet: validate (seat, turn,
+     * legality) without any state change, apply through the same engine path
+     * the host's own moves use, reject with the exact reason on failure, and
+     * broadcast the updated authoritative state to every client on success.
+     */
+    private fun applyGuestMove(
+        packet: DakSyncCodec.ClientPacket,
+        clientSeq: Long,
+        senderEndpointId: String?,
+        senderPlayerId: String?,
+        fallbackReason: String,
+        apply: () -> Boolean,
+    ) {
+        val seat = when (packet) {
+            is DakSyncCodec.ClientPacket.Bid -> packet.seat
+            is DakSyncCodec.ClientPacket.Pass -> packet.seat
+            is DakSyncCodec.ClientPacket.HideTrump -> packet.seat
+            is DakSyncCodec.ClientPacket.PlayCard -> packet.seat
+            is DakSyncCodec.ClientPacket.ShowTrump -> packet.seat
+            else -> return
+        }
+        val reason = guestMoveRejectionReason(packet, senderEndpointId, senderPlayerId)
+        if (reason != null) {
+            notifyClientActionRejected(seat, clientSeq, senderEndpointId, reason)
+            return
+        }
+        if (!apply()) {
+            notifyClientActionRejected(seat, clientSeq, senderEndpointId, fallbackReason)
+            return
+        }
+        broadcastAuthoritativeStateIfNeeded()
+    }
+
+    /**
+     * Guest-side receipt of an ACTION_REJECTED packet (Bluetooth direct message
+     * or Online `actionRejections` node): drop the optimistic move, restore
+     * the turn UI, and show the host's exact reason. Stale rejections (a seq
+     * that is not the move currently in flight) are ignored so a late packet
+     * can never roll back a newer move. The reason is written to
+     * `privateRoom.errorMessage`, which MainActivity surfaces as a Toast;
+     * it is cleared first so a repeated identical reason still shows.
+     */
+    private fun handleActionRejectedJson(json: String) {
+        val rej = DakSyncCodec.decodeActionRejected(json) ?: return
+        if (rej.seat != _uiState.value.localSeat) return
+        if (rej.rejectedSeq != 0L && _uiState.value.pendingActionSeq != 0L &&
+            rej.rejectedSeq != _uiState.value.pendingActionSeq
+        ) return
+        pendingAckTimeoutJob?.cancel()
+        val rollback = optimisticRollbackState
+        optimisticRollbackState = null
+        _uiState.update { curr ->
+            val base = rollback ?: curr
+            base.copy(
+                isWaitingForHostAck = false,
+                pendingActionSeq = 0L,
+                privateRoom = base.privateRoom.copy(errorMessage = null),
+            )
+        }
+        _uiState.update { curr ->
+            curr.copy(privateRoom = curr.privateRoom.copy(errorMessage = rej.reason))
+        }
+    }
+
     private fun notifyClientActionRejected(
         seat: SeatId,
         clientSeq: Long,
@@ -4399,6 +4570,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (targetEndpoint != null) {
                 val msg = DakSyncCodec.encodeActionRejected(seat, clientSeq, reason)
                 nearbyBluetoothManager.sendJsonTo(targetEndpoint, msg)
+            }
+        } else if (room.channel == PrivateChannel.ONLINE_ROOM) {
+            if (room.roomCode.length == 4) {
+                onlineRoomManager.sendActionRejected(room.roomCode, seat, clientSeq, reason)
             }
         }
         broadcastAuthoritativeStateIfNeeded()
@@ -4542,6 +4717,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 packet = packet,
                 sentServerTs = sentTs,
                 clientStateSeq = clientSeq,
+                senderPlayerId = localPlayerId,
             )
             when (room.channel) {
                 PrivateChannel.ONLINE_ROOM -> {
@@ -4798,7 +4974,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun startNextRound() {
-        if (isRemoteClient()) return
+        if (isRemoteClient() || _uiState.value.phase != GamePhase.ROUND_SUMMARY) return
         sfx.haptic(14)
         val curr = _uiState.value
         startRound(
@@ -4812,6 +4988,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun rematchCurrentMatch() {
+        if (_uiState.value.phase != GamePhase.MATCH_OVER) return
         if (isRemoteClient()) {
             requestRematch()
             return
@@ -5034,7 +5211,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         } else {
             0 to 0
         }
-        val resolvedTarget = currSnap.matchTargetScore.coerceIn(15, 500)
+        val resolvedTarget = normalizeMatchTargetScore(currSnap.matchTargetScore)
         val startAction = EngineAction.StartRound(
             seed = chosenSeed,
             dealerSeat = dealerSeat.seatIndex,

@@ -17,7 +17,12 @@ import {
   determineTrickWinner,
   getLegalCards,
 } from './playAi';
-import { networkManager, PeerConnectionStatus } from './networkManager';
+import {
+  GuestMove,
+  MoveRejectReasonCode,
+  networkManager,
+  PeerConnectionStatus,
+} from './networkManager';
 import {
   DEFAULT_MATCH_TARGET_SCORE,
   DEFAULT_OFFLINE_TEAM_NAMES,
@@ -125,6 +130,115 @@ function createInitialState(identity?: MatchIdentityConfig): DakGameState {
   };
 }
 
+/**
+ * Host-side validation for one incoming guest move, against the host's own
+ * game state. Returns null when the move is legal, otherwise the rejection
+ * reason (Bengali, shown to the guest). The caller must apply NOTHING when
+ * a rejection is returned — no state change, only the reason sent back.
+ * Mirrors the guards already inside submitBidAction / playCard /
+ * triggerShowTrump / commitHiddenTrump, but as a pure pre-check so the host
+ * can tell a legal move from an illegal one before applying it.
+ */
+function validateGuestMove(
+  move: GuestMove,
+  gameState: DakGameState
+): { code: MoveRejectReasonCode; reasonBn: string } | null {
+  const room = networkManager.getRoomState();
+  if (!room || room.roomCode !== move.roomCode) {
+    return { code: 'NOT_A_PLAYER_SEAT', reasonBn: 'রুমটি আর খোলা নেই' };
+  }
+  const seatState = room.seats[move.seat];
+  if (!seatState || seatState.isBot || seatState.playerId !== move.senderId) {
+    return { code: 'NOT_A_PLAYER_SEAT', reasonBn: 'এই আসন থেকে চাল দেওয়া যাবে না' };
+  }
+  if (seatState.isHost) {
+    return { code: 'NOT_A_PLAYER_SEAT', reasonBn: 'হোস্ট নিজে চাল পাঠাতে পারে না' };
+  }
+  const hand = gameState.hands[move.seat];
+
+  if (move.kind === 'bid') {
+    if (gameState.phase !== 'BIDDING') {
+      return { code: 'NOT_IN_BIDDING', reasonBn: 'এখন ডাকের পালা নয়' };
+    }
+    const expectedSeat = gameState.biddingOrder[gameState.currentBidderIndex];
+    if (expectedSeat !== move.seat) {
+      return { code: 'NOT_YOUR_TURN', reasonBn: 'এখন আপনার ডাকের পালা নয়' };
+    }
+    if (move.amount === undefined) {
+      // Pass — forbidden only for the dealer when everyone else passed.
+      if (gameState.currentBidderIndex === 3 && gameState.highestBid === null) {
+        return { code: 'PASS_NOT_ALLOWED', reasonBn: 'সবাই পাস করেছে — ডিলারকে ৭ ডাকতেই হবে' };
+      }
+      return null;
+    }
+    const minLegal = gameState.highestBid === null ? 7 : gameState.highestBid + 1;
+    if (move.amount < minLegal || move.amount > 13) {
+      return {
+        code: 'ILLEGAL_BID',
+        reasonBn: `ডাক ${toBnDigits(minLegal)}–${toBnDigits(13)} এর মধ্যে হতে হবে`,
+      };
+    }
+    return null;
+  }
+
+  if (move.kind === 'play_card') {
+    if (gameState.phase !== 'TRICK_PLAY') {
+      return { code: 'NOT_IN_TRICK_PLAY', reasonBn: 'এখন তাস খেলার পালা নয়' };
+    }
+    if (gameState.activeTurnSeat !== move.seat) {
+      return { code: 'NOT_YOUR_TURN', reasonBn: 'এখন আপনার চালের পালা নয়' };
+    }
+    if (gameState.trump.isAnimatingReveal) {
+      return { code: 'NOT_IN_TRICK_PLAY', reasonBn: 'তুরুপ দেখানো হচ্ছে — একটু অপেক্ষা করুন' };
+    }
+    if (!move.cardId) {
+      return { code: 'UNKNOWN_MOVE', reasonBn: 'চালটি বোঝা যায়নি' };
+    }
+    if (!hand.some((c) => c.id === move.cardId)) {
+      return { code: 'CARD_NOT_IN_HAND', reasonBn: 'এই তাসটি আপনার হাতে নেই' };
+    }
+    const legal = getLegalCards(hand, gameState.leadSuit);
+    if (!legal.some((c) => c.id === move.cardId)) {
+      return { code: 'ILLEGAL_CARD', reasonBn: 'এই তাসটি এখন খেলা যাবে না — রং মেলাতে হবে' };
+    }
+    return null;
+  }
+
+  if (move.kind === 'show_trump') {
+    if (gameState.phase !== 'TRICK_PLAY') {
+      return { code: 'NOT_IN_TRICK_PLAY', reasonBn: 'এখন তাস খেলার পালা নয়' };
+    }
+    if (gameState.activeTurnSeat !== move.seat) {
+      return { code: 'NOT_YOUR_TURN', reasonBn: 'এখন আপনার চালের পালা নয়' };
+    }
+    if (
+      !canTriggerShowTrump({
+        hand,
+        leadSuit: gameState.leadSuit,
+        trump: gameState.trump,
+      })
+    ) {
+      return { code: 'TRUMP_NOT_SHOWABLE', reasonBn: 'এখন তুরুপ দেখানো যাবে না' };
+    }
+    return null;
+  }
+
+  // hide_trump
+  if (gameState.phase !== 'HIDE_TRUMP') {
+    return { code: 'NOT_IN_HIDE_TRUMP', reasonBn: 'এখন তুরুপ লুকানোর পালা নয়' };
+  }
+  if (gameState.highestBidder !== move.seat) {
+    return { code: 'NOT_YOUR_TURN', reasonBn: 'শুধু সর্বোচ্চ ডাকদাতাই তুরুপ লুকাতে পারে' };
+  }
+  if (!move.cardId) {
+    return { code: 'UNKNOWN_MOVE', reasonBn: 'চালটি বোঝা যায়নি' };
+  }
+  if (!hand.some((c) => c.id === move.cardId)) {
+    return { code: 'CARD_NOT_IN_HAND', reasonBn: 'এই তাসটি আপনার হাতে নেই' };
+  }
+  return null;
+}
+
 export function useDakGame(
   initialIdentity?: MatchIdentityConfig,
   matchTargetScore: MatchTargetScore = DEFAULT_MATCH_TARGET_SCORE
@@ -159,6 +273,22 @@ export function useDakGame(
   const offlineUndoSnapshotRef = useRef<DakGameState | null>(null);
   const [hasUsedOfflineUndo, setHasUsedOfflineUndo] = useState<boolean>(false);
   const [canOfferOfflineUndo, setCanOfferOfflineUndo] = useState<boolean>(false);
+
+  // PRIVATE guest → host move in flight: set when a tap is sent to the host,
+  // cleared by the host's accept/reject (or by the 15s no-answer timeout).
+  // While set, the turn UI stays exactly as it was — the guest never applies
+  // its own move locally — and further taps are ignored until it clears.
+  const [pendingRemoteMove, setPendingRemoteMove] = useState<{
+    moveId: string;
+    kind: GuestMove['kind'];
+    labelBn: string;
+  } | null>(null);
+  const [remoteMoveError, setRemoteMoveError] = useState<{
+    moveId: string;
+    reasonBn: string;
+  } | null>(null);
+  const pendingRemoteMoveRef = useRef<typeof pendingRemoteMove>(null);
+  const remoteMoveTimeoutRef = useRef<number | null>(null);
 
   const clearAllTimers = useCallback(() => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -196,6 +326,72 @@ export function useDakGame(
       );
     },
     [schedule]
+  );
+
+  const clearPendingRemoteMove = useCallback(() => {
+    if (remoteMoveTimeoutRef.current !== null) {
+      window.clearTimeout(remoteMoveTimeoutRef.current);
+      remoteMoveTimeoutRef.current = null;
+    }
+    pendingRemoteMoveRef.current = null;
+    setPendingRemoteMove(null);
+  }, []);
+
+  const dismissRemoteMoveError = useCallback(() => {
+    setRemoteMoveError(null);
+  }, []);
+
+  /**
+   * PRIVATE guest path: route one local tap to the host instead of applying
+   * it locally. Returns true when the tap was consumed as a remote move (or
+   * dropped because one is already in flight); false when the caller should
+   * apply it locally (OFFLINE mode, or this client is the host). The seat
+   * always comes from the room roster — App.tsx passes hardcoded 'south' for
+   * every tap, which is only correct for the host, so it is ignored here.
+   * While a move is in flight the turn UI is untouched: the guest's board
+   * only changes when the host's sanitized-state broadcast arrives.
+   */
+  const sendRemoteMoveIfGuest = useCallback(
+    (params: {
+      kind: GuestMove['kind'];
+      amount?: number;
+      cardId?: string;
+      labelBn: string;
+    }): boolean => {
+      const curr = stateRef.current;
+      if (curr.matchMode !== 'PRIVATE' || networkManager.isLocalHost()) return false;
+      // One move in flight at a time: extra taps while waiting are ignored
+      // so the host never sees a duplicate of the same turn action.
+      if (pendingRemoteMoveRef.current) return true;
+      const seat = networkManager.getLocalSeatId() ?? 'south';
+      const sent = networkManager.sendGuestMove({
+        seat,
+        kind: params.kind,
+        amount: params.amount,
+        cardId: params.cardId,
+      });
+      if (!sent) {
+        const reasonBn = 'চাল পাঠানো যায়নি — আবার চেষ্টা করুন';
+        setRemoteMoveError({ moveId: 'local', reasonBn });
+        showToast(reasonBn, 'crimson', 3000);
+        return true;
+      }
+      const pending = { moveId: sent.moveId, kind: sent.kind, labelBn: params.labelBn };
+      pendingRemoteMoveRef.current = pending;
+      setPendingRemoteMove(pending);
+      setRemoteMoveError(null);
+      remoteMoveTimeoutRef.current = window.setTimeout(() => {
+        remoteMoveTimeoutRef.current = null;
+        if (pendingRemoteMoveRef.current?.moveId !== sent.moveId) return;
+        pendingRemoteMoveRef.current = null;
+        setPendingRemoteMove(null);
+        const reasonBn = 'হোস্টের কাছ থেকে সাড়া পাওয়া যায়নি — আবার চেষ্টা করুন';
+        setRemoteMoveError({ moveId: sent.moveId, reasonBn });
+        showToast(reasonBn, 'crimson', 3000);
+      }, 15000);
+      return true;
+    },
+    [showToast]
   );
 
   const triggerSeatReaction = useCallback((seat: SeatId, text: string) => {
@@ -474,6 +670,19 @@ export function useDakGame(
 
   const startPrivateMatch = useCallback(
     (privateIdentity: MatchIdentityConfig) => {
+      // PRIVATE: only the host deals (and broadcasts hands/state). A non-host
+      // dealing locally would shuffle a different deck on every device.
+      // Non-hosts just enter PRIVATE mode and wait for the host's first
+      // sanitized state + private hand (see the effect above).
+      if (!networkManager.isLocalHost()) {
+        setState((prev) => ({
+          ...prev,
+          matchMode: 'PRIVATE',
+          playerNames: { ...privateIdentity.playerNames },
+          teamNames: { ...privateIdentity.teamNames },
+        }));
+        return;
+      }
       beginRoundDeal('south', 1, false, privateIdentity);
     },
     [beginRoundDeal]
@@ -504,6 +713,7 @@ export function useDakGame(
 
   const startNextRound = useCallback(() => {
     const curr = stateRef.current;
+    if (curr.phase === 'MATCH_END') return;
     const nextDealer = getNextClockwiseSeat(curr.dealerSeat);
     const nextRound = curr.roundNumber + 1;
     beginRoundDeal(nextDealer, nextRound, true);
@@ -522,6 +732,10 @@ export function useDakGame(
         };
         if (prev.matchMode === 'PRIVATE') {
           networkManager.leaveRoom();
+          return createInitialState(nextIdentity);
+        }
+        if (prev.phase === 'MATCH_END') {
+          // Finished match: start clean on the lobby, do not carry its totals/history.
           return createInitialState(nextIdentity);
         }
         return {
@@ -574,6 +788,18 @@ export function useDakGame(
   const submitBidAction = useCallback(
     (seat: SeatId, action: 'bid' | 'pass', amount?: number) => {
       const session = sessionIdRef.current;
+
+      // PRIVATE guest: send the bid/pass to the host instead of applying it
+      // locally (see sendRemoteMoveIfGuest).
+      if (
+        sendRemoteMoveIfGuest({
+          kind: 'bid',
+          amount: action === 'bid' ? amount : undefined,
+          labelBn: action === 'bid' ? `${amount ?? 7} ডাক` : 'পাস',
+        })
+      ) {
+        return;
+      }
 
       setState((prev) => {
         if (prev.phase !== 'BIDDING') return prev;
@@ -649,8 +875,25 @@ export function useDakGame(
         };
       });
     },
-    [transitionToHideTrump]
+    [transitionToHideTrump, sendRemoteMoveIfGuest]
   );
+
+  /**
+   * PRIVATE matches: a seat is a bot iff the room roster says so (2_HUMANS_2_BOTS
+   * marks north/east as bots; 4_HUMANS marks none). OFFLINE: the static PLAYERS
+   * table decides. Never consult PLAYERS alone in PRIVATE — it cannot see the
+   * room roster, so it would treat remote humans (west/north/east) as bots.
+   */
+  const isBotSeatInCurrentMatch = useCallback((seat: SeatId): boolean => {
+    const curr = stateRef.current;
+    if (curr.matchMode === 'PRIVATE') {
+      const room = networkManager.getRoomState();
+      const seatState = room?.seats[seat];
+      if (seatState) return seatState.isBot;
+      return seat !== networkManager.getLocalSeatId(room);
+    }
+    return !PLAYERS[seat].isHuman;
+  }, []);
 
   /**
    * Drives Auto-7 rule and AI bidding turns during Phase 2.
@@ -665,7 +908,7 @@ export function useDakGame(
     // AUTO-7 RULE: First 3 players passed -> If AI is Dealer, auto-assign 7 after brief pause;
     // If Human is Dealer, let the Bidding Panel open with Pass disabled and 7 highlighted!
     if (state.currentBidderIndex === 3 && state.highestBid === null) {
-      if (PLAYERS[currentSeat].isHuman) {
+      if (!isBotSeatInCurrentMatch(currentSeat)) {
         return;
       }
 
@@ -705,7 +948,10 @@ export function useDakGame(
       return () => window.clearTimeout(timerId);
     }
 
-    if (PLAYERS[currentSeat].isHuman) {
+    if (state.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) {
+      return;
+    }
+    if (!isBotSeatInCurrentMatch(currentSeat)) {
       return;
     }
 
@@ -822,6 +1068,13 @@ export function useDakGame(
   const commitHiddenTrump = useCallback(
     (seat: SeatId, cardId: string) => {
       const session = sessionIdRef.current;
+      // PRIVATE guest: send the hidden-trump pick to the host instead of
+      // applying it locally (see sendRemoteMoveIfGuest). Placed before the
+      // phase/highestBidder guard: App.tsx passes 'south' here, which is
+      // only the guest's seat when the guest IS south.
+      if (sendRemoteMoveIfGuest({ kind: 'hide_trump', cardId, labelBn: 'তুরুপ লুকানো' })) {
+        return;
+      }
       const curr = stateRef.current;
       if (curr.phase !== 'HIDE_TRUMP' || curr.highestBidder !== seat) return;
       const card = curr.hands[seat].find((c) => c.id === cardId);
@@ -865,7 +1118,7 @@ export function useDakGame(
         session
       );
     },
-    [runSecondAndThirdDeal, schedule]
+    [runSecondAndThirdDeal, schedule, sendRemoteMoveIfGuest]
   );
 
   /**
@@ -875,7 +1128,8 @@ export function useDakGame(
     if (state.phase !== 'HIDE_TRUMP') return;
     if (state.trump.hiddenCard !== null) return;
     const bidderSeat = state.highestBidder;
-    if (!bidderSeat || PLAYERS[bidderSeat].isHuman) return;
+    if (state.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) return;
+    if (!bidderSeat || !isBotSeatInCurrentMatch(bidderSeat)) return;
 
     const session = sessionIdRef.current;
     const aiTimer = schedule(
@@ -900,6 +1154,11 @@ export function useDakGame(
   const triggerShowTrump = useCallback(
     (triggeredBy: SeatId, _isAutoTrick13 = false) => {
       const session = sessionIdRef.current;
+      // PRIVATE guest: send show-trump to the host instead of revealing it
+      // locally (see sendRemoteMoveIfGuest).
+      if (sendRemoteMoveIfGuest({ kind: 'show_trump', labelBn: 'তুরুপ দেখান' })) {
+        return;
+      }
       const curr = stateRef.current;
       if (curr.phase !== 'TRICK_PLAY') return;
       if (curr.trump.isRevealed || !curr.trump.hiddenCard || !curr.trump.hiddenBy) return;
@@ -973,7 +1232,7 @@ export function useDakGame(
         session
       );
     },
-    [schedule]
+    [schedule, sendRemoteMoveIfGuest]
   );
 
   /**
@@ -983,6 +1242,13 @@ export function useDakGame(
   const playCard = useCallback(
     (seat: SeatId, cardId: string) => {
       const session = sessionIdRef.current;
+      // PRIVATE guest: send the card to the host instead of playing it
+      // locally (see sendRemoteMoveIfGuest). Placed before the turn guard:
+      // App.tsx passes 'south' here, which is only the guest's seat when
+      // the guest IS south.
+      if (sendRemoteMoveIfGuest({ kind: 'play_card', cardId, labelBn: 'তাস খেলা' })) {
+        return;
+      }
       const curr = stateRef.current;
 
       if (curr.phase !== 'TRICK_PLAY') return;
@@ -1174,23 +1440,30 @@ export function useDakGame(
 
           const nextHistory = [...snapshot.roundHistory, historyEntry];
 
+          const activeMatchTarget = sanitizeMatchTargetScore(matchTargetScoreRef.current);
+          const isMatchOver =
+            (nextCumulative.X >= activeMatchTarget || nextCumulative.Y >= activeMatchTarget) &&
+            nextCumulative.X !== nextCumulative.Y;
+
           if (snapshot.matchMode === 'OFFLINE') {
-            savePersistedMatch({
-              cumulativePoints: nextCumulative,
-              roundHistory: nextHistory,
-              nextRoundNumber: snapshot.roundNumber + 1,
-              nextDealerSeat: getNextClockwiseSeat(snapshot.dealerSeat),
-            });
+            if (isMatchOver) {
+              // Finished match must not resume: drop the saved mid-match state.
+              clearPersistedMatch();
+            } else {
+              savePersistedMatch({
+                cumulativePoints: nextCumulative,
+                roundHistory: nextHistory,
+                nextRoundNumber: snapshot.roundNumber + 1,
+                nextDealerSeat: getNextClockwiseSeat(snapshot.dealerSeat),
+              });
+            }
           }
 
-          const activeMatchTarget = sanitizeMatchTargetScore(matchTargetScoreRef.current);
-          const isMatchTargetReached =
-            nextCumulative.X >= activeMatchTarget || nextCumulative.Y >= activeMatchTarget;
           recordCareerRoundAndMatchStats({
             tricksWonByMyTeam: updatedTricksWon.X,
             partnerName: snapshot.playerNames.north || 'AI Partner (Bot)',
             pointsDelta: scoreResult.teamXDelta,
-            isMatchCompleted: isMatchTargetReached && nextCumulative.X !== nextCumulative.Y,
+            isMatchCompleted: isMatchOver,
             didWinMatch: nextCumulative.X > nextCumulative.Y,
           });
 
@@ -1202,7 +1475,7 @@ export function useDakGame(
 
           setState((prev) => ({
             ...prev,
-            phase: 'ROUND_SUMMARY',
+            phase: isMatchOver ? 'MATCH_END' : 'ROUND_SUMMARY',
             cumulativePoints: nextCumulative,
             lastRoundScore: scoreResult,
             roundHistory: nextHistory,
@@ -1218,7 +1491,7 @@ export function useDakGame(
         session
       );
     },
-    [schedule, triggerSeatReaction]
+    [schedule, triggerSeatReaction, sendRemoteMoveIfGuest]
   );
 
   /**
@@ -1226,6 +1499,7 @@ export function useDakGame(
    */
   useEffect(() => {
     if (state.phase !== 'TRICK_PLAY') return;
+    if (state.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) return;
     if (state.trump.isRevealed || state.trump.isAnimatingReveal) return;
     if (!state.trump.hiddenCard || !state.trump.hiddenBy) return;
 
@@ -1270,7 +1544,8 @@ export function useDakGame(
     if (state.phase !== 'TRICK_PLAY') return;
     if (state.trump.isAnimatingReveal || pendingTrick13AutoReveal) return;
     const turnSeat = state.activeTurnSeat;
-    if (!turnSeat || PLAYERS[turnSeat].isHuman) return;
+    if (state.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) return;
+    if (!turnSeat || !isBotSeatInCurrentMatch(turnSeat)) return;
 
     const hand = state.hands[turnSeat];
     if (hand.length === 0) return;
@@ -1367,6 +1642,11 @@ export function useDakGame(
 
       // Auto-play a valid legal action when the 20s timer expires (in both Offline & Private modes)
       const curr = stateRef.current;
+      // PRIVATE: only the host may auto-play on expiry. Non-hosts only display
+      // the synced timer (see the subscribeTurnTimer effect); auto-playing here
+      // would let a non-host pass/play a remote human's turn from its own
+      // divergent local state.
+      if (curr.matchMode === 'PRIVATE' && !networkManager.isLocalHost()) return;
       const seat = curr.activeTurnSeat;
       if (!seat || seat !== activeTurnSeatForTimer) return;
 
@@ -1421,6 +1701,136 @@ export function useDakGame(
     });
   }, [state.matchMode, state.phase, turnTimer]);
 
+  /**
+   * Non-host PRIVATE clients apply the host's sanitized state (and only their
+   * own hand). No local dealing, no local AI, no local timer auto-play — see
+   * startPrivateMatch and the AI/timer effects. Deliberately NOT gated on
+   * phase === 'TITLE': the first host state is what moves a non-host out of it.
+   */
+  useEffect(() => {
+    if (state.matchMode !== 'PRIVATE') return;
+    if (networkManager.isLocalHost()) return;
+    const unsubState = networkManager.subscribeSanitizedState((publicState) => {
+      setState((prev) => ({
+        ...prev,
+        phase: publicState.phase,
+        roundNumber: publicState.roundNumber,
+        dealerSeat: publicState.dealerSeat,
+        biddingOrder: publicState.biddingOrder,
+        currentBidderIndex: publicState.currentBidderIndex,
+        bids: publicState.bids,
+        highestBid: publicState.highestBid,
+        highestBidder: publicState.highestBidder,
+        activeTurnSeat: publicState.activeTurnSeat,
+        trump: {
+          ...prev.trump,
+          suit: publicState.trumpSuitIfRevealed,
+          hiddenCard: publicState.trumpCardIfRevealed,
+          isRevealed: publicState.trumpIsRevealed,
+          hiddenBy: publicState.trumpHiddenBy,
+          revealedBy: publicState.trumpRevealedBy,
+        },
+        trickNumber: publicState.trickNumber,
+        trickLeader: publicState.trickLeader,
+        leadSuit: publicState.leadSuit,
+        currentTrickPlays: publicState.currentTrickPlays,
+        tableCards: publicState.tableCards,
+        lastCompletedTrick: publicState.lastCompletedTrick,
+        roundTricksWon: publicState.roundTricksWon,
+        cumulativePoints: publicState.cumulativePoints,
+        statusBannerBn: publicState.statusBannerBn,
+      }));
+    });
+    const unsubHand = networkManager.subscribePrivateHand((cards) => {
+      const seat = networkManager.getLocalSeatId();
+      if (!seat) return;
+      setState((prev) => ({
+        ...prev,
+        hands: {
+          ...prev.hands,
+          [seat]: seat === 'south' ? sortHand(cards) : cards,
+        },
+      }));
+    });
+    return () => {
+      unsubState();
+      unsubHand();
+    };
+  }, [state.matchMode]);
+
+  /**
+   * HOST side of the guest → host move transport (PRIVATE only): validate
+   * each incoming guest move against the host's own game state and apply it
+   * only when legal. An invalid move changes nothing and gets its reason
+   * back via sendMoveResult. A valid move is applied through the normal
+   * local actions, so the existing broadcast effect sends the updated
+   * sanitized state to all guests right after.
+   */
+  useEffect(() => {
+    if (state.matchMode !== 'PRIVATE') return;
+    if (!networkManager.isLocalHost()) return;
+    return networkManager.subscribeGuestMoves((move) => {
+      const rejection = validateGuestMove(move, stateRef.current);
+      if (rejection) {
+        networkManager.sendMoveResult({
+          moveId: move.moveId,
+          roomCode: move.roomCode,
+          seat: move.seat,
+          ok: false,
+          reasonCode: rejection.code,
+          reasonBn: rejection.reasonBn,
+        });
+        return;
+      }
+      if (move.kind === 'bid') {
+        submitBidAction(move.seat, move.amount === undefined ? 'pass' : 'bid', move.amount);
+      } else if (move.kind === 'play_card' && move.cardId) {
+        playCard(move.seat, move.cardId);
+      } else if (move.kind === 'show_trump') {
+        triggerShowTrump(move.seat, false);
+      } else if (move.kind === 'hide_trump' && move.cardId) {
+        commitHiddenTrump(move.seat, move.cardId);
+      }
+      networkManager.sendMoveResult({
+        moveId: move.moveId,
+        roomCode: move.roomCode,
+        seat: move.seat,
+        ok: true,
+      });
+    });
+  }, [state.matchMode, submitBidAction, playCard, triggerShowTrump, commitHiddenTrump]);
+
+  /**
+   * GUEST side: consume the host's answer to the one in-flight move. An
+   * accept just clears the sending state — the updated board arrives through
+   * the normal sanitized-state broadcast. A reject shows the host's reason
+   * and leaves local state untouched, so the turn UI (bid panel / legal
+   * cards) is exactly as it was before the tap.
+   */
+  useEffect(() => {
+    if (state.matchMode !== 'PRIVATE') return;
+    if (networkManager.isLocalHost()) return;
+    return networkManager.subscribeMoveResults((result) => {
+      const pending = pendingRemoteMoveRef.current;
+      if (!pending || result.moveId !== pending.moveId) return;
+      clearPendingRemoteMove();
+      networkManager.removeMoveResult(result.moveId);
+      if (!result.ok) {
+        const reasonBn = result.reasonBn ?? 'চালটি গৃহীত হয়নি — আবার চেষ্টা করুন';
+        setRemoteMoveError({ moveId: result.moveId, reasonBn });
+        showToast(reasonBn, 'crimson', 3000);
+      }
+    });
+  }, [state.matchMode, clearPendingRemoteMove, showToast]);
+
+  // Leaving PRIVATE mode drops any in-flight move / stale rejection.
+  useEffect(() => {
+    if (state.matchMode !== 'PRIVATE') {
+      clearPendingRemoteMove();
+      setRemoteMoveError(null);
+    }
+  }, [state.matchMode, clearPendingRemoteMove]);
+
   const selectCardInHand = useCallback((cardId: string | null) => {
     sfx.unlock();
     if (cardId !== null) {
@@ -1451,10 +1861,13 @@ export function useDakGame(
     };
   }, [state.highestBid, state.highestBidder]);
 
+  const localSeat: SeatId =
+    state.matchMode === 'PRIVATE' ? (networkManager.getLocalSeatId() ?? 'south') : 'south';
+
   const isHumanBiddingTurn =
     state.phase === 'BIDDING' &&
     state.currentBidderIndex < 4 &&
-    state.biddingOrder[state.currentBidderIndex] === 'south';
+    state.biddingOrder[state.currentBidderIndex] === localSeat;
 
   const isHumanAutoSevenMandatory =
     isHumanBiddingTurn &&
@@ -1463,31 +1876,31 @@ export function useDakGame(
 
   const isHumanHideTrumpTurn =
     state.phase === 'HIDE_TRUMP' &&
-    state.highestBidder === 'south' &&
+    state.highestBidder === localSeat &&
     state.trump.hiddenCard === null;
 
   const isHumanTrickTurn =
     state.phase === 'TRICK_PLAY' &&
-    state.activeTurnSeat === 'south' &&
+    state.activeTurnSeat === localSeat &&
     !state.trump.isAnimatingReveal &&
     !pendingTrick13AutoReveal;
 
   const humanLegalCardIds = useMemo(() => {
     if (!isHumanTrickTurn) {
-      return new Set(state.hands.south.map((c) => c.id));
+      return new Set(state.hands[localSeat].map((c) => c.id));
     }
-    const legal = getLegalCards(state.hands.south, state.leadSuit);
+    const legal = getLegalCards(state.hands[localSeat], state.leadSuit);
     return new Set(legal.map((c) => c.id));
-  }, [isHumanTrickTurn, state.hands.south, state.leadSuit]);
+  }, [isHumanTrickTurn, state.hands, localSeat, state.leadSuit]);
 
   const canHumanShowTrump = useMemo(() => {
     if (!isHumanTrickTurn) return false;
     return canTriggerShowTrump({
-      hand: state.hands.south,
+      hand: state.hands[localSeat],
       leadSuit: state.leadSuit,
       trump: state.trump,
     });
-  }, [isHumanTrickTurn, state.hands.south, state.leadSuit, state.trump]);
+  }, [isHumanTrickTurn, state.hands, localSeat, state.leadSeat, state.trump]);
 
   const performOfflineRewardedUndo = useCallback(() => {
     const snap = offlineUndoSnapshotRef.current;
@@ -1524,6 +1937,9 @@ export function useDakGame(
     seatReactions,
     turnTimer,
     peerConnectionStatus,
+    pendingRemoteMove,
+    remoteMoveError,
+    dismissRemoteMoveError,
     sendReaction,
     toggleMute,
     syncOfflineIdentity,

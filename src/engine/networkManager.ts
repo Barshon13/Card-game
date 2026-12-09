@@ -2,9 +2,12 @@
  * ============================================================================
  * FIREBASE REALTIME DATABASE (v10+) CONFIGURATION — ONLINE ROOM MODE
  * ----------------------------------------------------------------------------
- * Paste your free Firebase Spark Plan Realtime Database keys below to enable
- * live internet multiplayer across any location via `rooms/{roomCode}`.
- * While placeholder values remain below, Dak runs safely in preview/local mode
+ * Do NOT paste keys here. Real config is supplied WITHOUT committing it:
+ *  1. Build-time: VITE_FIREBASE_* variables (see .env.example) in .env.local
+ *     or the hosting/build environment — read via import.meta.env below.
+ *  2. Runtime override: window.FIREBASE_CONFIG, set by index.html before
+ *     the app bundle loads (e.g. by the host's env substitution).
+ * While no real config is supplied, Dak runs safely in preview/local mode
  * with zero crashes and shows a gentle setup notice in the Online Room tab.
  * ============================================================================
  */
@@ -27,6 +30,8 @@ import {
   onDisconnect,
   onValue,
   ref,
+  remove,
+  runTransaction,
   set,
   update,
 } from 'firebase/database';
@@ -93,6 +98,49 @@ export interface SanitizedPublicGameState {
   updatedAt: number;
 }
 
+/**
+ * Guest → host move (non-host human seat → host). One move per message:
+ * - bid: `amount` 7..13, or `amount` omitted for Pass
+ * - play_card / hide_trump: `cardId`
+ * - show_trump: no payload beyond the seat
+ * The host validates every move against its own game state and answers with
+ * a GuestMoveResult; a guest never applies its own move locally.
+ */
+export type GuestMoveKind = 'bid' | 'play_card' | 'show_trump' | 'hide_trump';
+
+export interface GuestMove {
+  moveId: string;
+  roomCode: string;
+  seat: SeatId;
+  senderId: string;
+  kind: GuestMoveKind;
+  amount?: number;
+  cardId?: string;
+  sentAt: number;
+}
+
+export type MoveRejectReasonCode =
+  | 'NOT_YOUR_TURN'
+  | 'NOT_IN_BIDDING'
+  | 'NOT_IN_TRICK_PLAY'
+  | 'NOT_IN_HIDE_TRUMP'
+  | 'ILLEGAL_BID'
+  | 'PASS_NOT_ALLOWED'
+  | 'CARD_NOT_IN_HAND'
+  | 'ILLEGAL_CARD'
+  | 'TRUMP_NOT_SHOWABLE'
+  | 'NOT_A_PLAYER_SEAT'
+  | 'UNKNOWN_MOVE';
+
+export interface GuestMoveResult {
+  moveId: string;
+  roomCode: string;
+  seat: SeatId;
+  ok: boolean;
+  reasonCode?: MoveRejectReasonCode;
+  reasonBn?: string;
+}
+
 export interface NetworkSeatState {
   seatNumber: 1 | 2 | 3 | 4;
   seatId: SeatId;
@@ -114,6 +162,8 @@ export interface PrivateRoomState {
   seats: Record<SeatId, NetworkSeatState>;
   matchStarted: boolean;
   updatedAt: number;
+  createdAt?: number;
+  expiresAt?: number; // createdAt + ROOM_TTL_MS (2h); stale rooms are deleted on sight
 }
 
 export interface SavedPrivateSession {
@@ -128,7 +178,8 @@ export type JoinRoomErrorCode =
   | 'INVALID_CODE'
   | 'ROOM_NOT_FOUND'
   | 'ROOM_FULL'
-  | 'MATCH_ALREADY_STARTED';
+  | 'MATCH_ALREADY_STARTED'
+  | 'ROOM_EXPIRED';
 
 export interface JoinOnlineRoomResult {
   ok: boolean;
@@ -182,13 +233,18 @@ type NetworkMessage =
       type: 'SANITIZED_STATE_SYNC';
       roomCode: string;
       publicState: SanitizedPublicGameState;
-    };
+    }
+  | { type: 'GUEST_MOVE'; move: GuestMove }
+  | { type: 'GUEST_MOVE_RESULT'; result: GuestMoveResult };
 
 type RoomListener = (room: PrivateRoomState | null) => void;
+type SanitizedStateListener = (publicState: SanitizedPublicGameState) => void;
 type ReactionListener = (reaction: IncomingChatReaction) => void;
 type ConnectionStatusListener = (statusMap: Record<SeatId, PeerConnectionStatus>) => void;
 type TurnTimerListener = (timer: SyncedTurnTimer | null) => void;
 type PrivateHandListener = (hand: Card[]) => void;
+type GuestMoveListener = (move: GuestMove) => void;
+type MoveResultListener = (result: GuestMoveResult) => void;
 
 const BROADCAST_CHANNEL_NAME = 'dak_network_manager_v3';
 const STORAGE_ROOM_PREFIX = 'dak_private_room_v2_';
@@ -200,11 +256,34 @@ declare global {
   }
 }
 
+function readViteFirebaseConfig(): Partial<typeof FIREBASE_CONFIG> {
+  const env = import.meta.env;
+  const pick = (v: string | undefined): string | undefined =>
+    v && !v.includes('YOUR_') ? v : undefined;
+  const cfg: Partial<typeof FIREBASE_CONFIG> = {};
+  const apiKey = pick(env.VITE_FIREBASE_API_KEY);
+  if (apiKey) cfg.apiKey = apiKey;
+  const authDomain = pick(env.VITE_FIREBASE_AUTH_DOMAIN);
+  if (authDomain) cfg.authDomain = authDomain;
+  const databaseURL = pick(env.VITE_FIREBASE_DATABASE_URL);
+  if (databaseURL) cfg.databaseURL = databaseURL;
+  const projectId = pick(env.VITE_FIREBASE_PROJECT_ID);
+  if (projectId) cfg.projectId = projectId;
+  const storageBucket = pick(env.VITE_FIREBASE_STORAGE_BUCKET);
+  if (storageBucket) cfg.storageBucket = storageBucket;
+  const messagingSenderId = pick(env.VITE_FIREBASE_MESSAGING_SENDER_ID);
+  if (messagingSenderId) cfg.messagingSenderId = messagingSenderId;
+  const appId = pick(env.VITE_FIREBASE_APP_ID);
+  if (appId) cfg.appId = appId;
+  return cfg;
+}
+
 function getEffectiveFirebaseConfig(): typeof FIREBASE_CONFIG {
+  const merged = { ...FIREBASE_CONFIG, ...readViteFirebaseConfig() };
   if (typeof window !== 'undefined' && window.FIREBASE_CONFIG) {
-    return { ...FIREBASE_CONFIG, ...window.FIREBASE_CONFIG };
+    return { ...merged, ...window.FIREBASE_CONFIG };
   }
-  return FIREBASE_CONFIG;
+  return merged;
 }
 
 /**
@@ -278,6 +357,18 @@ export function generatePrivateRoomCode(): string {
   return String(value);
 }
 
+export const ROOM_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours, matching Android ROOM_EXPIRY
+
+export function isRoomExpired(room: PrivateRoomState | null | undefined): boolean {
+  if (!room) return true;
+  const expiresAt = room.expiresAt ?? room.updatedAt + ROOM_TTL_MS;
+  return Date.now() > expiresAt;
+}
+
+async function deleteStaleFirebaseRoom(db: Database, roomCode: string): Promise<void> {
+  await remove(ref(db, `rooms/${roomCode}`)).catch(() => {});
+}
+
 function createInitialSeats(params: {
   hostPlayerId: string;
   hostUsername: string;
@@ -348,6 +439,12 @@ class DakNetworkManager {
   private connectionListeners = new Set<ConnectionStatusListener>();
   private turnTimerListeners = new Set<TurnTimerListener>();
   private privateHandListeners = new Set<PrivateHandListener>();
+  private sanitizedStateListeners = new Set<SanitizedStateListener>();
+  private guestMoveListeners = new Set<GuestMoveListener>();
+  private moveResultListeners = new Set<MoveResultListener>();
+  // Move ids already delivered to the host handler (dedupes the Firebase
+  // `moves` listener against the BroadcastChannel copy of the same move).
+  private processedGuestMoveIds = new Set<string>();
   private peerStatus: Record<SeatId, PeerConnectionStatus> = {
     south: 'connected',
     west: 'connected',
@@ -444,6 +541,7 @@ class DakNetworkManager {
     const metaCb = onValue(metaRef, (snap) => {
       const incoming = snap.val() as PrivateRoomState | null;
       if (!incoming) return;
+      if (isRoomExpired(incoming)) return;
       if (!this.currentRoom || incoming.updatedAt >= this.currentRoom.updatedAt) {
         this.currentRoom = incoming;
         this.persistRoomSnapshot(incoming);
@@ -514,6 +612,71 @@ class DakNetworkManager {
       }
     });
     this.firebaseUnsubs.push(() => off(myHandRef, 'value', handCb));
+
+    // 7. Host-authoritative sanitized game state — non-hosts apply this (see
+    // useDakGame); hands arrive separately via privateHands/{localSeat} above.
+    const publicStateRef = ref(db, `rooms/${roomCode}/publicState`);
+    const publicStateCb = onValue(publicStateRef, (snap) => {
+      const val = snap.val() as SanitizedPublicGameState | null;
+      if (!val) return;
+      for (const listener of this.sanitizedStateListeners) {
+        listener(val);
+      }
+    });
+    this.firebaseUnsubs.push(() => off(publicStateRef, 'value', publicStateCb));
+
+    // 8. Host-only guest-move inbox — a guest writes one move at a time under
+    // `rooms/{roomCode}/moves/{moveId}` (see sendGuestMove). Only the host
+    // listens here; the host validates each move against its own game state
+    // (useDakGame) and answers under `moveResults/{moveId}`. Moves are
+    // consumed (deleted) after delivery so a re-attach never replays one.
+    if (this.isLocalHost()) {
+      const movesRef = ref(db, `rooms/${roomCode}/moves`);
+      const movesCb = onValue(movesRef, (snap) => {
+        const val = snap.val() as Record<string, GuestMove> | null;
+        if (!val) return;
+        for (const move of Object.values(val)) {
+          if (!move || typeof move !== 'object' || typeof move.moveId !== 'string') continue;
+          if (this.processedGuestMoveIds.has(move.moveId)) continue;
+          this.processedGuestMoveIds.add(move.moveId);
+          if (this.processedGuestMoveIds.size > 200) {
+            const oldest = this.processedGuestMoveIds.values().next().value as
+              | string
+              | undefined;
+            if (oldest) this.processedGuestMoveIds.delete(oldest);
+          }
+          try {
+            for (const listener of this.guestMoveListeners) {
+              listener(move);
+            }
+          } catch {
+            // A listener failure must not stall the inbox.
+          }
+          remove(ref(db, `rooms/${roomCode}/moves/${move.moveId}`)).catch(() => {});
+        }
+      });
+      this.firebaseUnsubs.push(() => off(movesRef, 'value', movesCb));
+    }
+
+    // 9. Guest-move results — the host answers each move under
+    // `rooms/{roomCode}/moveResults/{moveId}`; the sending guest consumes it
+    // (and deletes it) once its in-flight move id matches.
+    const moveResultsRef = ref(db, `rooms/${roomCode}/moveResults`);
+    const moveResultsCb = onValue(moveResultsRef, (snap) => {
+      const val = snap.val() as Record<string, GuestMoveResult> | null;
+      if (!val) return;
+      for (const result of Object.values(val)) {
+        if (!result || typeof result !== 'object' || typeof result.moveId !== 'string') continue;
+        for (const listener of this.moveResultListeners) {
+          try {
+            listener(result);
+          } catch {
+            // A listener failure must not stall result delivery.
+          }
+        }
+      }
+    });
+    this.firebaseUnsubs.push(() => off(moveResultsRef, 'value', moveResultsCb));
   }
 
   private syncRoomToFirebaseRtdb(room: PrivateRoomState) {
@@ -561,6 +724,11 @@ class DakNetworkManager {
       try {
         const snap = await get(ref(db, `rooms/${saved.roomCode}/meta`));
         const remoteRoom = snap.val() as PrivateRoomState | null;
+        if (remoteRoom && isRoomExpired(remoteRoom)) {
+          await deleteStaleFirebaseRoom(db, saved.roomCode);
+          writeSavedSession(null);
+          return { restored: false };
+        }
         if (remoteRoom) {
           const seat = (Object.values(remoteRoom.seats) as NetworkSeatState[]).find(
             (s) => s.playerId === saved.playerId
@@ -603,6 +771,7 @@ class DakNetworkManager {
     // 2. Fallback to local session snapshot
     const cached = this.loadRoomSnapshot(saved.roomCode);
     if (!cached) return { restored: false };
+    if (isRoomExpired(cached)) return { restored: false };
 
     const matchingSeat = (Object.values(cached.seats) as NetworkSeatState[]).find(
       (s) => s.playerId === saved.playerId
@@ -698,6 +867,90 @@ class DakNetworkManager {
     });
   }
 
+  /**
+   * Guest → host move transport (WEB online via Firebase RTDB + same-browser
+   * preview via BroadcastChannel, mirroring sendChatReaction).
+   *
+   * - Firebase: one write to `rooms/{roomCode}/moves/{moveId}`; the host's
+   *   `moves` listener (attached in attachFirebaseRoomListeners) picks it up.
+   * - Preview: the same move is also dispatched as a GUEST_MOVE
+   *   BroadcastChannel message, so two tabs on one browser can play without
+   *   Firebase configured.
+   * - Bluetooth: the web app has NO Bluetooth transport — NetworkChannel is
+   *   `'firebase'` only and no web Bluetooth/Nearby channel exists in this
+   *   file — so there is deliberately no Bluetooth send path here. (Android
+   *   Nearby/Bluetooth lives in the native app, not the web build.)
+   * Returns the stamped move, or null when there is no room or the caller is
+   * the host (hosts apply moves locally, they never send them).
+   */
+  public sendGuestMove(params: {
+    seat: SeatId;
+    kind: GuestMoveKind;
+    amount?: number;
+    cardId?: string;
+  }): GuestMove | null {
+    const room = this.currentRoom;
+    if (!room) return null;
+    if (room.hostPlayerId === this.localPlayerId) return null;
+    const move: GuestMove = {
+      moveId: createClientId(),
+      roomCode: room.roomCode,
+      seat: params.seat,
+      senderId: this.localPlayerId,
+      kind: params.kind,
+      amount: params.amount,
+      cardId: params.cardId,
+      sentAt: Date.now(),
+    };
+    const db = getFirebaseRtdb();
+    if (db && room.channel === 'firebase') {
+      set(ref(db, `rooms/${room.roomCode}/moves/${move.moveId}`), move).catch(() => {});
+    }
+    this.dispatchMessage({ type: 'GUEST_MOVE', move });
+    return move;
+  }
+
+  /**
+   * Host → guest answer for one move. Firebase: one write to
+   * `rooms/{roomCode}/moveResults/{moveId}`; preview: GUEST_MOVE_RESULT
+   * BroadcastChannel message. Host-only: silently ignored otherwise.
+   */
+  public sendMoveResult(result: GuestMoveResult): void {
+    const room = this.currentRoom;
+    if (!room || room.hostPlayerId !== this.localPlayerId) return;
+    const db = getFirebaseRtdb();
+    if (db && room.channel === 'firebase') {
+      set(ref(db, `rooms/${room.roomCode}/moveResults/${result.moveId}`), result).catch(
+        () => {}
+      );
+    }
+    this.dispatchMessage({ type: 'GUEST_MOVE_RESULT', result });
+  }
+
+  /** Best-effort cleanup of a move result the guest has already consumed. */
+  public removeMoveResult(moveId: string): void {
+    const room = this.currentRoom;
+    if (!room) return;
+    const db = getFirebaseRtdb();
+    if (db && room.channel === 'firebase') {
+      remove(ref(db, `rooms/${room.roomCode}/moveResults/${moveId}`)).catch(() => {});
+    }
+  }
+
+  public subscribeGuestMoves(listener: GuestMoveListener): () => void {
+    this.guestMoveListeners.add(listener);
+    return () => {
+      this.guestMoveListeners.delete(listener);
+    };
+  }
+
+  public subscribeMoveResults(listener: MoveResultListener): () => void {
+    this.moveResultListeners.add(listener);
+    return () => {
+      this.moveResultListeners.delete(listener);
+    };
+  }
+
   public subscribe(listener: RoomListener): () => void {
     this.listeners.add(listener);
     listener(this.currentRoom);
@@ -732,6 +985,13 @@ class DakNetworkManager {
     this.privateHandListeners.add(listener);
     return () => {
       this.privateHandListeners.delete(listener);
+    };
+  }
+
+  public subscribeSanitizedState(listener: SanitizedStateListener): () => void {
+    this.sanitizedStateListeners.add(listener);
+    return () => {
+      this.sanitizedStateListeners.delete(listener);
     };
   }
 
@@ -845,6 +1105,41 @@ class DakNetworkManager {
       if (this.currentRoom && msg.roomCode !== this.currentRoom.roomCode) return;
       for (const listener of this.turnTimerListeners) {
         listener(msg.timer);
+      }
+      return;
+    }
+
+    if (msg.type === 'SANITIZED_STATE_SYNC') {
+      if (this.currentRoom && msg.roomCode !== this.currentRoom.roomCode) return;
+      for (const listener of this.sanitizedStateListeners) {
+        listener(msg.publicState);
+      }
+      return;
+    }
+
+    if (msg.type === 'GUEST_MOVE') {
+      if (!this.currentRoom || msg.move.roomCode !== this.currentRoom.roomCode) return;
+      if (this.currentRoom.hostPlayerId !== this.localPlayerId) return;
+      if (this.processedGuestMoveIds.has(msg.move.moveId)) return;
+      this.processedGuestMoveIds.add(msg.move.moveId);
+      for (const listener of this.guestMoveListeners) {
+        try {
+          listener(msg.move);
+        } catch {
+          // A listener failure must not stall the inbox.
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'GUEST_MOVE_RESULT') {
+      if (!this.currentRoom || msg.result.roomCode !== this.currentRoom.roomCode) return;
+      for (const listener of this.moveResultListeners) {
+        try {
+          listener(msg.result);
+        } catch {
+          // A listener failure must not stall result delivery.
+        }
       }
       return;
     }
@@ -1007,17 +1302,56 @@ class DakNetworkManager {
   /**
    * Creates & hosts a new Host-Authoritative Private Room with a unique 4-digit room code.
    */
-  public createRoom(params: {
+  public async createRoom(params: {
     roomCode?: string;
     channel: NetworkChannel;
     matchFormat: PrivateMatchFormat;
     hostUsername: string;
     hostAvatarId: AvatarId;
     teamNames?: TeamNames;
-  }): PrivateRoomState {
-    const rawCode = (params.roomCode ?? generatePrivateRoomCode()).replace(/\D/g, '');
-    const code = rawCode.length === 4 ? rawCode : generatePrivateRoomCode();
+  }): Promise<PrivateRoomState | null> {
+    const db = getFirebaseRtdb();
+    // Claim the 4-digit code atomically: abort if a live room already owns it,
+    // overwrite only a stale (expired) one, retry with a fresh code on collision.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const rawCode = (
+        attempt === 0 ? (params.roomCode ?? generatePrivateRoomCode()) : generatePrivateRoomCode()
+      ).replace(/\D/g, '');
+      const code = rawCode.length === 4 ? rawCode : generatePrivateRoomCode();
+      if (db && params.channel === 'firebase') {
+        const built = this.buildRoomForCreate(params, code);
+        const result = await runTransaction(
+          ref(db, `rooms/${code}/meta`),
+          (current: PrivateRoomState | null) => {
+            if (current === null) return built;
+            if (isRoomExpired(current)) return built;
+            return; // abort: live room already owns this code
+          }
+        ).catch(() => null);
+        if (result?.committed) {
+          this.pendingJoinCode = null;
+          this.setAllPeerStatuses('connected');
+          this.commitHostRoom(built);
+          return built;
+        }
+        if (params.roomCode) return null; // explicit code is taken; do not silently re-code
+        continue;
+      }
+      return this.createRoomLocal(params, code);
+    }
+    return null;
+  }
 
+  private buildRoomForCreate(
+    params: {
+      channel: NetworkChannel;
+      matchFormat: PrivateMatchFormat;
+      hostUsername: string;
+      hostAvatarId: AvatarId;
+      teamNames?: TeamNames;
+    },
+    code: string
+  ): PrivateRoomState {
     const teamNames: TeamNames = {
       X: sanitizeTeamName(
         params.teamNames?.X ?? DEFAULT_PRIVATE_TEAM_NAMES.X,
@@ -1028,8 +1362,8 @@ class DakNetworkManager {
         DEFAULT_PRIVATE_TEAM_NAMES.Y
       ),
     };
-
-    const room: PrivateRoomState = {
+    const now = Date.now();
+    return {
       roomCode: code,
       channel: params.channel,
       matchFormat: params.matchFormat,
@@ -1042,9 +1376,23 @@ class DakNetworkManager {
         matchFormat: params.matchFormat,
       }),
       matchStarted: false,
-      updatedAt: Date.now(),
+      updatedAt: now,
+      createdAt: now,
+      expiresAt: now + ROOM_TTL_MS,
     };
+  }
 
+  private createRoomLocal(
+    params: {
+      channel: NetworkChannel;
+      matchFormat: PrivateMatchFormat;
+      hostUsername: string;
+      hostAvatarId: AvatarId;
+      teamNames?: TeamNames;
+    },
+    code: string
+  ): PrivateRoomState {
+    const room = this.buildRoomForCreate(params, code);
     this.pendingJoinCode = null;
     this.setAllPeerStatuses('connected');
     this.commitHostRoom(room);
@@ -1094,6 +1442,17 @@ class DakNetworkManager {
         ok: false,
         errorCode: 'ROOM_NOT_FOUND',
         errorBn: 'Invalid Room Code',
+      };
+    }
+
+    if (isRoomExpired(targetRoom)) {
+      if (db) {
+        await deleteStaleFirebaseRoom(db, cleanCode);
+      }
+      return {
+        ok: false,
+        errorCode: 'ROOM_EXPIRED',
+        errorBn: 'Room expired',
       };
     }
 
@@ -1183,7 +1542,39 @@ class DakNetworkManager {
     });
 
     if (db) {
-      await set(ref(db, `rooms/${cleanCode}/meta`), updatedRoom).catch(() => {});
+      // Claim exactly the seat computed above, atomically: abort if the seat
+      // was taken, the match started, or the room expired since the read.
+      // On abort the caller retries joinOnlineRoom and is offered the next seat.
+      const result = await runTransaction(
+        ref(db, `rooms/${cleanCode}/meta`),
+        (current: PrivateRoomState | null) => {
+          if (!current || isRoomExpired(current)) return;
+          if (current.matchStarted) return;
+          const seat = current.seats[openSeatId];
+          if (!seat || seat.isBot || seat.connected || seat.playerId) return;
+          return {
+            ...current,
+            seats: {
+              ...current.seats,
+              [openSeatId]: {
+                ...seat,
+                playerId: this.localPlayerId,
+                username: cleanName,
+                avatarId: params.avatarId,
+                connected: true,
+              },
+            },
+            updatedAt: Date.now(),
+          };
+        }
+      ).catch(() => null);
+      if (!result?.committed) {
+        return {
+          ok: false,
+          errorCode: 'ROOM_FULL',
+          errorBn: 'Room is full',
+        };
+      }
       this.attachFirebaseRoomListeners(cleanCode, openSeatId);
     }
 
@@ -1368,7 +1759,7 @@ class DakNetworkManager {
     });
 
     const cached = this.loadRoomSnapshot(cleanCode);
-    if (cached) {
+    if (cached && !isRoomExpired(cached)) {
       this.currentRoom = cached;
       this.emit();
       return { foundLocalSnapshot: true };

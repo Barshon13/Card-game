@@ -51,6 +51,7 @@ import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.UpdateManager
 import com.barshon.dak.ui.components.AppUpdateModal
+import com.barshon.dak.ui.components.DailyChallengeModal
 import com.barshon.dak.ui.components.HowToPlayModal
 import com.barshon.dak.ui.components.LeaderboardModal
 import com.barshon.dak.ui.components.LeaveMatchConfirmModal
@@ -164,8 +165,8 @@ class MainActivity : ComponentActivity() {
             else -> uri.getQueryParameter("room")
                 ?: uri.pathSegments.firstOrNull()
         } ?: return null
-        val digits = rawCode.filter { it.isDigit() }.take(4)
-        return digits.takeIf { it.length == 4 }
+        val code = rawCode.trim()
+        return code.takeIf { it.length == 4 && it.all { ch -> ch.isDigit() } }
     }
 
     override fun onStart() {
@@ -291,6 +292,7 @@ fun DakGameRoot(
     var tableThemesOpen by remember { mutableStateOf(false) }
     var targetPointsOpen by remember { mutableStateOf(false) }
     var leaderboardOpen by remember { mutableStateOf(false) }
+    var dailyChallengeOpen by remember { mutableStateOf(false) }
     var howToPlayOpen by remember { mutableStateOf(false) }
     var privateLobbyOpen by remember { mutableStateOf(false) }
     var scoreboardOpen by remember { mutableStateOf(false) }
@@ -336,11 +338,26 @@ fun DakGameRoot(
     val activeStrings = remember(state.appLanguage) { dakStringsFor(state.appLanguage) }
 
     CompositionLocalProvider(LocalDakStrings provides activeStrings) {
-    BackHandler(
-        enabled = state.phase != GamePhase.TITLE &&
-            state.phase != GamePhase.MATCH_OVER &&
-            !state.leaveMatchConfirmOpen,
-    ) {
+    // Topmost local modal first: TableThemes is opened from Settings
+    // (settingsOpen is already false by then), TargetPoints can sit
+    // over Home or the lobby, Scoreboard over the round summary.
+    val dismissTopLocalModal: () -> Boolean = {
+        when {
+            tableThemesOpen -> { tableThemesOpen = false; true }
+            targetPointsOpen -> { targetPointsOpen = false; true }
+            settingsOpen -> { settingsOpen = false; true }
+            privateLobbyOpen -> { privateLobbyOpen = false; true }
+            scoreboardOpen -> { scoreboardOpen = false; true }
+            profileOpen -> { profileOpen = false; true }
+            rulesOpen -> { rulesOpen = false; true }
+            leaderboardOpen -> { leaderboardOpen = false; true }
+            howToPlayOpen -> { howToPlayOpen = false; true }
+            else -> false
+        }
+    }
+    BackHandler(enabled = state.phase != GamePhase.TITLE) {
+        if (viewModel.dismissTopViewModelOverlay()) return@BackHandler
+        if (dismissTopLocalModal()) return@BackHandler
         viewModel.onTableBackPressed()
     }
     Box(
@@ -391,6 +408,7 @@ fun DakGameRoot(
                         onOpenSettings = { settingsOpen = true },
                         onOpenTableThemes = { tableThemesOpen = true },
                         onOpenLeaderboard = { leaderboardOpen = true },
+                        onOpenDailyChallenge = { dailyChallengeOpen = true },
                         onOpenHowToPlay = { howToPlayOpen = true },
                         onSelectPrivate = {
                             privateLobbyOpen = true
@@ -514,6 +532,13 @@ fun DakGameRoot(
                     matchesPlayed = state.matchesPlayed,
                     onDismiss = { leaderboardOpen = false },
                     onResetStats = { viewModel.resetLocalStats() },
+                )
+            }
+
+            if (dailyChallengeOpen) {
+                DailyChallengeModal(
+                    dailyChallenge = state.dailyChallenge,
+                    onDismiss = { dailyChallengeOpen = false },
                 )
             }
 

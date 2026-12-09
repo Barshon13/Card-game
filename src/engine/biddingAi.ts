@@ -73,7 +73,9 @@ export function computeAiBidDecision(params: {
 
   // Map hand strength onto Dak's 7..13 bidding scale
   let maxWillingBid = 0;
-  if (totalPower >= 15.0) maxWillingBid = 11;
+  if (totalPower >= 17.5) maxWillingBid = 13;
+  else if (totalPower >= 16.0) maxWillingBid = 12;
+  else if (totalPower >= 15.0) maxWillingBid = 11;
   else if (totalPower >= 12.6) maxWillingBid = 10;
   else if (totalPower >= 10.4) maxWillingBid = 9;
   else if (totalPower >= 8.3) maxWillingBid = 8;

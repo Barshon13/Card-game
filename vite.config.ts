@@ -7,6 +7,8 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     base: './',
+    // Only VITE_-prefixed env vars are exposed to client code via import.meta.env.
+    envPrefix: 'VITE_',
     build: {
       outDir: 'dist',
     },

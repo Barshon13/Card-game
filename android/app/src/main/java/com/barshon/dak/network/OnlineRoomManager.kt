@@ -58,6 +58,7 @@ class OnlineRoomManager(
     private val onScreenshotAlertReceived: (alertId: String, username: String, timestamp: Long) -> Unit = { _, _, _ -> },
     private val onRoomDismissed: (reason: String) -> Unit = {},
     private val onVersionMismatch: (String) -> Unit = {},
+    private val onActionRejected: (String) -> Unit = {},
     private val onError: (String) -> Unit,
 ) {
     companion object {
@@ -109,6 +110,8 @@ class OnlineRoomManager(
     private var privateHandListener: ValueEventListener? = null
     private var lastActionRef: DatabaseReference? = null
     private var lastActionListener: ChildEventListener? = null
+    private var actionRejectionsRef: DatabaseReference? = null
+    private var actionRejectionsListener: ChildEventListener? = null
     private var alertsRef: DatabaseReference? = null
     private var alertsListener: ChildEventListener? = null
 
@@ -1096,6 +1099,10 @@ class OnlineRoomManager(
         movesListener = null
         movesRef = null
 
+        actionRejectionsListener?.let { actionRejectionsRef?.removeEventListener(it) }
+        actionRejectionsListener = null
+        actionRejectionsRef = null
+
         attachHostActionListener(ref)
     }
 
@@ -1118,6 +1125,19 @@ class OnlineRoomManager(
 
     fun sendPacket(code: String, key: String, jsonPayload: String) {
         db.child(code).child("lastAction").child(key).setValue(jsonPayload)
+    }
+
+    /**
+     * Host -> one guest: a rejected move, with the reason.
+     * Written under `actionRejections/{pushKey}`; the addressed guest reads
+     * it once and deletes it, mirroring the guest -> host `lastAction`
+     * channel. Other seats ignore it by seat. Covered by the generic
+     * `$node` rule in `database.rules.json`, like `lastAction`/`moves`.
+     */
+    fun sendActionRejected(code: String, seat: SeatId, rejectedSeq: Long, reason: String) {
+        if (code.length != 4) return
+        val json = DakSyncCodec.encodeActionRejected(seat, rejectedSeq, reason)
+        db.child(code).child("actionRejections").push().setValue(json)
     }
 
     fun sendQuickChat(code: String, chatId: String, seat: SeatId, text: String) {
@@ -1304,6 +1324,27 @@ class OnlineRoomManager(
         }
         movesListener = mvListener
         mvRef.addChildEventListener(mvListener)
+
+        // Host -> guest rejected-move channel (`ACTION_REJECTED` with a reason).
+        // One-shot delivery, mirroring the host-side `lastAction` listener:
+        // each child is removed after dispatch so a reconnect never replays it.
+        val arRef = ref.child("actionRejections")
+        actionRejectionsRef = arRef
+        val arListener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val json = snapshot.getValue(String::class.java) ?: return
+                snapshot.ref.removeValue()
+                bgScope.launch {
+                    onActionRejected(json)
+                }
+            }
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
+            override fun onChildRemoved(snapshot: DataSnapshot) {}
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) {}
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        actionRejectionsListener = arListener
+        arRef.addChildEventListener(arListener)
     }
 
     private fun listenToRoom(
@@ -1602,6 +1643,7 @@ class OnlineRoomManager(
         quickChatListener?.let { quickChatRef?.removeEventListener(it) }
         privateHandListener?.let { privateHandRef?.removeEventListener(it) }
         lastActionListener?.let { lastActionRef?.removeEventListener(it) }
+        actionRejectionsListener?.let { actionRejectionsRef?.removeEventListener(it) }
         alertsListener?.let { alertsRef?.removeEventListener(it) }
         serverOffsetListener?.let { serverOffsetRef.removeEventListener(it) }
         connectedListener?.let { connectedRef.removeEventListener(it) }
@@ -1619,6 +1661,7 @@ class OnlineRoomManager(
         quickChatListener = null
         privateHandListener = null
         lastActionListener = null
+        actionRejectionsListener = null
         alertsListener = null
         serverOffsetListener = null
         connectedListener = null
@@ -1637,6 +1680,7 @@ class OnlineRoomManager(
         quickChatRef = null
         privateHandRef = null
         lastActionRef = null
+        actionRejectionsRef = null
         alertsRef = null
         seenAlertKeys.clear()
         seenMoveKeys.clear()

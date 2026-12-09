@@ -155,11 +155,15 @@ object DakRulesAndAi {
         highestBid: Int?,
         mustAutoSeven: Boolean,
         profile: AiLearningProfile = AiLearningProfile(),
+        mySeat: SeatId? = null,
+        highestBidderSeat: SeatId? = null,
     ): AiBidDecision = DakBotAi.computeBidDecision(
         hand = hand,
         highestBid = highestBid,
         mustAutoSeven = mustAutoSeven,
         profile = profile,
+        mySeat = mySeat,
+        highestBidderSeat = highestBidderSeat,
     )
 
     /**

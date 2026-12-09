@@ -399,12 +399,17 @@ object DakBotAi {
      * - Ace = 2.0, King = 1.5, Queen = 1.0, Jack = 0.5
      * - +0.75 for each card beyond 2 in that suit
      * - +1.0 for each off-suit Ace
-     * Max Safe Bid mapping:
+     * Max Safe Bid mapping (score maxes out at 7.5 for a 5-card hand:
+     * honors 5.0 + length 2.25 + off-suit Ace 1.0, so bands are scaled
+     * over the achievable 4.5..7.5 range):
      * - score < 4.5  -> PASS (0)
-     * - 4.5 .. 5.99  -> up to 7
-     * - 6.0 .. 7.49  -> up to 8
-     * - 7.5 .. 8.99  -> up to 9
-     * - >= 9.0       -> up to 10
+     * - 4.5 .. 4.99  -> up to 7
+     * - 5.0 .. 5.49  -> up to 8
+     * - 5.5 .. 5.99  -> up to 9
+     * - 6.0 .. 6.49  -> up to 10
+     * - 6.5 .. 6.99  -> up to 11
+     * - 7.0 .. 7.24  -> up to 12
+     * - >= 7.25      -> up to 13
      */
     private fun evaluateSuitAsTrump(hand: List<Card>, candidateSuit: Suit): SuitEvaluation {
         val suitCards = hand.filter { it.suit == candidateSuit }
@@ -427,11 +432,14 @@ object DakBotAi {
 
         val maxSafeBid = when {
             totalScore < 4.5 -> 0
-            totalScore < 6.0 -> 7
-            totalScore < 7.5 -> 8
-            totalScore < 9.0 -> 9
-            else -> 10
-        }.coerceAtMost(10)
+            totalScore < 5.0 -> 7
+            totalScore < 5.5 -> 8
+            totalScore < 6.0 -> 9
+            totalScore < 6.5 -> 10
+            totalScore < 7.0 -> 11
+            totalScore < 7.25 -> 12
+            else -> 13
+        }.coerceAtMost(13)
 
         return SuitEvaluation(
             suit = candidateSuit,
@@ -470,7 +478,8 @@ object DakBotAi {
     /**
      * Disciplined 5-Card Bot Bid Evaluation:
      * - Evaluates all 4 suits using exact honor + length (>2) + off-suit Ace scoring
-     * - Maps best score to maxSafeBid (0=PASS, 7, 8, 9, or 10)
+     * - Maps best score to maxSafeBid (0=PASS, 7..13)
+     * - Partner-held bid is only raised with maxSafeBid >= 12 (see computeBidDecision)
      * - Increments strictly by +1 (`currentMinBid = (highestBid ?: 6) + 1`), never jumping wildly
      * - Mandatory Dealer Auto-7 when first 3 players all PASS
      */
@@ -479,6 +488,8 @@ object DakBotAi {
         highestBid: Int?,
         mustAutoSeven: Boolean,
         profile: AiLearningProfile = AiLearningProfile(),
+        mySeat: SeatId? = null,
+        highestBidderSeat: SeatId? = null,
     ): DakRulesAndAi.AiBidDecision {
         if (mustAutoSeven) return DakRulesAndAi.AiBidDecision(BidActionType.BID, 7)
         if (hand.isEmpty()) return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
@@ -486,6 +497,13 @@ object DakBotAi {
         val bestEval = pickBestCandidateTrumpEval(hand) ?: return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         val currentMinBid = if (highestBid == null) 7 else (highestBid + 1)
         if (currentMinBid !in 7..13) {
+            return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
+        }
+
+        // Partner holds the current bid: do not raise our own partner blindly.
+        // Let partner play the contract unless this hand is exceptional.
+        val partnerSeat = mySeat?.nextRightSeat()?.nextRightSeat()
+        if (partnerSeat != null && highestBidderSeat == partnerSeat && bestEval.maxSafeBid < 12) {
             return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }
 
@@ -520,6 +538,8 @@ object DakBotAi {
                     highestBid = state.highestBid,
                     mustAutoSeven = mustAutoSeven,
                     profile = profile,
+                    mySeat = seatId,
+                    highestBidderSeat = state.highestBidderSeat?.let(SeatId::fromIndex),
                 )
                 if (decision.action == BidActionType.BID && decision.amount != null) {
                     legalMoves.filterIsInstance<EngineAction.PlaceBid>()

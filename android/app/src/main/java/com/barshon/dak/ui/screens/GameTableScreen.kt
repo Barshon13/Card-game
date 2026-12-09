@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -180,12 +181,13 @@ fun GameTableScreen(
     // Live 2-second floating bid/pass bubbles next to each player's avatar (works across Offline, Online & Bluetooth)
     val visibleBidBubbles = remember(state.roundNumber) { mutableStateMapOf<SeatId, BidEntry>() }
     val shownBidKeys = remember(state.roundNumber) { mutableSetOf<String>() }
+    val bidExpiryScope = rememberCoroutineScope()
     LaunchedEffect(state.roundNumber, state.bids) {
         state.bids.forEach { (seat, entry) ->
             val bidKey = "${state.roundNumber}-${seat.name}-${entry.action.name}-${entry.amount}-${entry.isAutoSeven}"
             if (shownBidKeys.add(bidKey)) {
                 visibleBidBubbles[seat] = entry
-                launch {
+                bidExpiryScope.launch {
                     delay(2_000L)
                     if (visibleBidBubbles[seat] == entry) {
                         visibleBidBubbles.remove(seat)
@@ -673,6 +675,36 @@ fun GameTableScreen(
                             onBid = onBid,
                             onPass = onPass,
                         )
+                    }
+
+                    // 6b. Guest move in flight: the bid panel and card input hide
+                    // while waiting for the host (isHuman*Turn is false), so show
+                    // the send state in the same spot instead of a dead table.
+                    AnimatedVisibility(
+                        visible = state.isWaitingForHostAck && isPrivateMode && state.privateRoom.isConnected,
+                        enter = fadeIn(tween(180)),
+                        exit = fadeOut(tween(140)),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .zIndex(35f),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(DakColors.PanelDarkAlpha)
+                                .border(1.dp, DakColors.GoldBright, RoundedCornerShape(50))
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "Sending move to host…",
+                                color = DakColors.GoldBright,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }

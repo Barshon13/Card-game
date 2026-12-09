@@ -336,7 +336,7 @@ class DakPreferencesRepository(private val context: Context) {
 
     suspend fun saveProfile(name: String, avatarIndex: Int) {
         val clean = name.trim().take(32)
-        if (clean.isEmpty()) return
+        if (clean.isEmpty() || clean.equals("You", ignoreCase = true)) return
         context.dakDataStore.edit { prefs ->
             prefs[Keys.PLAYER_NAME] = clean
             prefs[Keys.AVATAR_INDEX] = avatarIndex.coerceIn(0, 5)

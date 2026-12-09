@@ -124,6 +124,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.engine.AppLanguage
+import com.barshon.dak.engine.DailyChallengeState
 import com.barshon.dak.engine.AudioTheme
 import com.barshon.dak.engine.LeaderboardEntry
 import com.barshon.dak.engine.NearbyDiscoveredHost
@@ -508,6 +509,7 @@ fun ProfileModal(
 
     val trimmedName = nameDraft.trim()
     val isSaveEnabled = trimmedName.isNotEmpty() &&
+        !trimmedName.equals("You", ignoreCase = true) &&
         nameDraft.length <= MAX_USERNAME_LENGTH &&
         ENGLISH_USERNAME_REGEX.matches(nameDraft)
     val hasCustomPhotoActive = customBitmapDraft != null && !pendingRemoveCustom
@@ -842,6 +844,8 @@ fun ProfileModal(
                     Text(
                         text = if (rejectedNonEnglish) {
                             "English letters, numbers, spaces, _ or - only"
+                        } else if (trimmedName.equals("You", ignoreCase = true)) {
+                            "\"You\" is reserved — pick another name"
                         } else if (isMandatorySetup && trimmedName.isEmpty()) {
                             "Required to enter the game"
                         } else {
@@ -1429,6 +1433,11 @@ fun SettingsModal(
                         "বর্তমান ম্যাচ রিসেট করবেন?"
                     } else {
                         "Reset current match?"
+                    },
+                    message = if (appLanguage == AppLanguage.BENGALI) {
+                        "এতে বর্তমান ম্যাচের স্কোর ও রাউন্ডের ইতিহাস মুছে যাবে। এটা আর ফেরানো যাবে না।"
+                    } else {
+                        "This wipes the current match scores and round history. This cannot be undone."
                     },
                     onConfirm = {
                         resetConfirmationOpen = false
@@ -4142,6 +4151,7 @@ private fun ResetConfirmationModal(
     title: String,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    message: String = "",
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -4161,6 +4171,16 @@ private fun ResetConfirmationModal(
                 fontWeight = FontWeight.Black,
                 textAlign = TextAlign.Center,
             )
+            if (message.isNotBlank()) {
+                Text(
+                    text = message,
+                    color = Color(0xFFE5F2EB),
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
                     onClick = onDismiss,
@@ -4501,6 +4521,7 @@ fun TargetScoreSelector(
     fun updateCustomTarget(rawValue: Int) {
         val normalized = normalizeTargetScore(rawValue)
         customValue = normalized
+        customMode = normalized !in presets
         observedTarget = normalized
         onTargetChanged(normalized)
     }
@@ -4562,7 +4583,6 @@ fun TargetScoreSelector(
                             val nextVal = normalizeTargetScore(customValue)
                             customValue = nextVal
                             customInputText = nextVal.toString()
-                            updateCustomTarget(nextVal)
                         }
                     },
             ) {
@@ -4770,6 +4790,111 @@ fun TargetPointsModal(
     }
 }
 
-
-
-
+@Composable
+fun DailyChallengeModal(
+    dailyChallenge: DailyChallengeState,
+    onDismiss: () -> Unit,
+) {
+    val strings = LocalDakStrings.current
+    val title = if (strings.language == AppLanguage.BENGALI) {
+        dailyChallenge.challenge.titleBn
+    } else {
+        dailyChallenge.challenge.titleEn
+    }
+    val reward = if (strings.language == AppLanguage.BENGALI) {
+        dailyChallenge.challenge.rewardBadgeBn
+    } else {
+        dailyChallenge.challenge.rewardBadgeEn
+    }
+    val progressFraction = if (dailyChallenge.target > 0) {
+        (dailyChallenge.clampedProgress.toFloat() / dailyChallenge.target.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 420.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(DakColors.PanelDark)
+                .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.7f), RoundedCornerShape(20.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = strings.dailyChallengeLabel,
+                    color = DakColors.GoldBright,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Black,
+                )
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = strings.close,
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
+                )
+            }
+            Text(text = title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = "${dailyChallenge.clampedProgress}/${dailyChallenge.target}",
+                color = DakColors.GoldBright,
+                style = DakTabularStyle,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Black,
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White.copy(alpha = 0.16f)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(progressFraction.coerceAtLeast(0.06f))
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(DakColors.GoldBright),
+                )
+            }
+            if (dailyChallenge.isCompleted) {
+                Text(
+                    text = "✓ ${strings.dailyCompletedBadge}",
+                    color = Color(0xFF86EFAC),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Black,
+                )
+                Text(text = "🏅 $reward", color = DakColors.GoldSoft, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+            if (dailyChallenge.completedStreak > 0) {
+                Text(
+                    text = strings.dailyStreakLabel(dailyChallenge.completedStreak),
+                    color = Color(0xFFFDE68A),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = DakColors.GoldBright,
+                    contentColor = Color(0xFF261403),
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+            ) {
+                Text(text = strings.close, fontWeight = FontWeight.Black)
+            }
+        }
+    }
+}

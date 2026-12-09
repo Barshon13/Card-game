@@ -209,6 +209,7 @@ fun LaunchWelcomeScreen(
 
     val trimmedName = nameDraft.trim()
     val isFirstTimeValid = trimmedName.isNotEmpty() &&
+        !trimmedName.equals("You", ignoreCase = true) &&
         nameDraft.length <= WELCOME_MAX_USERNAME_LENGTH &&
         WELCOME_ENGLISH_USERNAME_REGEX.matches(nameDraft)
 
@@ -583,6 +584,7 @@ fun LaunchWelcomeScreen(
                                     Text(
                                         text = when {
                                             rejectedNonEnglish -> "English letters, numbers, spaces, _ or - only"
+                                            trimmedName.equals("You", ignoreCase = true) -> "\"You\" is reserved — pick another name"
                                             isProcessingPhoto -> "Preparing photo preview..."
                                             else -> "Tap avatar to add a photo (optional)"
                                         },

@@ -63,6 +63,7 @@ object DakSyncCodec {
         packet: ClientPacket,
         sentServerTs: Long = 0L,
         clientStateSeq: Long = 0L,
+        senderPlayerId: String? = null,
     ): String {
         val obj = JSONObject()
         if (sentServerTs > 0L) {
@@ -70,6 +71,13 @@ object DakSyncCodec {
         }
         if (clientStateSeq > 0L) {
             obj.put("seq", clientStateSeq)
+        }
+        // Guest -> host sender identity, so the host can verify a move packet
+        // really comes from the player seated at the claimed seat. Packets
+        // without it (older clients) still decode; the host then falls back
+        // to the seat-membership checks. JoinHello already sets playerId.
+        if (!senderPlayerId.isNullOrBlank()) {
+            obj.put("playerId", senderPlayerId)
         }
         when (packet) {
             is ClientPacket.JoinHello -> {
@@ -142,6 +150,10 @@ object DakSyncCodec {
     fun extractClientPacketTs(json: String): Long = runCatching {
         JSONObject(json).optLong("ts", 0L)
     }.getOrDefault(0L)
+
+    fun extractClientPacketPlayerId(json: String): String? = runCatching {
+        JSONObject(json).optString("playerId").takeIf { it.isNotBlank() }
+    }.getOrNull()
 
     fun extractHostClockMs(json: String): Long = runCatching {
         val obj = JSONObject(json)
@@ -1497,7 +1509,7 @@ object DakSyncCodec {
             put("t", "SR")
             put("sd", action.seed)
             put("d", action.dealerSeat)
-            put("ts", action.targetScore.coerceIn(15, 500))
+            if (action.targetScore > 0) put("ts", action.targetScore.coerceIn(15, 500))
             if (action.roundNumber != 1) put("r", action.roundNumber)
             if (!action.keepHistory) put("kh", false)
             if (seq > 0L) put("seq", seq)
@@ -1560,7 +1572,7 @@ object DakSyncCodec {
                 seed = obj.getLong("sd"),
                 dealerSeat = obj.optInt("d", 0),
                 roundNumber = obj.optInt("r", 1),
-                targetScore = obj.optInt("ts", 50).let { if (it > 0) it.coerceIn(15, 500) else 50 },
+                targetScore = obj.optInt("ts", 0).let { if (it > 0) it.coerceIn(15, 500) else 0 },
                 keepHistory = obj.optBoolean("kh", obj.optInt("r", 1) > 1),
             )
             "BID" -> EngineAction.PlaceBid(

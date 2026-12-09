@@ -80,6 +80,9 @@ export default function App() {
     playCard,
     triggerShowTrump,
     performOfflineRewardedUndo,
+    pendingRemoteMove,
+    remoteMoveError,
+    dismissRemoteMoveError,
   } = useDakGame(offlineIdentity, settings.matchTargetScore);
 
   useEffect(() => {
@@ -271,6 +274,9 @@ export default function App() {
         playCard={playCard}
         triggerShowTrump={triggerShowTrump}
         performOfflineRewardedUndo={performOfflineRewardedUndo}
+        pendingRemoteMove={pendingRemoteMove}
+        remoteMoveError={remoteMoveError}
+        dismissRemoteMoveError={dismissRemoteMoveError}
         startNextRound={startNextRound}
         resetMatch={resetMatch}
       />
@@ -328,6 +334,9 @@ interface AppStageProps {
   playCard: ReturnType<typeof useDakGame>['playCard'];
   triggerShowTrump: ReturnType<typeof useDakGame>['triggerShowTrump'];
   performOfflineRewardedUndo: () => boolean;
+  pendingRemoteMove: ReturnType<typeof useDakGame>['pendingRemoteMove'];
+  remoteMoveError: ReturnType<typeof useDakGame>['remoteMoveError'];
+  dismissRemoteMoveError: () => void;
   startNextRound: () => void;
   resetMatch: ReturnType<typeof useDakGame>['resetMatch'];
 }
@@ -382,6 +391,9 @@ function AppStage({
   playCard,
   triggerShowTrump,
   performOfflineRewardedUndo,
+  pendingRemoteMove,
+  remoteMoveError,
+  dismissRemoteMoveError,
   startNextRound,
   resetMatch,
 }: AppStageProps) {
@@ -443,6 +455,7 @@ function AppStage({
             {/* Minimal Top HUD Strip: Back (<) on Top-Left & Settings (⚙) on Top-Right */}
             <TopHud
               onBack={handleReturnToTitle}
+              onOpenMenu={() => setMenuOpen(true)}
               onOpenSettings={() => setSettingsOpen(true)}
             />
 
@@ -653,7 +666,7 @@ function AppStage({
 
               {/* Minimal Hidden Trump Selection Pill ONLY when human must pick a card to hide */}
               <div
-                className="pointer-events-none absolute left-1/2 -translate-x-1/2 z-35 flex justify-center"
+                className="pointer-events-none absolute left-1/2 -translate-x-1/2 z-35 flex flex-col items-center gap-2"
                 style={{ bottom: 'clamp(116px, calc(21vh + 34px), 136px)' }}
               >
                 <AnimatePresence>
@@ -682,6 +695,47 @@ function AppStage({
                     >
                       <span aria-hidden="true">🔒</span>
                       <span>Select Trump</span>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+                {/* Guest → host move feedback: sending state + host rejection.
+                    (state.toast is set by the hook but never rendered in the
+                    web app, so rejections are shown here explicitly.) */}
+                <AnimatePresence>
+                  {pendingRemoteMove && (
+                    <motion.div
+                      key="remote-move-pending"
+                      initial={{ opacity: 0, y: 8, scale: 0.92 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 6, scale: 0.92 }}
+                      transition={{ opacity: { duration: 0.18 } }}
+                      className="px-3.5 py-1 rounded-full bg-[rgba(0,0,0,0.72)] border border-[#38BDF8] text-xs font-extrabold text-[#BAE6FD] inline-flex items-center gap-1.5 whitespace-nowrap backdrop-blur-xs"
+                    >
+                      <span
+                        className="inline-block h-2 w-2 rounded-full bg-[#38BDF8] animate-pulse"
+                        aria-hidden="true"
+                      />
+                      <span>{pendingRemoteMove.labelBn} পাঠানো হচ্ছে…</span>
+                    </motion.div>
+                  )}
+                  {remoteMoveError && !pendingRemoteMove && (
+                    <motion.div
+                      key="remote-move-error"
+                      initial={{ opacity: 0, y: 8, scale: 0.92 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 6, scale: 0.92 }}
+                      transition={{ opacity: { duration: 0.18 } }}
+                      className="pointer-events-auto px-3.5 py-1 rounded-full bg-[rgba(0,0,0,0.72)] border border-[#F87171] text-xs font-extrabold text-[#FECACA] inline-flex items-center gap-1.5 whitespace-nowrap backdrop-blur-xs"
+                    >
+                      <span>{remoteMoveError.reasonBn}</span>
+                      <button
+                        type="button"
+                        aria-label="বন্ধ করুন"
+                        onClick={dismissRemoteMoveError}
+                        className="pointer-events-auto ml-1 rounded-full px-1.5 py-0.5 text-[#FECACA] hover:bg-white/10"
+                      >
+                        ✕
+                      </button>
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -763,7 +817,7 @@ function AppStage({
 
       {/* Round Summary Modal (End of 13 Tricks) */}
       <RoundSummaryModal
-        open={state.phase === 'ROUND_SUMMARY'}
+        open={state.phase === 'ROUND_SUMMARY' || state.phase === 'MATCH_END'}
         roundNumber={state.roundNumber}
         dealerSeat={state.dealerSeat}
         playerNames={state.playerNames}
@@ -772,13 +826,16 @@ function AppStage({
         scoreResult={state.lastRoundScore}
         cumulativePoints={state.cumulativePoints}
         roundHistory={state.roundHistory}
+        isMatchOver={state.phase === 'MATCH_END'}
         onNextRound={startNextRound}
         onResetMatch={() => resetMatch('south')}
+        onNewMatch={handleReturnToTitle}
+        onRematch={() => resetMatch('south')}
       />
 
       {/* Royal-Blue Scoreboard & History Inspection Modal */}
       <RoundSummaryModal
-        open={historyOpen && state.phase !== 'ROUND_SUMMARY'}
+        open={historyOpen && state.phase !== 'ROUND_SUMMARY' && state.phase !== 'MATCH_END'}
         roundNumber={state.roundNumber}
         dealerSeat={state.dealerSeat}
         playerNames={state.playerNames}
