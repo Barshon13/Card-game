@@ -8,7 +8,7 @@ This document contains a complete, verified Google Play Console submission kit f
 
 * **App Name:** DAK: 2v2 Card Game (29 characters — within the 30-character limit)
 * **Package Name (`applicationId`):** `com.barshon.dak`
-* **Version Code:** `17`
+* **Version Code:** `18`
 * **Version Name:** `1.0.0`
 * **App Type:** Game
 * **Category:** Card
@@ -50,7 +50,7 @@ Download DAK today and master the ultimate 2v2 card game!
 
 ### Release Notes (Closed Testing / Production)
 `<en-US>`
-- Initial Google Play production release (v1.0.0, Code 10).
+- Initial Google Play production release (v1.0.0, Code 18).
 - Features Offline Solo vs AI, Online 4-Player Rooms, Offline Bluetooth Nearby multiplayer, Grandmaster AI, Fair-Deal validator, and 60fps polished Jetpack Compose UI.
 `</en-US>`
 
@@ -118,7 +118,7 @@ The repository includes all required Google Play graphic assets in the `store-as
 
 ### B. Pre-Launch Verification Checklist
 - [x] App namespace and applicationId set to `com.barshon.dak`.
-- [x] `versionCode` bumped to `17` (`versionName = "1.0.0"`).
+- [x] `versionCode` bumped to `18` (`versionName = "1.0.0"`).
 - [x] `remote-ads.json` verified with `"admobEnabled": false` to prevent serving test/live ads during Play Console review.
 - [x] Android Manifest configured with `android:appCategory="game"` and `android:isGame="true"`.
 - [x] Privacy Policy created (`PRIVACY_POLICY.md`).
