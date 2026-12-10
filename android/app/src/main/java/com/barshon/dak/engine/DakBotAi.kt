@@ -395,21 +395,23 @@ object DakBotAi {
     )
 
     /**
-     * Exact 5-card suit valuation as potential trump:
+     * Exact 5-card suit valuation as potential trump (v17 weights kept):
      * - Ace = 2.0, King = 1.5, Queen = 1.0, Jack = 0.5
      * - +0.75 for each card beyond 2 in that suit
      * - +1.0 for each off-suit Ace
-     * Max Safe Bid mapping (score maxes out at 7.5 for a 5-card hand:
-     * honors 5.0 + length 2.25 + off-suit Ace 1.0, so bands are scaled
-     * over the achievable 4.5..7.5 range):
+     * Fairness fix (v20): the old bands let ordinary good hands bid 11-13
+     * (e.g. score 7.0 with only 3 top honours bid 12). A 13-trick contract
+     * needs ~85% of the tricks, so 11+ now needs a genuinely near-certain
+     * hand, not just a high score. Base bid from score, capped at 10:
      * - score < 4.5  -> PASS (0)
      * - 4.5 .. 4.99  -> up to 7
      * - 5.0 .. 5.49  -> up to 8
      * - 5.5 .. 5.99  -> up to 9
-     * - 6.0 .. 6.49  -> up to 10
-     * - 6.5 .. 6.99  -> up to 11
-     * - 7.0 .. 7.24  -> up to 12
-     * - >= 7.25      -> up to 13
+     * - >= 6.0       -> up to 10
+     * Above 10 only with 4+ top honours (J/Q/K/A) in a 4+ card trump suit:
+     * - score >= 6.5  -> up to 11 (e.g. A-K-Q-J in a 4-card suit)
+     * - score >= 7.25 -> up to 12 (e.g. A-K-Q-J in a 5-card suit)
+     * - score >= 7.5 with an off-suit Ace -> up to 13 (near-perfect hand)
      */
     private fun evaluateSuitAsTrump(hand: List<Card>, candidateSuit: Suit): SuitEvaluation {
         val suitCards = hand.filter { it.suit == candidateSuit }
@@ -429,16 +431,25 @@ object DakBotAi {
         val extraLengthBonus = (suitCount - 2).coerceAtLeast(0) * 0.75
         val offSuitAcesBonus = hand.count { it.suit != candidateSuit && it.rank == 14 } * 1.0
         val totalScore = honorScore + extraLengthBonus + offSuitAcesBonus
+        val topHonours = suitCards.count { it.rank >= 11 }
+        val offSuitAceCount = hand.count { it.suit != candidateSuit && it.rank == 14 }
 
-        val maxSafeBid = when {
+        // Base bid from score, capped at 10 — a normal good hand never bids 11+.
+        val baseBid = when {
             totalScore < 4.5 -> 0
             totalScore < 5.0 -> 7
             totalScore < 5.5 -> 8
             totalScore < 6.0 -> 9
-            totalScore < 6.5 -> 10
-            totalScore < 7.0 -> 11
-            totalScore < 7.25 -> 12
-            else -> 13
+            else -> 10
+        }
+        // 11+ only for a genuinely near-certain hand: 4+ top honours in a
+        // 4+ card trump suit (see doc comment above).
+        val maxSafeBid = when {
+            baseBid == 0 -> 0
+            totalScore >= 7.5 && topHonours >= 4 && suitCount >= 4 && offSuitAceCount >= 1 -> 13
+            totalScore >= 7.25 && topHonours >= 4 && suitCount >= 4 -> 12
+            totalScore >= 6.5 && topHonours >= 4 && suitCount >= 4 -> 11
+            else -> baseBid
         }.coerceAtMost(13)
 
         return SuitEvaluation(
@@ -476,10 +487,12 @@ object DakBotAi {
     }
 
     /**
-     * Disciplined 5-Card Bot Bid Evaluation:
+     * Disciplined 5-Card Bot Bid Evaluation (fairness fix, v20):
      * - Evaluates all 4 suits using exact honor + length (>2) + off-suit Ace scoring
-     * - Maps best score to maxSafeBid (0=PASS, 7..13)
-     * - Partner-held bid is only raised with maxSafeBid >= 12 (see computeBidDecision)
+     * - Maps best score to maxSafeBid (0=PASS, 7..10 normally; 11+ only for a
+     *   near-certain hand: 4+ top honours in a 4+ card trump suit)
+     * - Partner-held bid is only raised with maxSafeBid >= 12 — with the
+     *   stricter bands above, 12 now means a genuinely near-certain hand
      * - Increments strictly by +1 (`currentMinBid = (highestBid ?: 6) + 1`), never jumping wildly
      * - Mandatory Dealer Auto-7 when first 3 players all PASS
      */
@@ -748,11 +761,14 @@ object DakBotAi {
      * Partner-Aware Tactical Card Play:
      * - Case C (Leading): Lead unplayed non-trump Ace first; else if declarer with strong trumps (A/K) lead trump
      *   to draw opponent trumps; else lead from longest suit.
-     * - Case A (Partner Winning): Follow suit with lowest-rank card; if void discard lowest-rank non-trump card
-     *   and NEVER trump partner's winning trick.
+     * - Case A (Partner Winning): Follow suit with lowest-rank card (any seat, any partner card);
+     *   if void discard smartly (lowest non-trump, masters/Aces protected) and NEVER trump partner's winning trick.
      * - Case B (Opponent Winning):
-     *   * Follow suit: play lowest winning card (or safe Ace over high honor), else dump lowest-rank card.
-     *   * Void: play lowest trump higher than any table trump to ruff/cut, else discard lowest-rank non-trump card.
+     *   * Follow suit: 2nd to act ducks low (a winner behind can still overtake it) unless the
+     *     cheapest winner is a master card; 3rd to act wins cheaply (safe Ace over high honor);
+     *     4th to act wins as cheaply as possible; else dump lowest-rank card.
+     *   * Void: ruff with the lowest winning trump — but never burn an Ace/King trump on a low
+     *     trick while partner is still to act; else discard smartly (lowest non-trump).
      */
     private fun chooseTacticalCard(
         seat: SeatId,
@@ -800,14 +816,12 @@ object DakBotAi {
         if (hasLeadSuit && leadSuit != null) {
             val asc = legal.sortedBy { it.rank }
 
-            // CASE A: Partner is currently winning the trick (3rd/4th to act, or winning with Ace/high trump)
+            // CASE A: Partner is currently winning the trick -> NEVER over-cut
+            // the partner's card, whatever its rank and whatever our seat
+            // position. Play the lowest-rank legal card and let the partner
+            // take the trick (same rule as the void branch below).
             if (partnerWinning && currentWinner != null) {
-                val partnerWithHighCard = currentWinner.card.rank == 14 ||
-                    (activeTrumpSuit != null && currentWinner.card.suit == activeTrumpSuit)
-                if (seatPosition >= 3 || partnerWithHighCard) {
-                    // Never waste Ace/King over partner's winning card -> play lowest-rank legal card
-                    return asc.first()
-                }
+                return asc.first()
             }
 
             // CASE B: Opponent is currently winning the trick
@@ -833,7 +847,19 @@ object DakBotAi {
                 return beatingCards.first()
             }
 
-            // 2nd or 3rd to act: if safe Ace is available against opponent's high card (Q/K) and nobody behind can ruff,
+            // 2nd to act: do NOT win the trick — an opponent behind can still
+            // overtake with a higher card and our winner would be wasted.
+            // Duck with the lowest card, unless the cheapest winning card is
+            // a master card no one can beat (winning with it is free).
+            if (seatPosition == 2) {
+                val cheapestWinner = beatingCards.first()
+                if (memory.isMasterCard(cheapestWinner, hand, ownKnownHidden)) {
+                    return cheapestWinner
+                }
+                return asc.first()
+            }
+
+            // 3rd to act: if safe Ace is available against opponent's high card (Q/K) and nobody behind can ruff,
             // cash the Ace safely; otherwise play the lowest winning card.
             val safeAce = beatingCards.firstOrNull { it.rank == 14 }
             val oppBehindCanRuff = activeTrumpSuit != null &&
@@ -876,9 +902,16 @@ object DakBotAi {
         }
 
         // CASE A: Partner is currently winning -> NEVER trump partner's winning trick!
-        // Discard the lowest-rank non-trump card.
+        // Discard smartly: lowest non-trump, protecting masters/Aces and
+        // preferring to void a short side suit for future ruffs.
         if (partnerWinning) {
-            return nonTrumpLegal.minByOrNull { it.rank } ?: legal.minByOrNull { it.rank } ?: legal.first()
+            return chooseSmartDiscard(
+                hand = hand,
+                candidates = nonTrumpLegal.ifEmpty { legal },
+                trumpSuit = activeTrumpSuit,
+                ownKnownHidden = ownKnownHidden,
+                memory = memory,
+            )
         }
 
         // CASE B: Opponent is currently winning & bot is void in led suit
@@ -888,13 +921,37 @@ object DakBotAi {
                 .maxOfOrNull { it.card.rank } ?: 0
             val winningTrumps = myTrumps.filter { it.rank > highestTableTrumpRank }
             if (winningTrumps.isNotEmpty()) {
+                // Don't burn a high trump (Ace/King) on a low trick when partner
+                // is still to act — partner may win it, and the high trump is
+                // worth more saved for a trick it can win on its own.
+                val cheapestWinner = winningTrumps.first()
+                val partnerYetToAct = currentTrickPlays.none { it.seat == partnerSeat }
+                val lowTrick = (currentWinner?.card?.suit != activeTrumpSuit) &&
+                    (currentWinner?.card?.rank ?: 0) <= 10
+                if (cheapestWinner.rank >= 13 && partnerYetToAct && lowTrick) {
+                    return chooseSmartDiscard(
+                        hand = hand,
+                        candidates = nonTrumpLegal.ifEmpty { legal },
+                        trumpSuit = activeTrumpSuit,
+                        ownKnownHidden = ownKnownHidden,
+                        memory = memory,
+                    )
+                }
                 // Ruff / cut with the lowest winning trump higher than any trump on the table
                 return winningTrumps.first()
             }
         }
 
-        // Cannot beat with trump (or no trumps / trump hidden) -> discard lowest-rank non-trump card
-        return nonTrumpLegal.minByOrNull { it.rank } ?: legal.minByOrNull { it.rank } ?: legal.first()
+        // Cannot beat with trump (or no trumps / trump hidden) -> discard smartly:
+        // lowest non-trump, protecting masters/Aces and preferring to void
+        // a short side suit for future ruffs.
+        return chooseSmartDiscard(
+            hand = hand,
+            candidates = nonTrumpLegal.ifEmpty { legal },
+            trumpSuit = activeTrumpSuit,
+            ownKnownHidden = ownKnownHidden,
+            memory = memory,
+        )
     }
 
     /**
