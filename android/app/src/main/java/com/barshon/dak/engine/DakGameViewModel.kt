@@ -46,6 +46,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private val sfx = SoundHapticsManager(application)
     private val bgCodecDispatcher = Dispatchers.Default.limitedParallelism(1)
 
+    /** Last background song handed to the sound engine (avoids restarting music on every prefs emission). */
+    private var lastAppliedBackgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE
+
     private val _uiState = MutableStateFlow(DakUiState())
     val uiState: StateFlow<DakUiState> = _uiState.asStateFlow()
 
@@ -392,6 +395,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 sfx.vibrationEnabled = prefs.vibrationEnabled
                 sfx.audioTheme = prefs.audioTheme
                 sfx.updateMusicSettings(prefs.musicEnabled, prefs.musicVolume)
+                if (prefs.selectedBackgroundSong != lastAppliedBackgroundSong) {
+                    lastAppliedBackgroundSong = prefs.selectedBackgroundSong
+                    sfx.setBackgroundSong(prefs.selectedBackgroundSong)
+                }
                 aiLearningProfile = prefs.aiLearningProfile
                 _uiState.update { curr ->
                     val realName = prefs.playerName.trim()
@@ -455,6 +462,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         partnerMatchCounts = prefs.partnerMatchCounts,
                         selectedTableTheme = prefs.selectedTableTheme,
                         unlockedThemeExpiresAtEpochMs = prefs.unlockedThemeExpiresAtEpochMs,
+                        timedSongUnlocks = prefs.timedSongUnlocks,
+                        themeAdViews = prefs.themeAdViews,
+                        songAdViews = prefs.songAdViews,
+                        selectedBackgroundSong = prefs.selectedBackgroundSong,
                         cumulativePoints = updatedPoints,
                         privateRoom = curr.privateRoom.copy(
                             lastOnlineRoomCode = prefs.lastOnlineRoomCode,
@@ -806,17 +817,58 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun unlockTableThemeFor24Hours(theme: TableTheme) {
+    /** Unlocks a premium Table Theme for 1 hour after a Rewarded Ad (max 2 ads per hour per theme). */
+    fun unlockTableThemeForOneHour(theme: TableTheme) {
+        val curr = _uiState.value
+        if (!curr.canWatchAdForTheme(theme)) return
         sfx.hapticTurnOrReveal()
-        val expiresAt = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
-        _uiState.update { curr ->
-            curr.copy(
+        val now = System.currentTimeMillis()
+        val expiresAt = now + TIMED_UNLOCK_DURATION_MS
+        _uiState.update {
+            it.copy(
                 selectedTableTheme = theme,
-                unlockedThemeExpiresAtEpochMs = curr.unlockedThemeExpiresAtEpochMs + (theme to expiresAt),
+                unlockedThemeExpiresAtEpochMs = it.unlockedThemeExpiresAtEpochMs + (theme to expiresAt),
+                themeAdViews = it.themeAdViews + (theme to recordTimedUnlockAdView(it.themeAdViews[theme], now)),
             )
         }
         viewModelScope.launch {
-            prefsRepo.unlockTableThemeFor24Hours(theme)
+            prefsRepo.unlockTableThemeForOneHour(theme)
+        }
+    }
+
+    /** Applies a background song to the sound engine, state, and persistence. */
+    private fun applyBackgroundSong(song: BackgroundSong) {
+        lastAppliedBackgroundSong = song
+        sfx.setBackgroundSong(song)
+        _uiState.update { it.copy(selectedBackgroundSong = song) }
+        viewModelScope.launch {
+            prefsRepo.saveSelectedBackgroundSong(song)
+        }
+    }
+
+    fun selectBackgroundSong(song: BackgroundSong) {
+        val curr = _uiState.value
+        if (!curr.isBackgroundSongUnlocked(song)) return
+        sfx.haptic(10)
+        applyBackgroundSong(song)
+    }
+
+    /** Unlocks a premium background song for 1 hour after a Rewarded Ad (max 2 ads per hour per song) and plays it at once. */
+    fun unlockBackgroundSongForOneHour(song: BackgroundSong) {
+        val curr = _uiState.value
+        if (!curr.canWatchAdForSong(song)) return
+        sfx.hapticTurnOrReveal()
+        val now = System.currentTimeMillis()
+        val expiresAt = now + TIMED_UNLOCK_DURATION_MS
+        _uiState.update {
+            it.copy(
+                timedSongUnlocks = it.timedSongUnlocks + (song to expiresAt),
+                songAdViews = it.songAdViews + (song to recordTimedUnlockAdView(it.songAdViews[song], now)),
+            )
+        }
+        applyBackgroundSong(song)
+        viewModelScope.launch {
+            prefsRepo.unlockBackgroundSongForOneHour(song)
         }
     }
 
@@ -4784,6 +4836,23 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.Main.immediate) { startOfflineMatch(forceFresh = true) }
                 return@launch
             }
+            // Never restore an already-won match (e.g. 21 | 5 with Target 15):
+            // a snapshot whose scores already reached the target, whose winner
+            // is set, or whose phase is MATCH_OVER belongs in the bin, not on
+            // the table. Start a fresh match instead.
+            val decodedState = restored.first
+            val restoredTarget = decodedState.matchTargetScore.coerceIn(15, 500)
+            val restoredScoreX = decodedState.cumulativePoints[TeamId.X] ?: 0
+            val restoredScoreY = decodedState.cumulativePoints[TeamId.Y] ?: 0
+            val alreadyWon = decodedState.phase == GamePhase.MATCH_OVER ||
+                decodedState.matchWinnerTeam != null ||
+                restoredScoreX >= restoredTarget ||
+                restoredScoreY >= restoredTarget
+            if (alreadyWon) {
+                prefsRepo.clearOfflineMatch()
+                withContext(Dispatchers.Main.immediate) { startOfflineMatch(forceFresh = true) }
+                return@launch
+            }
             withContext(Dispatchers.Main.immediate) {
                 cancelActiveJobs()
                 disconnectPrivateRoom(keepInputs = true)
@@ -4857,8 +4926,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val deckSnap = deckQueue.toList()
         cancelActiveJobs()
         if (curr.matchMode == MatchMode.OFFLINE && curr.phase != GamePhase.TITLE) {
+            // A finished match must never be saved: if it is already won, the
+            // snapshot is stale the moment it is written — clear it instead.
+            val target = curr.matchTargetScore.coerceIn(15, 500)
+            val scoreX = curr.cumulativePoints[TeamId.X] ?: 0
+            val scoreY = curr.cumulativePoints[TeamId.Y] ?: 0
+            val alreadyWon = curr.phase == GamePhase.MATCH_OVER ||
+                curr.matchWinnerTeam != null ||
+                scoreX >= target ||
+                scoreY >= target
             viewModelScope.launch(bgCodecDispatcher) {
-                prefsRepo.saveOfflineMatchJson(DakSyncCodec.encodeFullOfflineMatch(curr, deckSnap))
+                if (alreadyWon) {
+                    prefsRepo.clearOfflineMatch()
+                } else {
+                    prefsRepo.saveOfflineMatchJson(DakSyncCodec.encodeFullOfflineMatch(curr, deckSnap))
+                }
             }
         }
         returnToHome()

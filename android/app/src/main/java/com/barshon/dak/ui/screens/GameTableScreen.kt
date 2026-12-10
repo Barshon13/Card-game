@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -121,6 +122,9 @@ import com.barshon.dak.ui.components.ReconnectingPill
 import com.barshon.dak.ui.components.drawKingCrownEmblem
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
+import com.barshon.dak.ui.theme.tableThemeFeltColors
+import com.barshon.dak.ui.theme.tableThemeRailColors
+import com.barshon.dak.ui.theme.tableThemeTrimColor
 import com.barshon.dak.ui.theme.dakPressScale
 import kotlin.math.abs
 import kotlin.math.sin
@@ -897,7 +901,8 @@ fun GameTableScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(start = handStartPad, end = 16.dp, bottom = handBottomPad)
+                .navigationBarsPadding()
+                .padding(start = handStartPad, end = 16.dp, bottom = handBottomPad + 12.dp)
                 .zIndex(34f),
         )
         }
@@ -1030,31 +1035,21 @@ private fun EmeraldFeltTableCanvas(
     tableTheme: TableTheme = TableTheme.EMERALD,
     modifier: Modifier = Modifier,
 ) {
-    val feltColors = remember(tableTheme) {
-        when (tableTheme) {
-            TableTheme.EMERALD -> listOf(DakColors.FeltCenter, DakColors.FeltMid, DakColors.FeltEdge)
-            TableTheme.ROYAL_BLUE -> listOf(Color(0xFF1D4ED8), Color(0xFF1E3A8A), Color(0xFF0F172A))
-            TableTheme.CLASSIC_MAROON -> listOf(Color(0xFF991B1B), Color(0xFF7F1D1D), Color(0xFF450A0A))
-            TableTheme.GOLDEN_VIP -> listOf(Color(0xFFB45309), Color(0xFF78350F), Color(0xFF3B1706))
-        }
-    }
-    val trimColor = remember(tableTheme) {
-        if (tableTheme == TableTheme.GOLDEN_VIP) DakColors.GoldBright else DakColors.GoldWarm
-    }
+    val feltColors = remember(tableTheme) { tableThemeFeltColors(tableTheme) }
+    val railColors = remember(tableTheme) { tableThemeRailColors(tableTheme) }
+    val trimColor = remember(tableTheme) { tableThemeTrimColor(tableTheme) }
     Canvas(modifier = modifier) {
         val outerRadius = size.height * 0.34f
-        // Outer drop shadow beneath sculpted mahogany wood rail
+        // Outer drop shadow beneath sculpted rail
         drawRoundRect(
             color = Color.Black.copy(alpha = 0.56f),
             topLeft = Offset(0f, 8.dp.toPx()),
             size = size,
             cornerRadius = CornerRadius(outerRadius, outerRadius),
         )
-        // Sculpted dark mahogany wood rail
+        // Sculpted theme rail (mahogany / gold / platinum / rose-gold per theme)
         drawRoundRect(
-            brush = Brush.verticalGradient(
-                listOf(DakColors.MahoganyMid, DakColors.MahoganyOuter, DakColors.MahoganyDark)
-            ),
+            brush = Brush.verticalGradient(railColors),
             cornerRadius = CornerRadius(outerRadius, outerRadius),
         )
         // Subtle top specular wood highlight
@@ -1099,6 +1094,33 @@ private fun EmeraldFeltTableCanvas(
             cornerRadius = CornerRadius(innerRadius - 3.dp.toPx(), innerRadius - 3.dp.toPx()),
             style = Stroke(width = 1.dp.toPx()),
         )
+        // Corner filigree accents for premium themes — small gold L-flourishes
+        // with a dot at each corner, marking the VIP felt without touching play.
+        if (tableTheme.isPremium) {
+            val filigreePad = stitchPad + 5.dp.toPx()
+            val filigreeLen = 13.dp.toPx()
+            val filigreeColor = trimColor.copy(alpha = 0.70f)
+            val strokeW = 1.4.dp.toPx()
+            val w = size.width
+            val h = size.height
+            // Top-left
+            drawLine(filigreeColor, Offset(filigreePad, filigreePad + filigreeLen), Offset(filigreePad, filigreePad), strokeWidth = strokeW)
+            drawLine(filigreeColor, Offset(filigreePad, filigreePad), Offset(filigreePad + filigreeLen, filigreePad), strokeWidth = strokeW)
+            // Top-right
+            drawLine(filigreeColor, Offset(w - filigreePad - filigreeLen, filigreePad), Offset(w - filigreePad, filigreePad), strokeWidth = strokeW)
+            drawLine(filigreeColor, Offset(w - filigreePad, filigreePad), Offset(w - filigreePad, filigreePad + filigreeLen), strokeWidth = strokeW)
+            // Bottom-left
+            drawLine(filigreeColor, Offset(filigreePad, h - filigreePad - filigreeLen), Offset(filigreePad, h - filigreePad), strokeWidth = strokeW)
+            drawLine(filigreeColor, Offset(filigreePad, h - filigreePad), Offset(filigreePad + filigreeLen, h - filigreePad), strokeWidth = strokeW)
+            // Bottom-right
+            drawLine(filigreeColor, Offset(w - filigreePad - filigreeLen, h - filigreePad), Offset(w - filigreePad, h - filigreePad), strokeWidth = strokeW)
+            drawLine(filigreeColor, Offset(w - filigreePad, h - filigreePad), Offset(w - filigreePad, h - filigreePad - filigreeLen), strokeWidth = strokeW)
+            // Corner dots
+            drawCircle(filigreeColor, radius = 1.6.dp.toPx(), center = Offset(filigreePad, filigreePad))
+            drawCircle(filigreeColor, radius = 1.6.dp.toPx(), center = Offset(w - filigreePad, filigreePad))
+            drawCircle(filigreeColor, radius = 1.6.dp.toPx(), center = Offset(filigreePad, h - filigreePad))
+            drawCircle(filigreeColor, radius = 1.6.dp.toPx(), center = Offset(w - filigreePad, h - filigreePad))
+        }
     }
 }
 
@@ -2028,11 +2050,8 @@ private fun BottomPlayerHand(
             isCompactFan -> 50.dp
             else -> 58.dp
         }
-        val cardHeight: Dp = when {
-            isWideFan -> 94.dp
-            isCompactFan -> 72.dp
-            else -> 82.dp
-        }
+        // Exact 2.5 : 3.5 card aspect ratio (height = width × 1.4)
+        val cardHeight: Dp = cardWidth * 1.4f
         val effectiveContainerWidth = minOf(maxWidth, 820.dp)
         val maxAvailable = (effectiveContainerWidth - cardWidth).coerceAtLeast(0.dp)
         val idealStep = when {
@@ -2112,8 +2131,8 @@ private fun FannedHandCardItem(
 ) {
     val density = LocalDensity.current
     val offsetFromMid = idx - mid
-    val spreadAngle = if (count <= 5) 2.2f else 1.15f
-    val targetAngle = if (isSelected) 0f else offsetFromMid * spreadAngle
+    // Every hand card stays strictly upright (0° rotation) — the gentle arch is
+    // vertical offset only, so the bottom-right inverted index stays readable.
     val archY = abs(offsetFromMid) * (if (count <= 5) 1.3f else 0.65f)
 
     // Deal-in entrance spring animation when card first enters the hand
@@ -2140,10 +2159,10 @@ private fun FannedHandCardItem(
         label = "card_x",
     )
 
-    // Spring vertical lift: first tap rises -18dp with snappy spring(0.7f, 450f) & golden glow
+    // Spring vertical lift: first tap rises -12dp with snappy spring(0.7f, 450f) & golden glow
     val liftDp by animateDpAsState(
         targetValue = when {
-            isSelected -> (-18).dp
+            isSelected -> (-12).dp
             isHumanTrickTurn && isLegal -> (archY - 6f).dp
             isIllegalDimmed -> (archY + 6f).dp
             else -> archY.dp
@@ -2153,11 +2172,6 @@ private fun FannedHandCardItem(
             stiffness = 450f,
         ),
         label = "card_lift",
-    )
-    val rotZ by animateFloatAsState(
-        targetValue = targetAngle,
-        animationSpec = spring(stiffness = 450f),
-        label = "card_rot",
     )
     val cardScale by animateFloatAsState(
         targetValue = if (isSelected) 1.07f else 1f,
@@ -2179,7 +2193,7 @@ private fun FannedHandCardItem(
                 val dealDropY = with(density) { ((-95).dp * (1f - ep)).toPx() }
                 translationX = with(density) { animatedXDp.toPx() }
                 translationY = with(density) { liftDp.toPx() } + dragY + dealDropY
-                rotationZ = if (dragY < -6f) 0f else rotZ * ep
+                rotationZ = 0f // strictly upright — never tilted, even mid-drag
                 val s = (0.65f + 0.35f * ep) * (if (dragY < -10f) 1.07f else cardScale)
                 scaleX = s
                 scaleY = s
