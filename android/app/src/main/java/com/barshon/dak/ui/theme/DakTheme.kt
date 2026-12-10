@@ -21,29 +21,33 @@ import androidx.compose.ui.unit.sp
 import com.barshon.dak.engine.TableTheme
 
 object DakColors {
-    val BgDeepWood = Color(0xFF03120B)
-    val FeltCenter = Color(0xFF146B43)
-    val FeltMid = Color(0xFF0E5233)
-    val FeltEdge = Color(0xFF0A3D26)
-    val MahoganyOuter = Color(0xFF4A2511)
-    val MahoganyMid = Color(0xFF6B371B)
-    val MahoganyDark = Color(0xFF281207)
-    val GoldBright = Color(0xFFFACC15)
-    val GoldSoft = Color(0xFFFDE047)
-    val GoldWarm = Color(0xFFD4AF37)
-    val GoldDeep = Color(0xFFB45309)
+    // Hand-picked warm palette (deliberately off the stock Tailwind grid):
+    // deeper club green with an olive undertone, brass instead of lemon gold,
+    // oxblood-tinged mahogany, warm paper ivory, classic playing-card red.
+    val BgDeepWood = Color(0xFF04140C)
+    val FeltCenter = Color(0xFF1C6E48)
+    val FeltMid = Color(0xFF12573B)
+    val FeltEdge = Color(0xFF0B3A26)
+    val MahoganyOuter = Color(0xFF542A15)
+    val MahoganyMid = Color(0xFF7A4020)
+    val MahoganyDark = Color(0xFF2C1508)
+    val GoldBright = Color(0xFFEFB93C)
+    val GoldSoft = Color(0xFFF5DC7E)
+    val GoldWarm = Color(0xFFC9A227)
+    val GoldDeep = Color(0xFF9A6B1F)
     val PanelDark = Color(0xFF071710)
     val PanelDarkAlpha = Color(0xD9071710)
-    val ScoreBlueHeader = Color(0xFF1D4ED8)
-    val ScoreBlueSurface = Color(0xFF0F2B6B)
-    val ScoreBlueDeep = Color(0xFF091B48)
-    val CardIvory = Color(0xFFFDFDFB)
+    val ScoreBlueHeader = Color(0xFF2A4E9E)
+    val ScoreBlueSurface = Color(0xFF122A5E)
+    val ScoreBlueDeep = Color(0xFF0B1C46)
+    val CardIvory = Color(0xFFFAF5E9)
+    // Suit colours stay the v20 spec values (deep crimson / near-black).
     val SuitRed = Color(0xFFD91C1C)
     val SuitBlack = Color(0xFF141414)
-    val CardBackBlueLight = Color(0xFF1E40AF)
-    val CardBackBlueDark = Color(0xFF0F1E4A)
-    val CardBackRedLight = Color(0xFF1D3B8B)
-    val CardBackRedDark = Color(0xFF0A173B)
+    val CardBackBlueLight = Color(0xFF27418C)
+    val CardBackBlueDark = Color(0xFF101F4E)
+    val CardBackRedLight = Color(0xFF2C4470)
+    val CardBackRedDark = Color(0xFF0D1B42)
     val TimerGreen = Color(0xFF22C55E)
     val TimerAmber = Color(0xFFF59E0B)
     val TimerRed = Color(0xFFEF4444)
@@ -54,17 +58,20 @@ object DakColors {
 /**
  * Shared Table Theme palette — single source of truth for the table renderer,
  * the theme modal swatches, and the live preview card, so all three always agree.
+ * Four stops per theme: the extra deep edge stop feeds the vignette so the felt
+ * reads worn at the rim, not like a flat three-stop radial. Original themes use
+ * the warmed hand-picked values; the five premium themes keep their spec colours.
  */
 fun tableThemeFeltColors(theme: TableTheme): List<Color> = when (theme) {
-    TableTheme.EMERALD -> listOf(DakColors.FeltCenter, DakColors.FeltMid, DakColors.FeltEdge)
-    TableTheme.ROYAL_BLUE -> listOf(Color(0xFF1D4ED8), Color(0xFF1E3A8A), Color(0xFF0F172A))
-    TableTheme.CLASSIC_MAROON -> listOf(Color(0xFF991B1B), Color(0xFF7F1D1D), Color(0xFF450A0A))
-    TableTheme.GOLDEN_VIP -> listOf(Color(0xFFB45309), Color(0xFF78350F), Color(0xFF3B1706))
-    TableTheme.ROYAL_CRIMSON_VELVET -> listOf(Color(0xFF6B0F1A), Color(0xFF4A0A12), Color(0xFF2E0409))
-    TableTheme.MIDNIGHT_SAPPHIRE_VIP -> listOf(Color(0xFF0A2E5C), Color(0xFF071F3D), Color(0xFF041329))
-    TableTheme.OBSIDIAN_GOLD -> listOf(Color(0xFF1C1F22), Color(0xFF121417), Color(0xFF0B0C0E))
-    TableTheme.IMPERIAL_AMETHYST -> listOf(Color(0xFF3B1259), Color(0xFF280C40), Color(0xFF190629))
-    TableTheme.EMERALD_GRANDMASTER -> listOf(Color(0xFF0D6B43), Color(0xFF084D30), Color(0xFF052E1C))
+    TableTheme.EMERALD -> listOf(DakColors.FeltCenter, DakColors.FeltMid, DakColors.FeltEdge, Color(0xFF082E1E))
+    TableTheme.ROYAL_BLUE -> listOf(Color(0xFF274690), Color(0xFF1B3168), Color(0xFF101E42), Color(0xFF0A1328))
+    TableTheme.CLASSIC_MAROON -> listOf(Color(0xFF8E2422), Color(0xFF6E1B1C), Color(0xFF3D0E0E), Color(0xFF2E0707))
+    TableTheme.GOLDEN_VIP -> listOf(Color(0xFFA85A12), Color(0xFF6E3A0E), Color(0xFF341A05), Color(0xFF261203))
+    TableTheme.ROYAL_CRIMSON_VELVET -> listOf(Color(0xFF6B0F1A), Color(0xFF4A0A12), Color(0xFF2E0409), Color(0xFF1E0206))
+    TableTheme.MIDNIGHT_SAPPHIRE_VIP -> listOf(Color(0xFF0A2E5C), Color(0xFF071F3D), Color(0xFF041329), Color(0xFF020A18))
+    TableTheme.OBSIDIAN_GOLD -> listOf(Color(0xFF1C1F22), Color(0xFF121417), Color(0xFF0B0C0E), Color(0xFF050606))
+    TableTheme.IMPERIAL_AMETHYST -> listOf(Color(0xFF3B1259), Color(0xFF280C40), Color(0xFF190629), Color(0xFF0E0318))
+    TableTheme.EMERALD_GRANDMASTER -> listOf(Color(0xFF0D6B43), Color(0xFF084D30), Color(0xFF052E1C), Color(0xFF031A10))
 }
 
 /** Metallic / wood rail gradient for the sculpted table rail, per theme. */
@@ -104,7 +111,7 @@ val DakTypography = Typography(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 44.sp,
-        letterSpacing = 6.sp,
+        letterSpacing = 3.sp,
     ),
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
