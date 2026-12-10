@@ -1651,7 +1651,7 @@ fun TableThemeModal(
                 theme = previewTableTheme,
                 isUnlocked = isPreviewUnlocked,
                 isActive = isPreviewActive,
-                minutesLeft = previewMinutesLeft,
+                minutesLeftValue = previewMinutesLeft,
                 rewardedThemeEnabled = rewardedThemeEnabled,
                 canWatchAd = previewCanWatchAd,
                 retryMinutes = previewRetryMinutes,
