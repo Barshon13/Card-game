@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.AudioTheme
+import com.barshon.dak.engine.BackgroundSong
 import com.barshon.dak.engine.TableTheme
 
 @Immutable
@@ -44,7 +45,8 @@ data class DakStrings(
     val tableThemeLabel: String,
     val vipUnlockTapPreview: String,
     val tapToSwitchFelt: String,
-    val vipActiveRemaining: (Int) -> String,
+    val vipActiveRemainingMinutes: (Int) -> String,
+    val adLimitRetryMinutes: (Int) -> String,
     val resetMatch: String,
     val save: String,
     val close: String,
@@ -53,8 +55,7 @@ data class DakStrings(
     val tableThemeModalSubtitle: String,
     val applyTheme: String,
     val activeThemeOnTable: String,
-    val activeThemeRemaining: (Int) -> String,
-    val watchAdToUnlock24h: String,
+    val activeThemeRemainingMinutes: (Int) -> String,
     // Private Lobby Modal
     val privateRoomTitle: String,
     val onlineRoomTab: String,
@@ -117,6 +118,37 @@ data class DakStrings(
             TableTheme.ROYAL_BLUE -> "রয়্যাল ব্লু"
             TableTheme.CLASSIC_MAROON -> "ক্লাসিক মেরুন"
             TableTheme.GOLDEN_VIP -> "গোল্ডেন ভিআইপি"
+            TableTheme.ROYAL_CRIMSON_VELVET -> "রয়্যাল ক্রিমসন ভেলভেট"
+            TableTheme.MIDNIGHT_SAPPHIRE_VIP -> "মিডনাইট স্যাফায়ার ভিআইপি"
+            TableTheme.OBSIDIAN_GOLD -> "অবসিডিয়ান গোল্ড"
+            TableTheme.IMPERIAL_AMETHYST -> "ইম্পেরিয়াল অ্যামেথিস্ট"
+            TableTheme.EMERALD_GRANDMASTER -> "এমেরাল্ড গ্র্যান্ডমাস্টার"
+        }
+    }
+
+    fun backgroundSongName(song: BackgroundSong): String = when (language) {
+        AppLanguage.ENGLISH -> song.displayName
+        AppLanguage.BENGALI -> when (song) {
+            BackgroundSong.CLASSIC_LOUNGE -> "ক্লাসিক লাউঞ্জ"
+            BackgroundSong.ZEN_GARDEN -> "জেন গার্ডেন"
+            BackgroundSong.MIDNIGHT_JAZZ -> "মিডনাইট জ্যাজ"
+            BackgroundSong.ROYAL_CASINO_VELVET -> "রয়্যাল ক্যাসিনো ভেলভেট"
+            BackgroundSong.GOLDEN_TABLA -> "গোল্ডেন তবলা"
+            BackgroundSong.DEEP_EMERALD -> "ডিপ এমেরাল্ড"
+            BackgroundSong.HIGH_STAKES_SYNTH -> "হাই স্টেকস সিন্থ"
+        }
+    }
+
+    fun backgroundSongDescription(song: BackgroundSong): String = when (language) {
+        AppLanguage.ENGLISH -> song.description
+        AppLanguage.BENGALI -> when (song) {
+            BackgroundSong.CLASSIC_LOUNGE -> "উষ্ণ লাউঞ্জ সুর — ক্লাসিক ডাক পরিবেশ"
+            BackgroundSong.ZEN_GARDEN -> "নরম পেন্টাটোনিক সুর — শান্ত ও ধীর"
+            BackgroundSong.MIDNIGHT_JAZZ -> "মসৃণ জ্যাজ সুর ও ওয়াকিং বেস"
+            BackgroundSong.ROYAL_CASINO_VELVET -> "মার্জিত সুইং ও ঝলমলে সুর"
+            BackgroundSong.GOLDEN_TABLA -> "উষ্ণ ড্রোনের ওপর মৃদু তবলার ছন্দ"
+            BackgroundSong.DEEP_EMERALD -> "গভীর ধীর সুর ও নিচু বেস ড্রোন"
+            BackgroundSong.HIGH_STAKES_SYNTH -> "উত্তেজনাপূর্ণ সিন্থ বিট"
         }
     }
 
@@ -171,18 +203,18 @@ val EnglishDakStrings = DakStrings(
     yourTeam = "Your Team",
     opponentTeam = "Opponent Team",
     tableThemeLabel = "Table Theme",
-    vipUnlockTapPreview = "24h VIP Unlock • Tap to preview",
+    vipUnlockTapPreview = "1h VIP Unlock • Tap to preview",
     tapToSwitchFelt = "Tap to switch table felt",
-    vipActiveRemaining = { h -> "VIP Active • ${h}h remaining" },
+    vipActiveRemainingMinutes = { m -> "VIP Active • ${m}m left" },
+    adLimitRetryMinutes = { m -> "Try again in ${m}m" },
     resetMatch = "Reset Match",
     save = "Save",
     close = "Close",
-    tableThemeModalTitle = "Table Theme (24h VIP Unlock)",
+    tableThemeModalTitle = "Table Theme (1h VIP Unlock)",
     tableThemeModalSubtitle = "Tap any theme to preview on a live table",
     applyTheme = "Apply Theme",
     activeThemeOnTable = "✓ Active Theme on Table",
-    activeThemeRemaining = { h -> "✓ Active Theme • ${h}h remaining" },
-    watchAdToUnlock24h = "🎬 Watch Ad to Unlock (24h)",
+    activeThemeRemainingMinutes = { m -> "✓ Active Theme • ${m}m left" },
     privateRoomTitle = "Private Room",
     onlineRoomTab = "Online Room",
     bluetoothNearbyTab = "Bluetooth Nearby",
@@ -274,18 +306,18 @@ val BengaliDakStrings = DakStrings(
     yourTeam = "আপনার টিম",
     opponentTeam = "প্রতিপক্ষ টিম",
     tableThemeLabel = "টেবিল থিম",
-    vipUnlockTapPreview = "২৪ ঘণ্টার ভিআইপি • প্রিভিউ দেখুন",
+    vipUnlockTapPreview = "১ ঘণ্টার ভিআইপি • প্রিভিউ দেখুন",
     tapToSwitchFelt = "টেবিল থিম পরিবর্তন করুন",
-    vipActiveRemaining = { h -> "ভিআইপি চালু • $h ঘণ্টা বাকি" },
+    vipActiveRemainingMinutes = { m -> "ভিআইপি চালু • $m মিনিট বাকি" },
+    adLimitRetryMinutes = { m -> "$m মিনিট পরে আবার চেষ্টা করুন" },
     resetMatch = "ম্যাচ রিসেট",
     save = "সেভ করুন",
     close = "বন্ধ",
-    tableThemeModalTitle = "টেবিল থিম (২৪ ঘণ্টা ভিআইপি)",
+    tableThemeModalTitle = "টেবিল থিম (১ ঘণ্টা ভিআইপি)",
     tableThemeModalSubtitle = "লাইভ টেবিল প্রিভিউ দেখতে যেকোনো থিমে ট্যাপ করুন",
     applyTheme = "থিম ব্যবহার করুন",
     activeThemeOnTable = "✓ বর্তমান সক্রিয় থিম",
-    activeThemeRemaining = { h -> "✓ সক্রিয় থিম • $h ঘণ্টা বাকি" },
-    watchAdToUnlock24h = "🎬 অ্যাড দেখে আনলক (২৪ ঘণ্টা)",
+    activeThemeRemainingMinutes = { m -> "✓ সক্রিয় থিম • $m মিনিট বাকি" },
     privateRoomTitle = "প্রাইভেট রুম",
     onlineRoomTab = "অনলাইন রুম",
     bluetoothNearbyTab = "ব্লুটুথ নিয়ারবাই",

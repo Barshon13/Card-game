@@ -27,8 +27,8 @@ import kotlinx.coroutines.flow.asStateFlow
  * - Adaptive Banner helper (`getAdaptiveBannerAdSize`) used ONLY at the bottom of Home Screen and Multiplayer Lobby
  *   (strictly hidden on `GameTableScreen`).
  * - Preloaded Interstitial ONLY at `MATCH_OVER` ("Play Again" / "Home") respecting the 180s (`interstitialCooldownSec`) cooldown.
- * - Preloaded Rewarded Video Ad (`RewardedAd`) to unlock premium Table Themes (Royal Blue, Classic Maroon, Golden VIP)
- *   for 24 hours and 1-time Offline single-player "Undo".
+ * - Preloaded Rewarded Video Ad (`RewardedAd`) to unlock premium Table Themes and background songs
+ *   for 1 hour (max 2 ads per hour per item) and 1-time Offline single-player "Undo".
  */
 object AdManager {
 
@@ -290,7 +290,7 @@ object AdManager {
     }
 
     /**
-     * Displays the preloaded Rewarded Video Ad to unlock a premium Table Theme for 24 hours
+     * Displays the preloaded Rewarded Video Ad to unlock a premium Table Theme / background song for 1 hour
      * or trigger the 1-time Offline single-player "Undo".
      */
     fun showRewardedAd(

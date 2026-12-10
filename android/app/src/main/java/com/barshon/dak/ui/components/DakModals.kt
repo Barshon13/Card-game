@@ -110,6 +110,7 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
@@ -124,8 +125,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.engine.AppLanguage
-import com.barshon.dak.engine.DailyChallengeState
 import com.barshon.dak.engine.AudioTheme
+import com.barshon.dak.engine.BackgroundSong
+import com.barshon.dak.engine.DailyChallengeState
 import com.barshon.dak.engine.LeaderboardEntry
 import com.barshon.dak.engine.NearbyDiscoveredHost
 import com.barshon.dak.engine.PrivateChannel
@@ -135,6 +137,9 @@ import com.barshon.dak.engine.RoundHistoryEntry
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
+import com.barshon.dak.engine.adRetryInMinutes
+import com.barshon.dak.engine.canWatchAd
+import com.barshon.dak.engine.minutesLeft
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.NearbyBluetoothManager
@@ -144,6 +149,9 @@ import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
 import com.barshon.dak.ui.theme.LocalDakStrings
 import com.barshon.dak.ui.theme.dakPressScale
+import com.barshon.dak.ui.theme.tableThemeFeltColors
+import com.barshon.dak.ui.theme.tableThemeRailColors
+import com.barshon.dak.ui.theme.tableThemeTrimColor
 
 /**
  * Clean Royal-Blue `SCORE` / Round Summary Modal:
@@ -1053,10 +1061,16 @@ fun SettingsModal(
     teamYName: String,
     selectedTableTheme: TableTheme = TableTheme.EMERALD,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
+    themeAdViews: Map<TableTheme, List<Long>> = emptyMap(),
+    selectedBackgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE,
+    timedSongUnlocks: Map<BackgroundSong, Long> = emptyMap(),
+    songAdViews: Map<BackgroundSong, List<Long>> = emptyMap(),
     rewardedThemeEnabled: Boolean = true,
     onSelectLanguage: (AppLanguage) -> Unit = {},
     onMusicSettingsChange: (Boolean, Float) -> Unit = { _, _ -> },
     onSelectAudioTheme: (AudioTheme) -> Unit = {},
+    onSelectBackgroundSong: (BackgroundSong) -> Unit = {},
+    onUnlockBackgroundSong: (BackgroundSong) -> Unit = {},
     onOpenTableThemes: () -> Unit = {},
     onSelectTableTheme: (TableTheme) -> Unit = {},
     onUnlockTableTheme: (TableTheme) -> Unit = {},
@@ -1075,6 +1089,7 @@ fun SettingsModal(
     var musicVol by remember(musicVolume) { mutableStateOf(musicVolume.coerceIn(0f, 1f)) }
     var selectedLanguage by remember(appLanguage) { mutableStateOf(appLanguage) }
     var selectedAudioTheme by remember(audioTheme) { mutableStateOf(audioTheme) }
+    var selectedSong by remember(selectedBackgroundSong) { mutableStateOf(selectedBackgroundSong) }
     var target by remember(matchTargetScore) { mutableIntStateOf(normalizeTargetScore(matchTargetScore)) }
     var teamX by remember(teamXName) { mutableStateOf(teamXName) }
     var teamY by remember(teamYName) { mutableStateOf(teamYName) }
@@ -1293,6 +1308,119 @@ fun SettingsModal(
                 )
             }
 
+            // Background Music — pick a song (premium songs unlock for 1 hour per Rewarded Ad, max 2 ads per hour)
+            val nowMs = System.currentTimeMillis()
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Background Music", color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = strings.backgroundSongName(selectedSong),
+                        color = if (musicOn) DakColors.GoldSoft else Color(0xFF94A3B8),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BackgroundSong.entries.forEach { song ->
+                    val songExpMs = timedSongUnlocks[song] ?: 0L
+                    val songUnlocked = !song.isPremium || songExpMs > nowMs
+                    val songMinutesLeft = if (song.isPremium) minutesLeft(songExpMs, nowMs) else 0
+                    val songViews = songAdViews[song] ?: emptyList()
+                    val songCanWatchAd = canWatchAd(songViews, nowMs)
+                    val songRetryMinutes = adRetryInMinutes(songViews, nowMs)
+                    val songLimitReached = song.isPremium && !songUnlocked && !songCanWatchAd
+                    val songActive = selectedSong == song && songUnlocked
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (songActive) Color(0xFF1B4D33) else Color(0xFF051B11))
+                            .alpha(if (songLimitReached) 0.55f else 1f)
+                            .border(
+                                width = if (songActive) 1.2.dp else 1.dp,
+                                color = if (songActive) DakColors.GoldBright else Color.White.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp),
+                            )
+                            .clickable {
+                                if (songUnlocked) {
+                                    selectedSong = song
+                                    onSelectBackgroundSong(song)
+                                } else if (songLimitReached) {
+                                    Toast.makeText(
+                                        context,
+                                        strings.adLimitRetryMinutes(songRetryMinutes),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else if (rewardedThemeEnabled) {
+                                    AdManager.showRewardedAd(
+                                        activity = hostActivity,
+                                        onRewardEarned = {
+                                            selectedSong = song
+                                            onUnlockBackgroundSong(song)
+                                            Toast.makeText(
+                                                context,
+                                                "${strings.backgroundSongName(song)} unlocked for 1 hour!",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        },
+                                        onUnavailable = {
+                                            Toast.makeText(
+                                                context,
+                                                "Rewarded video ad is loading — please try again in a moment.",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        },
+                                    )
+                                }
+                            }
+                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = if (songActive) "♪" else "♫",
+                            color = if (songActive) DakColors.GoldBright else Color(0xFFA8CCB9),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.backgroundSongName(song),
+                                color = if (songActive) DakColors.GoldBright else Color.White,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = strings.backgroundSongDescription(song),
+                                color = Color(0xFFA8CCB9),
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = when {
+                                songActive -> "Playing"
+                                songUnlocked -> "Tap to Play • ${songMinutesLeft}m left"
+                                songLimitReached -> strings.adLimitRetryMinutes(songRetryMinutes)
+                                else -> "🎬 Watch Ad"
+                            },
+                            color = if (songUnlocked) DakColors.GoldSoft else DakColors.GoldBright,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    }
+                }
+            }
+
             Text(strings.matchTargetScore, color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
             TargetScoreSelector(
                 selectedTarget = target,
@@ -1329,16 +1457,15 @@ fun SettingsModal(
                 )
             }
 
-            val nowMs = System.currentTimeMillis()
             val activeThemeExpMs = unlockedThemeExpiresAtEpochMs[selectedTableTheme] ?: 0L
-            val activeThemeHoursLeft = if (selectedTableTheme.isPremium && activeThemeExpMs > nowMs) {
-                ((activeThemeExpMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
+            val activeThemeMinutesLeft = if (selectedTableTheme.isPremium) {
+                minutesLeft(activeThemeExpMs, nowMs)
             } else {
                 0
             }
             val themeStatusText = when {
-                selectedTableTheme.isPremium && activeThemeHoursLeft > 0 ->
-                    strings.vipActiveRemaining(activeThemeHoursLeft)
+                selectedTableTheme.isPremium && activeThemeMinutesLeft > 0 ->
+                    strings.vipActiveRemainingMinutes(activeThemeMinutesLeft)
                 rewardedThemeEnabled ->
                     strings.vipUnlockTapPreview
                 else ->
@@ -1380,7 +1507,10 @@ fun SettingsModal(
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = if (selectedTableTheme.isPremium && activeThemeHoursLeft > 0) "VIP" else "VIP 🎬",
+                        text = when {
+                            selectedTableTheme.isPremium && activeThemeMinutesLeft > 0 -> "VIP • ${activeThemeMinutesLeft}m"
+                            else -> "VIP 🎬"
+                        },
                         color = DakColors.GoldBright,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Black,
@@ -1455,6 +1585,7 @@ fun SettingsModal(
 fun TableThemeModal(
     selectedTableTheme: TableTheme,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
+    themeAdViews: Map<TableTheme, List<Long>> = emptyMap(),
     rewardedThemeEnabled: Boolean = true,
     onSelectTableTheme: (TableTheme) -> Unit,
     onUnlockTableTheme: (TableTheme) -> Unit,
@@ -1467,11 +1598,10 @@ fun TableThemeModal(
     val previewExpMs = unlockedThemeExpiresAtEpochMs[previewTableTheme] ?: 0L
     val isPreviewUnlocked = !previewTableTheme.isPremium || previewExpMs > nowMs
     val isPreviewActive = selectedTableTheme == previewTableTheme && isPreviewUnlocked
-    val previewHoursLeft = if (previewTableTheme.isPremium && previewExpMs > nowMs) {
-        ((previewExpMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
-    } else {
-        0
-    }
+    val previewMinutesLeft = if (previewTableTheme.isPremium) minutesLeft(previewExpMs, nowMs) else 0
+    val previewViews = themeAdViews[previewTableTheme] ?: emptyList()
+    val previewCanWatchAd = canWatchAd(previewViews, nowMs)
+    val previewRetryMinutes = adRetryInMinutes(previewViews, nowMs)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1497,13 +1627,13 @@ fun TableThemeModal(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
-                        text = "Table Theme (24h VIP Unlock)",
+                        text = "Table Themes",
                         color = DakColors.GoldBright,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Black,
                     )
                     Text(
-                        text = "Tap any theme to preview on a live table",
+                        text = "Tap any theme to preview — premium themes unlock for 1 hour with one ad (max 2 ads per hour)",
                         color = Color(0xFFA8CCB9),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -1521,8 +1651,10 @@ fun TableThemeModal(
                 theme = previewTableTheme,
                 isUnlocked = isPreviewUnlocked,
                 isActive = isPreviewActive,
-                hoursLeft = previewHoursLeft,
+                minutesLeft = previewMinutesLeft,
                 rewardedThemeEnabled = rewardedThemeEnabled,
+                canWatchAd = previewCanWatchAd,
+                retryMinutes = previewRetryMinutes,
                 onApplyUnlocked = {
                     onSelectTableTheme(previewTableTheme)
                 },
@@ -1533,7 +1665,7 @@ fun TableThemeModal(
                             onUnlockTableTheme(previewTableTheme)
                             Toast.makeText(
                                 context,
-                                "${previewTableTheme.displayName} unlocked for 24 hours!",
+                                "${previewTableTheme.displayName} unlocked for 1 hour!",
                                 Toast.LENGTH_SHORT,
                             ).show()
                         },
@@ -1556,16 +1688,17 @@ fun TableThemeModal(
                             val isUnlocked = !theme.isPremium || expMs > nowMs
                             val isSelected = selectedTableTheme == theme && isUnlocked
                             val isPreviewing = previewTableTheme == theme
-                            val hoursLeft = if (theme.isPremium && expMs > nowMs) {
-                                ((expMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
-                            } else {
-                                0
-                            }
+                            val minutesLeftValue = if (theme.isPremium) minutesLeft(expMs, nowMs) else 0
+                            val themeViews = themeAdViews[theme] ?: emptyList()
+                            val themeCanWatchAd = canWatchAd(themeViews, nowMs)
+                            val themeRetryMinutes = adRetryInMinutes(themeViews, nowMs)
+                            val themeLimitReached = theme.isPremium && !isUnlocked && !themeCanWatchAd
                             val statusSub = when {
                                 !theme.isPremium -> if (isSelected) "Active • Default" else if (isPreviewing) "Previewing • Default" else "Default"
-                                isUnlocked -> if (isSelected) "Active • ${hoursLeft}h left" else "Unlocked • ${hoursLeft}h"
+                                isUnlocked -> if (isSelected) "Active • ${minutesLeftValue}m left" else "Unlocked • ${minutesLeftValue}m left"
+                                themeLimitReached -> "Try again in ${themeRetryMinutes}m"
                                 isPreviewing && rewardedThemeEnabled -> "Previewing • Tap again for Ad"
-                                rewardedThemeEnabled -> "Tap to Preview • 🎬 24h"
+                                rewardedThemeEnabled -> "Tap to Preview • 🎬 1h"
                                 else -> "Tap to Preview • Locked"
                             }
                             Row(
@@ -1581,6 +1714,7 @@ fun TableThemeModal(
                                             else -> Color(0xFF051B11)
                                         }
                                     )
+                                    .alpha(if (themeLimitReached) 0.55f else 1f)
                                     .border(
                                         width = if (isPreviewing || isSelected) 1.5.dp else 1.dp,
                                         color = when {
@@ -1598,6 +1732,12 @@ fun TableThemeModal(
                                             }
                                         } else if (isUnlocked) {
                                             onSelectTableTheme(theme)
+                                        } else if (themeLimitReached) {
+                                            Toast.makeText(
+                                                context,
+                                                "Try again in ${themeRetryMinutes}m",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
                                         } else if (rewardedThemeEnabled) {
                                             AdManager.showRewardedAd(
                                                 activity = hostActivity,
@@ -1605,7 +1745,7 @@ fun TableThemeModal(
                                                     onUnlockTableTheme(theme)
                                                     Toast.makeText(
                                                         context,
-                                                        "${theme.displayName} unlocked for 24 hours!",
+                                                        "${theme.displayName} unlocked for 1 hour!",
                                                         Toast.LENGTH_SHORT,
                                                     ).show()
                                                 },
@@ -1649,18 +1789,16 @@ fun TableThemeModal(
     }
 }
 
-private fun tableThemeFeltColors(theme: TableTheme): List<Color> = when (theme) {
-    TableTheme.EMERALD -> listOf(DakColors.FeltCenter, DakColors.FeltMid, DakColors.FeltEdge)
-    TableTheme.ROYAL_BLUE -> listOf(Color(0xFF1D4ED8), Color(0xFF1E3A8A), Color(0xFF0F172A))
-    TableTheme.CLASSIC_MAROON -> listOf(Color(0xFF991B1B), Color(0xFF7F1D1D), Color(0xFF450A0A))
-    TableTheme.GOLDEN_VIP -> listOf(Color(0xFFB45309), Color(0xFF78350F), Color(0xFF3B1706))
-}
-
 private fun tableThemeAestheticNote(theme: TableTheme): String = when (theme) {
     TableTheme.EMERALD -> "Signature emerald tournament felt with warm gold pinstripe"
     TableTheme.ROYAL_BLUE -> "Deep sapphire casino felt with high-contrast gold stitching"
     TableTheme.CLASSIC_MAROON -> "Velvet crimson club felt with classic mahogany & gold trim"
     TableTheme.GOLDEN_VIP -> "Imperial amber-gold felt with luminous VIP gold accents"
+    TableTheme.ROYAL_CRIMSON_VELVET -> "Deep ruby-red velvet felt with a brushed 24K gold rail"
+    TableTheme.MIDNIGHT_SAPPHIRE_VIP -> "Rich royal navy felt with platinum-silver & gold rail"
+    TableTheme.OBSIDIAN_GOLD -> "Matte charcoal-black felt with a glowing champagne-gold rail"
+    TableTheme.IMPERIAL_AMETHYST -> "Deep royal purple felt with an elegant rose-gold rail"
+    TableTheme.EMERALD_GRANDMASTER -> "Vibrant tournament emerald with dark mahogany & brass rail"
 }
 
 @Composable
@@ -1669,9 +1807,8 @@ fun MiniTableThemeSwatch(
     modifier: Modifier = Modifier,
 ) {
     val feltColors = remember(theme) { tableThemeFeltColors(theme) }
-    val trimColor = remember(theme) {
-        if (theme == TableTheme.GOLDEN_VIP) DakColors.GoldBright else DakColors.GoldWarm
-    }
+    val railColors = remember(theme) { tableThemeRailColors(theme) }
+    val trimColor = remember(theme) { tableThemeTrimColor(theme) }
     Canvas(
         modifier = modifier
             .size(width = 24.dp, height = 18.dp)
@@ -1679,9 +1816,7 @@ fun MiniTableThemeSwatch(
     ) {
         val r = size.height * 0.48f
         drawRoundRect(
-            brush = Brush.verticalGradient(
-                listOf(DakColors.MahoganyMid, DakColors.MahoganyDark)
-            ),
+            brush = Brush.verticalGradient(railColors),
             cornerRadius = CornerRadius(r, r),
         )
         val pad = 2.dp.toPx()
@@ -1710,15 +1845,16 @@ private fun TableThemeLivePreviewCard(
     theme: TableTheme,
     isUnlocked: Boolean,
     isActive: Boolean,
-    hoursLeft: Int,
+    minutesLeftValue: Int,
     rewardedThemeEnabled: Boolean,
+    canWatchAd: Boolean = true,
+    retryMinutes: Int = 0,
     onApplyUnlocked: () -> Unit,
     onWatchAdToUnlock: () -> Unit,
 ) {
     val feltColors = remember(theme) { tableThemeFeltColors(theme) }
-    val trimColor = remember(theme) {
-        if (theme == TableTheme.GOLDEN_VIP) DakColors.GoldBright else DakColors.GoldWarm
-    }
+    val railColors = remember(theme) { tableThemeRailColors(theme) }
+    val trimColor = remember(theme) { tableThemeTrimColor(theme) }
     val ctaInteraction = remember { MutableInteractionSource() }
 
     Row(
@@ -1751,11 +1887,9 @@ private fun TableThemeLivePreviewCard(
                     size = size,
                     cornerRadius = CornerRadius(outerRadius, outerRadius),
                 )
-                // Sculpted mahogany wood rail
+                // Sculpted theme rail (gold / platinum / mahogany per theme)
                 drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        listOf(DakColors.MahoganyMid, DakColors.MahoganyOuter, DakColors.MahoganyDark)
-                    ),
+                    brush = Brush.verticalGradient(railColors),
                     cornerRadius = CornerRadius(outerRadius, outerRadius),
                 )
                 // Outer gold trim
@@ -1926,10 +2060,9 @@ private fun TableThemeLivePreviewCard(
                             .border(1.dp, DakColors.PositiveGreen.copy(alpha = 0.7f), RoundedCornerShape(8.dp)),
                     ) {
                         Text(
-                            text = if (theme.isPremium && hoursLeft > 0) {
-                                "✓ Active Theme • ${hoursLeft}h remaining"
-                            } else {
-                                "✓ Active Theme on Table"
+                            text = when {
+                                theme.isPremium && minutesLeftValue > 0 -> "✓ Active Theme • ${minutesLeftValue}m left"
+                                else -> "✓ Active Theme on Table"
                             },
                             color = Color(0xFF86EFAC),
                             fontSize = 9.5.sp,
@@ -1953,8 +2086,8 @@ private fun TableThemeLivePreviewCard(
                             ),
                     ) {
                         Text(
-                            text = if (theme.isPremium && hoursLeft > 0) {
-                                "Apply Theme (${hoursLeft}h left)"
+                            text = if (theme.isPremium && minutesLeftValue > 0) {
+                                "Apply Theme (${minutesLeftValue}m left)"
                             } else {
                                 "Apply Theme"
                             },
@@ -1964,7 +2097,7 @@ private fun TableThemeLivePreviewCard(
                         )
                     }
                 }
-                rewardedThemeEnabled -> {
+                rewardedThemeEnabled && canWatchAd -> {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -1985,8 +2118,26 @@ private fun TableThemeLivePreviewCard(
                             ),
                     ) {
                         Text(
-                            text = "🎬 Watch Ad to Unlock (24h)",
+                            text = "🎬 Watch Ad to Unlock (1h)",
                             color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    }
+                }
+                rewardedThemeEnabled -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF1A2E24))
+                            .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(8.dp)),
+                    ) {
+                        Text(
+                            text = "Try again in ${retryMinutes}m",
+                            color = Color(0xFF9FB8AA),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Black,
                         )

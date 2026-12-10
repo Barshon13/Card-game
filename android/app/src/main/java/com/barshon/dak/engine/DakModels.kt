@@ -1,6 +1,43 @@
 package com.barshon.dak.engine
 
 import androidx.compose.runtime.Immutable
+import kotlin.math.ceil
+
+/** A Rewarded Ad unlocks a premium theme/song for exactly 1 hour — nothing is permanent. */
+const val TIMED_UNLOCK_DURATION_MS = 3600_000L
+/** Rewarded-ad views are counted inside a rolling 1-hour window, per item. */
+const val TIMED_UNLOCK_AD_VIEW_WINDOW_MS = 3600_000L
+/** Max Rewarded Ad views per item inside the rolling 1-hour window. */
+const val MAX_TIMED_UNLOCK_AD_VIEWS_PER_HOUR = 2
+
+/** Minutes left until [expiryEpochMs], 0 when already expired. */
+fun minutesLeft(expiryEpochMs: Long, nowEpochMs: Long = System.currentTimeMillis()): Int {
+    if (expiryEpochMs <= nowEpochMs) return 0
+    return ((expiryEpochMs - nowEpochMs) / 60_000.0).let { ceil(it).toInt().coerceAtLeast(1) }
+}
+
+/** Views inside the rolling 1-hour window, oldest first. */
+fun adViewsInWindow(views: List<Long>, nowEpochMs: Long): List<Long> =
+    views.filter { it > nowEpochMs - TIMED_UNLOCK_AD_VIEW_WINDOW_MS }.sorted()
+
+/** True when another Rewarded Ad may be watched for this item right now (fewer than 2 views in the last hour). */
+fun canWatchAd(views: List<Long>, nowEpochMs: Long): Boolean =
+    adViewsInWindow(views, nowEpochMs).size < MAX_TIMED_UNLOCK_AD_VIEWS_PER_HOUR
+
+/** Minutes until the oldest ad view in the window expires (0 when an ad view is still allowed). */
+fun adRetryInMinutes(views: List<Long>, nowEpochMs: Long): Int {
+    val inWindow = adViewsInWindow(views, nowEpochMs)
+    if (inWindow.size < MAX_TIMED_UNLOCK_AD_VIEWS_PER_HOUR) return 0
+    val oldest = inWindow.first()
+    return ((oldest + TIMED_UNLOCK_AD_VIEW_WINDOW_MS - nowEpochMs) / 60_000.0)
+        .let { ceil(it).toInt().coerceAtLeast(1) }
+}
+
+/** Appends a Rewarded Ad view timestamp, keeping only views inside the rolling 1-hour window. */
+fun recordTimedUnlockAdView(existing: List<Long>?, nowEpochMs: Long): List<Long> {
+    val kept = (existing ?: emptyList()).filter { it > nowEpochMs - TIMED_UNLOCK_AD_VIEW_WINDOW_MS }
+    return (kept + nowEpochMs).sorted()
+}
 
 enum class Suit(
     val symbol: String,
@@ -123,6 +160,30 @@ enum class TableTheme(
     ROYAL_BLUE("Royal Blue", true),
     CLASSIC_MAROON("Classic Maroon", true),
     GOLDEN_VIP("Golden VIP", true),
+    ROYAL_CRIMSON_VELVET("Royal Crimson Velvet", true),
+    MIDNIGHT_SAPPHIRE_VIP("Midnight Sapphire VIP", true),
+    OBSIDIAN_GOLD("Obsidian & 24K Gold", true),
+    IMPERIAL_AMETHYST("Imperial Amethyst Lounge", true),
+    EMERALD_GRANDMASTER("Emerald Grandmaster", true),
+}
+
+/**
+ * Procedural background music tracks (100% synthesized, zero audio assets).
+ * [CLASSIC_LOUNGE] and [ZEN_GARDEN] are unlocked by default; the rest are
+ * premium and unlock for 1 hour per Rewarded Ad (max 2 ads per hour per song).
+ */
+enum class BackgroundSong(
+    val displayName: String,
+    val description: String,
+    val isPremium: Boolean,
+) {
+    CLASSIC_LOUNGE("Classic Lounge", "Warm ambient lounge chords — the classic Dak sound", false),
+    ZEN_GARDEN("Zen Garden", "Slow pentatonic pads for a calm table", false),
+    MIDNIGHT_JAZZ("Midnight Jazz Lounge", "Smoky jazz 7th chords with a soft walking bass", true),
+    ROYAL_CASINO_VELVET("Royal Casino Velvet", "Lush velvet chords with a golden shimmer", true),
+    GOLDEN_TABLA("Golden Tabla & Chill", "Warm drone with gentle tabla-style pulses", true),
+    DEEP_EMERALD("Deep Emerald Ambient", "Deep low drone with slowly evolving pads", true),
+    HIGH_STAKES_SYNTH("High Stakes Synth", "Driving synthwave pulse for big hands", true),
 }
 
 enum class AudioTheme(
@@ -471,7 +532,15 @@ data class DakUiState(
     val remoteHumanSeats: Set<SeatId> = emptySet(),
     val screenshotAlert: ScreenshotAlert? = null,
     val selectedTableTheme: TableTheme = TableTheme.EMERALD,
+    /** Premium theme unlocks are timed: theme -> expiry epoch ms (1 hour per Rewarded Ad). */
     val unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
+    /** Premium song unlocks are timed: song -> expiry epoch ms (1 hour per Rewarded Ad). */
+    val timedSongUnlocks: Map<BackgroundSong, Long> = emptyMap(),
+    /** Rewarded Ad view timestamps per theme, for the 2-ads-per-hour limit. */
+    val themeAdViews: Map<TableTheme, List<Long>> = emptyMap(),
+    /** Rewarded Ad view timestamps per song, for the 2-ads-per-hour limit. */
+    val songAdViews: Map<BackgroundSong, List<Long>> = emptyMap(),
+    val selectedBackgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE,
     val hasUsedOfflineRewardedUndo: Boolean = false,
     val canOfferOfflineRewardedUndo: Boolean = false,
     val privateRoom: PrivateRoomState = PrivateRoomState(),
@@ -480,6 +549,17 @@ data class DakUiState(
         if (!theme.isPremium) return true
         return (unlockedThemeExpiresAtEpochMs[theme] ?: 0L) > nowEpochMs
     }
+
+    fun isBackgroundSongUnlocked(song: BackgroundSong, nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        if (!song.isPremium) return true
+        return (timedSongUnlocks[song] ?: 0L) > nowEpochMs
+    }
+
+    fun canWatchAdForTheme(theme: TableTheme, nowEpochMs: Long = System.currentTimeMillis()): Boolean =
+        canWatchAd(themeAdViews[theme] ?: emptyList(), nowEpochMs)
+
+    fun canWatchAdForSong(song: BackgroundSong, nowEpochMs: Long = System.currentTimeMillis()): Boolean =
+        canWatchAd(songAdViews[song] ?: emptyList(), nowEpochMs)
 
     val activeTableTheme: TableTheme
         get() = if (isThemeUnlocked(selectedTableTheme)) selectedTableTheme else TableTheme.EMERALD

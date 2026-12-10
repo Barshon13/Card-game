@@ -79,10 +79,27 @@ object DakRulesAndAi {
     }
 
     /**
-     * Sorts human hand cleanly in alternating Black-Red-Black-Red suit order, high-to-low rank.
+     * Sorts the human hand in alternating Red/Black suit order, high-to-low rank.
+     * Default order: Spades -> Hearts -> Clubs -> Diamonds, so no two suits of
+     * the same colour ever sit side-by-side while an opposite-colour suit exists.
+     * Smart edge cases: both Red suits + only one Black suit -> the single Black
+     * suit separates the Reds (Hearts -> Black -> Diamonds); both Black suits +
+     * only one Red suit -> the Red suit sits in the middle (Spades -> Red -> Clubs).
+     * Within each suit group, cards run A, K, Q, J, 10 ... 2.
      */
-    fun sortHand(cards: List<Card>): List<Card> =
-        cards.sortedWith(compareBy<Card> { it.suit.sortOrder }.thenByDescending { it.rank })
+    fun sortHand(cards: List<Card>): List<Card> {
+        if (cards.isEmpty()) return cards
+        val bySuit = cards.groupBy { it.suit }
+        val present = bySuit.keys
+        val reds = listOf(Suit.HEARTS, Suit.DIAMONDS).filter { it in present }
+        val blacks = listOf(Suit.SPADES, Suit.CLUBS).filter { it in present }
+        val order: List<Suit> = when {
+            reds.size == 2 && blacks.size == 1 -> listOf(reds[0], blacks[0], reds[1])
+            blacks.size == 2 && reds.size == 1 -> listOf(Suit.SPADES, reds[0], Suit.CLUBS)
+            else -> listOf(Suit.SPADES, Suit.HEARTS, Suit.CLUBS, Suit.DIAMONDS).filter { it in present }
+        }
+        return order.flatMap { suit -> bySuit[suit].orEmpty().sortedByDescending { it.rank } }
+    }
 
     /**
      * Exact Dak right-hand order starting from the seat to the right of `anchor`.

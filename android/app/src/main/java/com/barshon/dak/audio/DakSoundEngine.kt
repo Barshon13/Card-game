@@ -9,6 +9,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import com.barshon.dak.engine.AudioTheme
+import com.barshon.dak.engine.BackgroundSong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +35,27 @@ class DakSoundEngine(private val context: Context) {
     @Volatile var audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO
     @Volatile var musicEnabled: Boolean = true
     @Volatile var musicVolume: Float = 0.40f
+    @Volatile var backgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE
+
+    /**
+     * Switches the background music track and restarts the loop with the new
+     * song. No-op when the requested song is already playing.
+     */
+    fun setBackgroundSong(song: BackgroundSong) {
+        if (backgroundSong == song) return
+        backgroundSong = song
+        synchronized(musicLock) {
+            musicTrack?.let { track ->
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
+            musicTrack = null
+            isMusicStarting = false
+        }
+        if (musicEnabled && isAppForegrounded) {
+            ensureMusicPlaying()
+        }
+    }
 
     private val musicLock = Any()
     private var musicTrack: AudioTrack? = null
@@ -104,7 +126,8 @@ class DakSoundEngine(private val context: Context) {
                 val sampleRate = 16000
                 val loopSeconds = 8
                 val totalSamples = sampleRate * loopSeconds
-                val pcm = synthesizeAmbientLoungeLoop(sampleRate, totalSamples)
+                val songToPlay = backgroundSong
+                val pcm = synthesizeSongLoop(songToPlay, sampleRate, totalSamples)
                 val track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -142,20 +165,105 @@ class DakSoundEngine(private val context: Context) {
         }
     }
 
-    private fun synthesizeAmbientLoungeLoop(sampleRate: Int, totalSamples: Int): ShortArray {
-        // 4 warm lounge chords (2s each): Cmaj7 -> Am7 -> Fmaj7 -> G6 with smooth crossfade
-        val chords = arrayOf(
-            doubleArrayOf(130.81, 196.00, 246.94, 329.63),
-            doubleArrayOf(110.00, 164.81, 220.00, 261.63),
-            doubleArrayOf(174.61, 220.00, 261.63, 329.63),
-            doubleArrayOf(196.00, 246.94, 293.66, 329.63),
+    /**
+     * One procedural song definition: 4 chords (2s each in the 8s loop), an
+     * optional walking-bass root per chord, and an optional soft percussive
+     * pulse grid (tabla-style membrane hits / synth arpeggio ticks).
+     * Everything is synthesized in Kotlin — zero audio assets, copyright-free.
+     */
+    private data class SongSpec(
+        val chords: Array<DoubleArray>,
+        val bass: DoubleArray? = null,
+        val pulseBeatsPerLoop: Int = 0,
+        val pulseFreq: Double = 180.0,
+        val gain: Double = 0.14,
+        val shimmer: Boolean = false,
+    )
+
+    private fun songSpec(song: BackgroundSong): SongSpec = when (song) {
+        BackgroundSong.CLASSIC_LOUNGE -> SongSpec(
+            chords = arrayOf(
+                doubleArrayOf(130.81, 196.00, 246.94, 329.63), // Cmaj7
+                doubleArrayOf(110.00, 164.81, 220.00, 261.63), // Am7
+                doubleArrayOf(174.61, 220.00, 261.63, 329.63), // Fmaj7
+                doubleArrayOf(196.00, 246.94, 293.66, 329.63), // G6
+            ),
+            gain = 0.14,
         )
+        BackgroundSong.ZEN_GARDEN -> SongSpec(
+            chords = arrayOf(
+                doubleArrayOf(146.83, 220.00, 293.66), // Dmaj pentatonic
+                doubleArrayOf(123.47, 185.00, 246.94), // Bm
+                doubleArrayOf(98.00, 146.83, 196.00), // Gmaj
+                doubleArrayOf(164.81, 246.94, 329.63), // Emaj
+            ),
+            gain = 0.12,
+        )
+        BackgroundSong.MIDNIGHT_JAZZ -> SongSpec(
+            chords = arrayOf(
+                doubleArrayOf(146.83, 174.61, 220.00, 261.63, 329.63), // Dm9
+                doubleArrayOf(196.00, 246.94, 293.66, 349.23), // G13
+                doubleArrayOf(130.81, 196.00, 246.94, 329.63, 392.00), // Cmaj9
+                doubleArrayOf(220.00, 277.18, 349.23, 415.30), // A7#5
+            ),
+            bass = doubleArrayOf(73.42, 98.00, 65.41, 110.00),
+            gain = 0.13,
+        )
+        BackgroundSong.ROYAL_CASINO_VELVET -> SongSpec(
+            chords = arrayOf(
+                doubleArrayOf(174.61, 220.00, 261.63, 329.63), // Fmaj7
+                doubleArrayOf(130.81, 196.00, 246.94, 329.63), // Cmaj7
+                doubleArrayOf(146.83, 174.61, 220.00, 261.63), // Dm7
+                doubleArrayOf(116.54, 174.61, 220.00, 261.63), // Bbmaj7
+            ),
+            gain = 0.13,
+            shimmer = true,
+        )
+        BackgroundSong.GOLDEN_TABLA -> SongSpec(
+            chords = arrayOf(
+                doubleArrayOf(130.81, 196.00, 261.63, 329.63), // C drone + pentatonic
+                doubleArrayOf(130.81, 196.00, 220.00, 293.66),
+                doubleArrayOf(130.81, 196.00, 246.94, 349.23),
+                doubleArrayOf(130.81, 196.00, 261.63, 392.00),
+            ),
+            pulseBeatsPerLoop = 16,
+            pulseFreq = 180.0,
+            gain = 0.12,
+        )
+        BackgroundSong.DEEP_EMERALD -> SongSpec(
+            chords = arrayOf(
+                doubleArrayOf(130.81, 155.56, 196.00), // Cm
+                doubleArrayOf(103.83, 130.81, 155.56), // Ab
+                doubleArrayOf(87.31, 103.83, 130.81), // Fm
+                doubleArrayOf(98.00, 123.47, 146.83), // G
+            ),
+            bass = doubleArrayOf(65.41, 51.91, 43.65, 49.00),
+            gain = 0.13,
+        )
+        BackgroundSong.HIGH_STAKES_SYNTH -> SongSpec(
+            chords = arrayOf(
+                doubleArrayOf(110.00, 164.81, 220.00, 261.63), // Am
+                doubleArrayOf(87.31, 130.81, 174.61, 220.00), // F
+                doubleArrayOf(130.81, 196.00, 261.63, 329.63), // C
+                doubleArrayOf(98.00, 146.83, 196.00, 246.94), // G
+            ),
+            bass = doubleArrayOf(55.00, 43.65, 65.41, 49.00),
+            pulseBeatsPerLoop = 16,
+            pulseFreq = 440.0,
+            gain = 0.12,
+        )
+    }
+
+    private fun synthesizeSongLoop(song: BackgroundSong, sampleRate: Int, totalSamples: Int): ShortArray {
+        val spec = songSpec(song)
+        val chords = spec.chords
         val chordSamples = totalSamples / chords.size
+        val beatSamples = if (spec.pulseBeatsPerLoop > 0) totalSamples / spec.pulseBeatsPerLoop else 0
         return ShortArray(totalSamples) { i ->
             val t = i.toDouble() / sampleRate
             val chordIdx = (i / chordSamples).coerceIn(0, chords.lastIndex)
             val localPos = (i % chordSamples).toDouble() / chordSamples
-            // Smooth sine-bell envelope per chord for gentle breathing lounge ambience
+            // Smooth sine-bell envelope per chord for gentle breathing ambience
             val chordEnv = 0.55 + 0.45 * sin(PI * localPos).coerceAtLeast(0.0)
             // Soft pulse shimmer synchronized to integer loop cycles so loop seam is seamless
             val lfo = 0.85 + 0.15 * sin(2.0 * PI * 0.5 * t)
@@ -163,10 +271,31 @@ class DakSoundEngine(private val context: Context) {
             val freqs = chords[chordIdx]
             for (f in freqs) {
                 sum += sin(2.0 * PI * f * t) * 0.78 + sin(2.0 * PI * (f * 2.0) * t) * 0.14
+                if (spec.shimmer) {
+                    sum += sin(2.0 * PI * (f * 1.005) * t) * 0.10
+                }
             }
-            val normalized = (sum / freqs.size) * chordEnv * lfo
-            // Keep base gain gentle (0.14) so music stays relaxing beneath card SFX
-            (normalized * 0.14 * Short.MAX_VALUE).toInt()
+            var normalized = (sum / freqs.size) * chordEnv * lfo
+            // Walking bass root under each chord
+            spec.bass?.let { bassNotes ->
+                val bassFreq = bassNotes[chordIdx]
+                normalized += sin(2.0 * PI * bassFreq * t) * 0.30 * chordEnv
+            }
+            // Soft percussive pulse grid (tabla membrane / synth tick), aligned to
+            // the loop so the seam stays seamless; strong beat every 4th tick.
+            if (beatSamples > 0) {
+                val beatIdx = i / beatSamples
+                val tBeat = (i % beatSamples).toDouble() / sampleRate
+                val beatGain = if (beatIdx % 4 == 0) 1.0 else 0.55
+                normalized += sin(2.0 * PI * spec.pulseFreq * t) *
+                    exp(-tBeat * 45.0) * 0.55 * beatGain
+                if (beatIdx % 2 == 1) {
+                    normalized += sin(2.0 * PI * (spec.pulseFreq * 1.78) * t) *
+                        exp(-tBeat * 60.0) * 0.22
+                }
+            }
+            // Keep base gain gentle so music stays relaxing beneath card SFX
+            (normalized * spec.gain * Short.MAX_VALUE).toInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                 .toShort()
         }

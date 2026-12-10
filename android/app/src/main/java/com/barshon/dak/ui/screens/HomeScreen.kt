@@ -78,6 +78,7 @@ import com.barshon.dak.engine.DailyChallengeState
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.Suit
 import com.barshon.dak.engine.TableTheme
+import com.barshon.dak.engine.minutesLeft
 import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.ui.components.AdMobBannerBar
@@ -89,7 +90,6 @@ import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
 import com.barshon.dak.ui.theme.LocalDakStrings
 import com.barshon.dak.ui.theme.dakPressScale
-import kotlin.math.ceil
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -243,8 +243,8 @@ fun HomeScreen(
             val titleFontSize = if (isCompactHeight || showHomeAd) 30.sp else 38.sp
             val nowMs = System.currentTimeMillis()
             val activeThemeExpMs = unlockedThemeExpiresAtEpochMs[activeTableTheme] ?: 0L
-            val activeThemeHoursLeft = if (activeTableTheme.isPremium && activeThemeExpMs > nowMs) {
-                ((activeThemeExpMs - nowMs) / (3600_000.0)).let { ceil(it).toInt().coerceAtLeast(1) }
+            val activeThemeMinutesLeft = if (activeTableTheme.isPremium) {
+                minutesLeft(activeThemeExpMs, nowMs)
             } else {
                 0
             }
@@ -564,7 +564,7 @@ fun HomeScreen(
                     ) {
                         TableThemeQuickCard(
                             activeTheme = activeTableTheme,
-                            activeVipHoursLeft = activeThemeHoursLeft,
+                            activeVipMinutesLeft = activeThemeMinutesLeft,
                             cardWidth = themeCardWidth,
                             cardHeight = cardHeight,
                             onClick = onOpenTableThemes,
@@ -710,7 +710,7 @@ private fun ModeSelectCard(
 @Composable
 private fun TableThemeQuickCard(
     activeTheme: TableTheme,
-    activeVipHoursLeft: Int,
+    activeVipMinutesLeft: Int,
     cardWidth: Dp,
     cardHeight: Dp,
     onClick: () -> Unit,
@@ -718,8 +718,11 @@ private fun TableThemeQuickCard(
     val interactionSource = remember { MutableInteractionSource() }
     val strings = LocalDakStrings.current
     val compactCard = cardHeight < 112.dp
-    val isVipActive = activeTheme.isPremium && activeVipHoursLeft > 0
-    val badgeLabel = if (isVipActive) "VIP • ${activeVipHoursLeft}h" else "VIP 🎬"
+    val isVipActive = activeTheme.isPremium && activeVipMinutesLeft > 0
+    val badgeLabel = when {
+        isVipActive -> "VIP • ${activeVipMinutesLeft}m"
+        else -> "VIP 🎬"
+    }
 
     Box(
         modifier = Modifier
@@ -751,7 +754,7 @@ private fun TableThemeQuickCard(
             )
             .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
-        // Subtle VIP / 24h Timer Pill at top-right
+        // Subtle VIP / 1h Timer Pill at top-right
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)

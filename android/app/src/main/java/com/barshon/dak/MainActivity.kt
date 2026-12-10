@@ -525,16 +525,22 @@ fun DakGameRoot(
                     teamYName = state.teamNames[TeamId.Y] ?: "Team Y",
                     selectedTableTheme = state.activeTableTheme,
                     unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
+                    themeAdViews = state.themeAdViews,
+                    selectedBackgroundSong = state.selectedBackgroundSong,
+                    timedSongUnlocks = state.timedSongUnlocks,
+                    songAdViews = state.songAdViews,
                     rewardedThemeEnabled = remoteAd.rewardedThemeEnabled,
                     onSelectLanguage = { lang -> viewModel.updateAppLanguage(lang) },
                     onMusicSettingsChange = { enabled, vol -> viewModel.updateMusicSettings(enabled, vol) },
                     onSelectAudioTheme = { theme -> viewModel.updateAudioTheme(theme) },
+                    onSelectBackgroundSong = { song -> viewModel.selectBackgroundSong(song) },
+                    onUnlockBackgroundSong = { song -> viewModel.unlockBackgroundSongForOneHour(song) },
                     onOpenTableThemes = {
                         settingsOpen = false
                         tableThemesOpen = true
                     },
                     onSelectTableTheme = { theme -> viewModel.selectTableTheme(theme) },
-                    onUnlockTableTheme = { theme -> viewModel.unlockTableThemeFor24Hours(theme) },
+                    onUnlockTableTheme = { theme -> viewModel.unlockTableThemeForOneHour(theme) },
                     onAudioToggle = { sound, vib ->
                         viewModel.updateAudioSettings(sound, vib)
                     },
@@ -550,9 +556,10 @@ fun DakGameRoot(
                 TableThemeModal(
                     selectedTableTheme = state.activeTableTheme,
                     unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
+                    themeAdViews = state.themeAdViews,
                     rewardedThemeEnabled = remoteAd.rewardedThemeEnabled,
                     onSelectTableTheme = { theme -> viewModel.selectTableTheme(theme) },
-                    onUnlockTableTheme = { theme -> viewModel.unlockTableThemeFor24Hours(theme) },
+                    onUnlockTableTheme = { theme -> viewModel.unlockTableThemeForOneHour(theme) },
                     onDismiss = { tableThemesOpen = false },
                 )
             }

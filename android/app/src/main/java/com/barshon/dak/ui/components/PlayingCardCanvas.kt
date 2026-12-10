@@ -152,7 +152,7 @@ fun PlayingCardCanvas(
     onClick: (() -> Unit)? = null,
 ) {
     val showBack = faceDown || card == null
-    val shape = RoundedCornerShape(if (compact) 7.dp else 9.dp)
+    val shape = RoundedCornerShape(if (compact) 7.dp else 10.dp)
     val clickMod = if (onClick != null) {
         Modifier.clickable(
             interactionSource = remember { MutableInteractionSource() },
@@ -195,10 +195,12 @@ fun PlayingCardCanvas(
 
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val r = size.width * 0.12f
+                // Crisp 10.dp outer corners (7.dp compact) — matches the Box clip shape
+                val cornerR = if (compact) 7.dp.toPx() else 10.dp.toPx()
                 // 100% Opaque Ivory Stock
                 drawRoundRect(
                     color = cardBgColor,
-                    cornerRadius = CornerRadius(r, r),
+                    cornerRadius = CornerRadius(cornerR, cornerR),
                 )
 
                 // Subtle top-to-bottom linen gloss
@@ -211,7 +213,7 @@ fun PlayingCardCanvas(
                                 Color(0xFFEDE6D6).copy(alpha = 0.35f),
                             )
                         ),
-                        cornerRadius = CornerRadius(r, r),
+                        cornerRadius = CornerRadius(cornerR, cornerR),
                     )
                 }
 
