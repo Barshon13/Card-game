@@ -80,6 +80,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -128,6 +129,7 @@ import com.barshon.dak.ui.theme.tableThemeTrimColor
 import com.barshon.dak.ui.theme.dakPressScale
 import kotlin.math.abs
 import kotlin.math.sin
+import kotlin.random.Random
 
 @Composable
 fun GameTableScreen(
@@ -1035,6 +1037,8 @@ private fun EmeraldFeltTableCanvas(
     tableTheme: TableTheme = TableTheme.EMERALD,
     modifier: Modifier = Modifier,
 ) {
+    // Four-stop felt per theme (see tableThemeFeltColors): the extra deep edge
+    // stop feeds the vignette so the felt reads worn at the rim, not flat.
     val feltColors = remember(tableTheme) { tableThemeFeltColors(tableTheme) }
     val railColors = remember(tableTheme) { tableThemeRailColors(tableTheme) }
     val trimColor = remember(tableTheme) { tableThemeTrimColor(tableTheme) }
@@ -1050,6 +1054,17 @@ private fun EmeraldFeltTableCanvas(
         // Sculpted theme rail (mahogany / gold / platinum / rose-gold per theme)
         drawRoundRect(
             brush = Brush.verticalGradient(railColors),
+            cornerRadius = CornerRadius(outerRadius, outerRadius),
+        )
+        // Warm side light playing across the rail so the wood is not one flat slab
+        drawRoundRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    Color(0xFFFFE9B0).copy(alpha = 0.07f),
+                    Color.Transparent,
+                )
+            ),
             cornerRadius = CornerRadius(outerRadius, outerRadius),
         )
         // Subtle top specular wood highlight
@@ -1085,14 +1100,47 @@ private fun EmeraldFeltTableCanvas(
             size = innerSize,
             cornerRadius = CornerRadius(innerRadius, innerRadius),
         )
-        // Thin inner golden pinstripe border
+        // Hand-worn vignette: light pools slightly above centre and the rims
+        // fall off darker, so the felt never reads as a flat perfect radial.
+        drawRoundRect(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    Color.Black.copy(alpha = 0.10f),
+                    Color.Black.copy(alpha = 0.30f),
+                ),
+                center = Offset(size.width / 2f, size.height * 0.44f),
+                radius = size.width * 0.62f,
+            ),
+            topLeft = Offset(rimPad, rimPad),
+            size = innerSize,
+            cornerRadius = CornerRadius(innerRadius, innerRadius),
+        )
+        // Felt grain: a fixed seeded speckle so the surface has cloth texture.
+        // The seeded Random is recreated on every draw, so the dots never flicker.
+        val grain = Random(20261209)
+        val grainCount = 90
+        repeat(grainCount) { i ->
+            val gx = rimPad + grain.nextFloat() * innerSize.width
+            val gy = rimPad + grain.nextFloat() * innerSize.height
+            val gDot = 1.6f + grain.nextFloat() * 1.6f
+            drawCircle(
+                color = if (i % 2 == 0) Color.White.copy(alpha = 0.022f) else Color.Black.copy(alpha = 0.030f),
+                radius = gDot,
+                center = Offset(gx, gy),
+            )
+        }
+        // Hand-stitched dashed seam instead of a machine-perfect solid pinstripe
         val stitchPad = rimPad + 5.dp.toPx()
         drawRoundRect(
-            color = trimColor.copy(alpha = 0.38f),
+            color = trimColor.copy(alpha = 0.50f),
             topLeft = Offset(stitchPad, stitchPad),
             size = Size(size.width - stitchPad * 2, size.height - stitchPad * 2),
             cornerRadius = CornerRadius(innerRadius - 3.dp.toPx(), innerRadius - 3.dp.toPx()),
-            style = Stroke(width = 1.dp.toPx()),
+            style = Stroke(
+                width = 1.2.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 6f), 0f),
+            ),
         )
         // Corner filigree accents for premium themes — small gold L-flourishes
         // with a dot at each corner, marking the VIP felt without touching play.

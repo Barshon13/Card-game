@@ -189,7 +189,7 @@ fun PlayingCardCanvas(
             val borderColor = when {
                 highlightGold -> DakColors.GoldBright
                 dimmed -> Color(0xFF5D6A75)
-                else -> Color(0xFFC9BFA9)
+                else -> Color(0xFFB7A67F)
             }
             val showBottomRightIndex = width >= 38.dp
 
@@ -203,17 +203,28 @@ fun PlayingCardCanvas(
                     cornerRadius = CornerRadius(cornerR, cornerR),
                 )
 
-                // Subtle top-to-bottom linen gloss
+                // Soft diagonal linen sheen (light falls from the top-left, like
+                // a real card under a lamp) instead of a perfect vertical gloss
                 if (!dimmed) {
                     drawRoundRect(
-                        brush = Brush.verticalGradient(
+                        brush = Brush.linearGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = 0.65f),
+                                Color.White.copy(alpha = 0.50f),
                                 Color.Transparent,
-                                Color(0xFFEDE6D6).copy(alpha = 0.35f),
-                            )
+                                Color(0xFFEFE6D2).copy(alpha = 0.30f),
+                            ),
+                            start = Offset(0f, 0f),
+                            end = Offset(size.width * 0.35f, size.height),
                         ),
                         cornerRadius = CornerRadius(cornerR, cornerR),
+                    )
+                    // Warm paper-core hairline just inside the edge
+                    drawRoundRect(
+                        color = Color(0xFFE9DFC6).copy(alpha = 0.80f),
+                        topLeft = Offset(2.5f, 2.5f),
+                        size = Size(size.width - 5f, size.height - 5f),
+                        cornerRadius = CornerRadius((r - 2.5f).coerceAtLeast(0f), (r - 2.5f).coerceAtLeast(0f)),
+                        style = Stroke(width = 0.8f),
                     )
                 }
 
@@ -238,7 +249,7 @@ fun PlayingCardCanvas(
                             center = center,
                             style = Stroke(width = size.width * 0.010f),
                         )
-                        drawSuitPath(
+                        drawSuitPathInk(
                             suit = resolvedCard.suit,
                             center = center,
                             radius = size.width * 0.20f,
@@ -283,7 +294,7 @@ fun PlayingCardCanvas(
                                 accent = suitColor,
                             )
                         }
-                        drawSuitPath(
+                        drawSuitPathInk(
                             suit = resolvedCard.suit,
                             center = Offset(center.x, center.y + frameH * 0.21f),
                             radius = size.width * 0.13f,
@@ -304,7 +315,7 @@ fun PlayingCardCanvas(
                                 val pipCenter = Offset(size.width * pip.x, size.height * pip.y)
                                 if (pip.inverted) {
                                     rotate(degrees = 180f, pivot = pipCenter) {
-                                        drawSuitPath(
+                                        drawSuitPathInk(
                                             suit = resolvedCard.suit,
                                             center = pipCenter,
                                             radius = pipRadius,
@@ -312,7 +323,7 @@ fun PlayingCardCanvas(
                                         )
                                     }
                                 } else {
-                                    drawSuitPath(
+                                    drawSuitPathInk(
                                         suit = resolvedCard.suit,
                                         center = pipCenter,
                                         radius = pipRadius,
@@ -457,7 +468,6 @@ private fun CardBackCanvas(blueLocked: Boolean, highlightGold: Boolean) {
         val latTop = latticePad
         val latRight = size.width - latticePad
         val latBottom = size.height - latticePad
-        val latticeColor = DakColors.GoldWarm.copy(alpha = 0.22f)
         val strokePx = size.width * 0.012f
         val cols = 4
         val rows = 6
@@ -476,7 +486,10 @@ private fun CardBackCanvas(blueLocked: Boolean, highlightGold: Boolean) {
                     lineTo(x0, my)
                     close()
                 }
-                drawPath(diamondCell, color = latticeColor, style = Stroke(width = strokePx))
+                // Alternate the lattice alpha cell by cell so the back stops
+                // looking like a machine-stamped grid
+                val cellColor = DakColors.GoldWarm.copy(alpha = if ((c + row) % 2 == 0) 0.22f else 0.12f)
+                drawPath(diamondCell, color = cellColor, style = Stroke(width = strokePx))
             }
         }
 
@@ -701,6 +714,12 @@ private fun DrawScope.drawJackShieldEmblem(
     drawPath(path = shield, color = accent.copy(alpha = 0.18f))
     drawPath(path = shield, color = gold, style = Stroke(width = width * 0.12f))
     drawCircle(color = gold, radius = width * 0.14f, center = Offset(center.x, center.y - halfH * 0.16f))
+}
+
+private fun DrawScope.drawSuitPathInk(suit: Suit, center: Offset, radius: Float, color: Color) {
+    // Faint printed-ink offset under the pip so faces stop looking flat
+    drawSuitPath(suit, center + Offset(0f, radius * 0.07f), radius, Color.Black.copy(alpha = 0.10f))
+    drawSuitPath(suit, center, radius, color)
 }
 
 internal fun DrawScope.drawSuitPath(suit: Suit, center: Offset, radius: Float, color: Color) {

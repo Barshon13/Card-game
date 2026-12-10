@@ -63,9 +63,11 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -221,6 +223,18 @@ fun HomeScreen(
                     ),
                     center = Offset(size.width / 2f, size.height * 0.45f),
                     radius = size.width * 0.65f,
+                )
+            )
+            // Second, off-centre warm lamp glow so the background is not one
+            // perfectly centred radial
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        DakColors.GoldWarm.copy(alpha = 0.14f),
+                        Color.Transparent,
+                    ),
+                    center = Offset(size.width * 0.80f, size.height * 0.10f),
+                    radius = size.width * 0.42f,
                 )
             )
         }
@@ -465,13 +479,17 @@ fun HomeScreen(
                         .height(16.dp),
                 ) {
                     val suits = listOf(Suit.SPADES, Suit.HEARTS, Suit.CLUBS, Suit.DIAMONDS)
+                    // Hand-set crest pips: slightly uneven sizes and heights so
+                    // the row stops looking stamped out by a machine
+                    val crestRadii = listOf(6f, 7f, 5.5f, 6f)
+                    val crestLift = listOf(0f, -1f, 0.5f, 0f)
                     val step = size.width / 4f
                     suits.forEachIndexed { i, suit ->
                         val tint = if (suit.isRed) DakColors.GoldSoft else DakColors.GoldWarm
                         drawSuitPath(
                             suit = suit,
-                            center = Offset(step * i + step / 2f, size.height / 2f),
-                            radius = 6.dp.toPx(),
+                            center = Offset(step * i + step / 2f, size.height / 2f + crestLift[i].dp.toPx()),
+                            radius = crestRadii[i].dp.toPx(),
                             color = tint,
                         )
                     }
@@ -483,7 +501,14 @@ fun HomeScreen(
                     fontFamily = FontFamily.SansSerif,
                     fontSize = titleFontSize,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 8.sp,
+                    letterSpacing = 4.sp,
+                    style = TextStyle(
+                        shadow = Shadow(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            offset = Offset(0f, 2f),
+                            blurRadius = 8f,
+                        ),
+                    ),
                     maxLines = 1,
                 )
                 Spacer(modifier = Modifier.height(if (showHomeAd || isCompactHeight) 10.dp else 14.dp))
@@ -509,16 +534,16 @@ fun HomeScreen(
                             cardWidth = cardWidth,
                             cardHeight = cardHeight,
                             accentBrush = Brush.verticalGradient(
-                                listOf(Color(0xFF1E3A8A), Color(0xFF0E1E4F))
+                                listOf(Color(0xFF27468C), Color(0xFF0D1C46))
                             ),
                             sheenBrush = Brush.linearGradient(
                                 listOf(
-                                    Color(0xFF93C5FD).copy(alpha = 0.85f),
-                                    Color(0xFF3B82F6).copy(alpha = 0.45f),
-                                    Color(0xFF93C5FD).copy(alpha = 0.75f),
+                                    Color(0xFFA9C6EA).copy(alpha = 0.85f),
+                                    Color(0xFF4A7DD4).copy(alpha = 0.45f),
+                                    Color(0xFFA9C6EA).copy(alpha = 0.75f),
                                 )
                             ),
-                            iconRingColor = Color(0xFF93C5FD),
+                            iconRingColor = Color(0xFFA9C6EA),
                             onClick = onSelectPrivate,
                         )
                     }
@@ -539,7 +564,7 @@ fun HomeScreen(
                             cardWidth = cardWidth,
                             cardHeight = cardHeight,
                             accentBrush = Brush.verticalGradient(
-                                listOf(Color(0xFF146B43), Color(0xFF07311D))
+                                listOf(Color(0xFF1C6E48), Color(0xFF0A3524))
                             ),
                             sheenBrush = Brush.linearGradient(
                                 listOf(
@@ -733,7 +758,7 @@ private fun TableThemeQuickCard(
             .clip(RoundedCornerShape(22.dp))
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF4B2809), Color(0xFF231104))
+                    listOf(Color(0xFF4A2A0C), Color(0xFF221004))
                 )
             )
             .border(
