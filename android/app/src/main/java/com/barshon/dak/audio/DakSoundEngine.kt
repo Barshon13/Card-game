@@ -35,15 +35,15 @@ class DakSoundEngine(private val context: Context) {
     @Volatile var audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO
     @Volatile var musicEnabled: Boolean = true
     @Volatile var musicVolume: Float = 0.40f
-    @Volatile var backgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE
+    @Volatile private var currentBackgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE
 
     /**
      * Switches the background music track and restarts the loop with the new
      * song. No-op when the requested song is already playing.
      */
     fun setBackgroundSong(song: BackgroundSong) {
-        if (backgroundSong == song) return
-        backgroundSong = song
+        if (currentBackgroundSong == song) return
+        currentBackgroundSong = song
         synchronized(musicLock) {
             musicTrack?.let { track ->
                 runCatching { track.stop() }
@@ -126,7 +126,7 @@ class DakSoundEngine(private val context: Context) {
                 val sampleRate = 16000
                 val loopSeconds = 8
                 val totalSamples = sampleRate * loopSeconds
-                val songToPlay = backgroundSong
+                val songToPlay = currentBackgroundSong
                 val pcm = synthesizeSongLoop(songToPlay, sampleRate, totalSamples)
                 val track = AudioTrack.Builder()
                     .setAudioAttributes(
