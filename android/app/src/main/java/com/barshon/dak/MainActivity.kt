@@ -50,6 +50,7 @@ import com.barshon.dak.engine.MatchMode
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.AdMobManager
+import com.barshon.dak.network.AppCheckProvider
 import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteAdsManager
@@ -78,6 +79,7 @@ import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTheme
 import com.barshon.dak.ui.theme.LocalDakStrings
 import com.barshon.dak.ui.theme.dakStringsFor
+import com.google.firebase.appcheck.FirebaseAppCheck
 
 class MainActivity : ComponentActivity() {
 
@@ -91,6 +93,17 @@ class MainActivity : ComponentActivity() {
         // (ViewModel init, Firebase, ads, prefs) lands on the in-app error
         // screen with a copyable log instead of the Android system dialog.
         runCatching { CrashReportActivity.install(this) }
+
+        // App Check must be installed before any other Firebase use so the
+        // first database/auth requests already carry an attestation token.
+        // Guarded like every other startup call: if Firebase is not
+        // initialized (e.g. no google-services.json), this must not crash
+        // the launch. Enforcement stays off in the console until this
+        // build has rolled out via Play.
+        runCatching {
+            FirebaseAppCheck.getInstance()
+                .installAppCheckProviderFactory(AppCheckProvider.factory())
+        }.onFailure { Log.w("DakMain", "App Check install failed: ${it.message}") }
 
         // ViewModel creation is intentionally NOT swallowed: if it throws, the
         // crash handler above shows the diagnostic screen with the exact trace.
