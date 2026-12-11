@@ -47,13 +47,14 @@ class DakPureEngineTest {
 
     private fun hcp(hand: List<Card>): Int =
         hand.sumOf { card ->
-            when (card.rank) {
+            val points: Int = when (card.rank) {
                 14 -> 4
                 13 -> 3
                 12 -> 2
                 11 -> 1
                 else -> 0
             }
+            points
         }
 
     private fun botBid(

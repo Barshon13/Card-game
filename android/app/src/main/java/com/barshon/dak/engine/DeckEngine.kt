@@ -50,13 +50,14 @@ object DeckEngine {
 
     /** High-card points: A=4, K=3, Q=2, J=1. */
     fun highCardPoints(hand: List<Card>): Int = hand.sumOf { card ->
-        when (card.rank) {
+        val points: Int = when (card.rank) {
             14 -> 4
             13 -> 3
             12 -> 2
             11 -> 1
             else -> 0
         }
+        points
     }
 
     /** Honor / point card for the Stage-1 deal: A, K, Q, J or 10. */
