@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.Density
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
@@ -93,8 +95,6 @@ class MainActivity : ComponentActivity() {
         // ViewModel creation is intentionally NOT swallowed: if it throws, the
         // crash handler above shows the diagnostic screen with the exact trace.
         gameViewModel = ViewModelProvider(this)[DakGameViewModel::class.java]
-        runCatching { ConsentManager.gatherConsent(this) }
-            .onFailure { Log.w("DakMain", "gatherConsent failed: ${it.message}") }
         runCatching { DakMessagingService.subscribeToAllPlayersTopic(this) }
             .onFailure { Log.w("DakMain", "FCM subscribe failed: ${it.message}") }
         runCatching { DakMessagingService.handleNotificationTapIntentIfPresent(this, intent) }
@@ -105,7 +105,8 @@ class MainActivity : ComponentActivity() {
         // 1. Respect Large Screens & Multi-Window Resizability (only prefer landscape on compact single-window phones)
         runCatching { syncPreferredOrientationForWindow() }
             .onFailure { Log.w("DakMain", "syncPreferredOrientation failed: ${it.message}") }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        runCatching { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            .onFailure { Log.w("DakMain", "keep-screen-on flag failed: ${it.message}") }
 
         // 2. True Fullscreen Edge-to-Edge (No system bar clipping)
         runCatching { applyImmersiveFullscreen() }
@@ -128,6 +129,21 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+        // UMP may show a form from an async callback. Starting it before
+        // setContent/resume can crash on some OEM ROMs when the SDK touches
+        // the activity decor view (getChildAt NPE), outside our runCatching.
+        // Wait for the first resume, exactly once for this activity instance;
+        // cached consent still initializes ads immediately at that point.
+        lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onResume(owner: LifecycleOwner) {
+                owner.lifecycle.removeObserver(this)
+                if (!isFinishing && !isDestroyed) {
+                    runCatching { ConsentManager.gatherConsent(this@MainActivity) }
+                        .onFailure { Log.w("DakMain", "gatherConsent failed: ${it.message}") }
+                }
+            }
+        })
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
