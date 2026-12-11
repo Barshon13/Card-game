@@ -4972,19 +4972,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     roundCardMemory.recordPlay(play.seat, play.card, restoredState.leadSuit)
                 }
                 pausedTurnRemainingMs = 20_000L
+                // decodeFullOfflineMatch repairs/validates the save
+                // (P0-6): a resumable state is always BIDDING, HIDE_TRUMP,
+                // TRICK_PLAY or ROUND_SUMMARY with a consistent turn.
+                // Dealing phases never reach here, so a seen deal can no
+                // longer be re-rolled by killing the app mid-deal (P1-13).
                 when (restoredState.phase) {
                     GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY -> activateTurnTimerAndAi()
-                    GamePhase.DEALING_WAVE_1, GamePhase.DEALING_WAVE_2, GamePhase.DEALING_WAVE_3 -> {
-                        startRound(
-                            roundNumber = restoredState.roundNumber,
-                            dealerSeat = restoredState.dealerSeat,
-                            mode = MatchMode.OFFLINE,
-                            names = restoredState.playerNames,
-                            teams = restoredState.teamNames,
-                            keepHistory = true,
-                        )
-                    }
-                    else -> Unit
+                    else -> Unit // ROUND_SUMMARY: Next Round button drives on
                 }
             }
         }
@@ -5026,7 +5021,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val curr = _uiState.value.copy(isPaused = false, offlinePauseMenuOpen = false)
         val deckSnap = deckQueue.toList()
         cancelActiveJobs()
-        if (curr.matchMode == MatchMode.OFFLINE && curr.phase != GamePhase.TITLE) {
+        // Mid-animation (trick sweep / trump flip / deal waves) the last
+        // stable autosave already on disk is the resumable state; writing
+        // the transient snapshot over it is what soft-locked resume (P0-6).
+        if (curr.matchMode == MatchMode.OFFLINE && curr.phase != GamePhase.TITLE &&
+            !DakSyncCodec.isTransientOfflineSaveState(curr)
+        ) {
             // A finished match must never be saved: if it is already won, the
             // snapshot is stale the moment it is written — clear it instead.
             val target = curr.matchTargetScore.coerceIn(15, 500)
@@ -5076,6 +5076,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun autoSaveOfflineMatchAsync() {
         val curr = _uiState.value
         if (curr.matchMode != MatchMode.OFFLINE || curr.phase == GamePhase.TITLE || curr.phase == GamePhase.MATCH_OVER) return
+        // P0-6: onPause/onStop can fire mid-animation (call, background).
+        // Never persist a transient state over the last stable snapshot —
+        // resume then replays from a consistent turn instead of soft-locking
+        // with 4 cards on the table / a missing trump card / a dead phase.
+        // (Decode-side repair also heals any transient save that does land.)
+        if (DakSyncCodec.isTransientOfflineSaveState(curr)) return
         val deckSnap = deckQueue.toList()
         viewModelScope.launch(bgCodecDispatcher) {
             val json = DakSyncCodec.encodeFullOfflineMatch(curr, deckSnap)
@@ -5528,6 +5534,31 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             lastAppliedMoveSeq = 0L
             // Broadcast compact < 60B EngineAction.StartRound ("SR") packet BEFORE local deal animation
             emitEngineActionMove(startAction)
+        }
+
+        if (mode == MatchMode.OFFLINE) {
+            // Stable snapshot of the full deal before wave 1 is shown.
+            // Autosave skips DEALING_WAVE_1, so this snapshot survives a
+            // kill/background during the deal animation and resume returns
+            // the exact same hands — no re-roll for a better deal (P1-13).
+            val firstBidderSeat = SeatId.fromIndex(roundStartedEvent.firstBidderSeat)
+            val snapshotHands = SeatId.entries.associateWith { seat ->
+                val hand = wave1Map[seat].orEmpty()
+                if (seat == resolvedLocalSeat) DakRulesAndAi.sortHand(hand) else hand
+            }
+            val snapshot = _uiState.value.copy(
+                phase = GamePhase.BIDDING,
+                hands = snapshotHands,
+                remainingDeckCount = deckQueue.size,
+                currentBidderIndex = 0,
+                currentBidderSeat = firstBidderSeat,
+                activeTurnSeat = firstBidderSeat,
+                dealFlights = emptyList(),
+            )
+            val deckSnap = deckQueue.toList()
+            viewModelScope.launch(bgCodecDispatcher) {
+                prefsRepo.saveOfflineMatchJson(DakSyncCodec.encodeFullOfflineMatch(snapshot, deckSnap))
+            }
         }
 
         // Phase 1: Animate dealing 5 cards per player starting to the right of Dealer

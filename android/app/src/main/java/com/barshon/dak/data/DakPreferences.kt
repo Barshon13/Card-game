@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -25,6 +27,7 @@ import com.barshon.dak.engine.TIMED_UNLOCK_DURATION_MS
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.engine.recordTimedUnlockAdView
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
@@ -35,7 +38,13 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
 
-private val Context.dakDataStore: DataStore<Preferences> by preferencesDataStore(name = "dak_prefs")
+private val Context.dakDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "dak_prefs",
+    // P1-15: a corrupt DataStore file must heal to empty prefs (safe
+    // defaults / "no save") instead of throwing CorruptionException on
+    // every read and autosave for the life of the install.
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 private fun normalizeMatchTargetScore(score: Int): Int =
     (((score.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
@@ -156,6 +165,21 @@ class DakPreferencesRepository(private val context: Context) {
             emit(emptyPreferences())
         }
         .map { p -> safeMapPrefs(p) }
+
+    /**
+     * Every prefs write goes through here: a corrupt/full/failing DataStore
+     * must never crash the caller (autosave runs on every backgrounding).
+     * The write is simply dropped; reads fall back to defaults/no-save.
+     */
+    private suspend fun safeEdit(block: (MutablePreferences) -> Unit) {
+        try {
+            context.dakDataStore.edit { prefs -> block(prefs) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("DakPrefs", "prefs write failed, dropped: ${e.message}")
+        }
+    }
 
     private fun safeMapPrefs(p: Preferences): DakUserPrefs {
         // Any single stale/mistyped value (ClassCastException) must only reset
@@ -338,7 +362,7 @@ class DakPreferencesRepository(private val context: Context) {
         if (!current.isNullOrBlank()) return current
         val generated = "dak_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         runCatching {
-            context.dakDataStore.edit { prefs ->
+            safeEdit { prefs ->
                 prefs[Keys.PLAYER_ID] = generated
             }
         }
@@ -346,7 +370,7 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveLastOnlineRoomCode(code: String) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.LAST_ONLINE_ROOM_CODE] = code.trim()
         }
     }
@@ -364,7 +388,7 @@ class DakPreferencesRepository(private val context: Context) {
             teamId = seat.team,
             isHost = isHost,
         )
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.ACTIVE_ROOM_CODE] = roomCode.trim()
             prefs[Keys.ACTIVE_PLAYER_ID] = playerId.trim()
             prefs[Keys.ACTIVE_SEAT] = seat.name
@@ -375,7 +399,7 @@ class DakPreferencesRepository(private val context: Context) {
 
     suspend fun clearActiveOnlineSession() {
         clearActiveOnlineSessionSync()
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs.remove(Keys.ACTIVE_ROOM_CODE)
             prefs.remove(Keys.ACTIVE_PLAYER_ID)
             prefs.remove(Keys.ACTIVE_SEAT)
@@ -384,17 +408,25 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveOfflineMatchJson(json: String) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.SAVED_OFFLINE_MATCH_JSON] = json
         }
     }
 
     suspend fun loadOfflineMatchJson(): String? {
-        return context.dakDataStore.data.first()[Keys.SAVED_OFFLINE_MATCH_JSON]?.takeIf { it.isNotBlank() }
+        // Corrupt store reads as "no save", never a crash on Resume (P1-15).
+        return try {
+            context.dakDataStore.data.first()[Keys.SAVED_OFFLINE_MATCH_JSON]?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("DakPrefs", "offline save load failed, treating as no save: ${e.message}")
+            null
+        }
     }
 
     suspend fun clearOfflineMatch() {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs.remove(Keys.SAVED_OFFLINE_MATCH_JSON)
         }
     }
@@ -402,7 +434,7 @@ class DakPreferencesRepository(private val context: Context) {
     suspend fun saveProfile(name: String, avatarIndex: Int) {
         val clean = name.trim().take(32)
         if (clean.isEmpty() || clean.equals("You", ignoreCase = true)) return
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.PLAYER_NAME] = clean
             prefs[Keys.AVATAR_INDEX] = avatarIndex.coerceIn(0, 5)
         }
@@ -415,7 +447,7 @@ class DakPreferencesRepository(private val context: Context) {
         teamXName: String,
         teamYName: String,
     ) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.SOUND_ENABLED] = soundEnabled
             prefs[Keys.VIBRATION_ENABLED] = vibrationEnabled
             prefs[Keys.MATCH_TARGET] = normalizeMatchTargetScore(matchTargetScore)
@@ -425,32 +457,32 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveMatchTargetScore(targetScore: Int) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.MATCH_TARGET] = normalizeMatchTargetScore(targetScore)
         }
     }
 
     suspend fun saveAudioTheme(theme: AudioTheme) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.AUDIO_THEME] = theme.name
         }
     }
 
     suspend fun saveAppLanguage(language: AppLanguage) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.APP_LANGUAGE] = language.name
         }
     }
 
     suspend fun saveMusicSettings(enabled: Boolean, volume: Float) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.MUSIC_ENABLED] = enabled
             prefs[Keys.MUSIC_VOLUME] = volume.coerceIn(0f, 1f)
         }
     }
 
     suspend fun saveMatchProgress(scoreX: Int, scoreY: Int, roundsPlayed: Int) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.SAVED_SCORE_X] = scoreX
             prefs[Keys.SAVED_SCORE_Y] = scoreY
             prefs[Keys.ROUNDS_PLAYED] = roundsPlayed
@@ -462,7 +494,7 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     suspend fun resetLocalStats() {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.MATCHES_PLAYED] = 0
             prefs[Keys.MATCHES_WON] = 0
             prefs[Keys.CURRENT_WIN_STREAK] = 0
@@ -483,7 +515,7 @@ class DakPreferencesRepository(private val context: Context) {
     suspend fun recordCareerRoundTricks(tricksWonByMyTeam: Int, partnerName: String? = null) {
         val clampedTricks = tricksWonByMyTeam.coerceIn(0, 13)
         val cleanPartner = partnerName?.trim()?.take(32).orEmpty()
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             val prevRounds = prefs[Keys.CAREER_ROUNDS_COMPLETED] ?: 0
             val prevTricks = prefs[Keys.CAREER_TRICKS_WON] ?: 0
             prefs[Keys.CAREER_ROUNDS_COMPLETED] = prevRounds + 1
@@ -506,7 +538,7 @@ class DakPreferencesRepository(private val context: Context) {
     ) {
         val cleanPartner = partnerName?.trim()?.take(32).orEmpty()
         val safePoints = pointsEarned.coerceAtLeast(0)
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             val prevPlayed = prefs[Keys.MATCHES_PLAYED] ?: 0
             val prevWon = prefs[Keys.MATCHES_WON] ?: 0
             val prevPts = prefs[Keys.TOTAL_POINTS] ?: 0
@@ -579,7 +611,7 @@ class DakPreferencesRepository(private val context: Context) {
         val todayChallenge = DailyChallengeType.forDayKey(todayKey)
         if (todayChallenge != type) return
         val yesterdayKey = previousCalendarDayKey()
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             val storedDay = prefs[Keys.DAILY_CHALLENGE_DAY_KEY].orEmpty()
             val prevProgress = if (storedDay == todayKey) (prefs[Keys.DAILY_CHALLENGE_PROGRESS] ?: 0) else 0
             val wasAlreadyCompleted = prevProgress >= todayChallenge.targetCount
@@ -603,13 +635,13 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveAiLearningProfile(profile: AiLearningProfile) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.AI_LEARNING_PROFILE_JSON] = profile.toJson()
         }
     }
 
     suspend fun saveSelectedTableTheme(theme: TableTheme) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.SELECTED_TABLE_THEME] = theme.name
             // An explicit pick ends the v21 default migration for good.
             prefs[Keys.V21_THEME_MIGRATED] = true
@@ -622,7 +654,7 @@ class DakPreferencesRepository(private val context: Context) {
      * either way so a later explicit EMERALD pick sticks.
      */
     suspend fun migrateDefaultThemeOnce() {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             if (prefs[Keys.V21_THEME_MIGRATED] != true) {
                 val stored = prefs[Keys.SELECTED_TABLE_THEME]
                 if (stored == null || stored == TableTheme.EMERALD.name) {
@@ -640,7 +672,7 @@ class DakPreferencesRepository(private val context: Context) {
     suspend fun unlockTableThemeForOneHour(theme: TableTheme): Long {
         val now = System.currentTimeMillis()
         val expiresAt = now + TIMED_UNLOCK_DURATION_MS
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             val currentMap = parseTimedThemeUnlocksJson(prefs[Keys.TIMED_THEME_UNLOCKS_JSON]).toMutableMap()
             currentMap[theme] = expiresAt
             val obj = JSONObject()
@@ -656,7 +688,7 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveSelectedBackgroundSong(song: BackgroundSong) {
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             prefs[Keys.SELECTED_BACKGROUND_SONG] = song.name
         }
     }
@@ -668,7 +700,7 @@ class DakPreferencesRepository(private val context: Context) {
     suspend fun unlockBackgroundSongForOneHour(song: BackgroundSong): Long {
         val now = System.currentTimeMillis()
         val expiresAt = now + TIMED_UNLOCK_DURATION_MS
-        context.dakDataStore.edit { prefs ->
+        safeEdit { prefs ->
             val currentMap = parseTimedSongUnlocksJson(prefs[Keys.TIMED_SONG_UNLOCKS_JSON]).toMutableMap()
             currentMap[song] = expiresAt
             val obj = JSONObject()
