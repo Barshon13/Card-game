@@ -591,10 +591,11 @@ object DakSyncCodec {
         return obj.toString()
     }
 
-    fun encodePrivateHand(seat: SeatId, cards: List<Card>): String {
+    fun encodePrivateHand(seat: SeatId, cards: List<Card>, round: Int = 0): String {
         val obj = JSONObject()
         obj.put("type", "PRIVATE_HAND")
         obj.put("seat", seat.name)
+        if (round > 0) obj.put("r", round)
         val arr = JSONArray()
         cards.forEach { arr.put(encodeCompactCard(it)) }
         obj.put("cards", arr)
@@ -610,6 +611,53 @@ object DakSyncCodec {
             decodeCardAny(arr.get(i))?.let { cards.add(it) }
         }
         seat to cards
+    }.getOrNull()
+
+    fun extractPrivateHandRound(json: String): Int = runCatching {
+        JSONObject(json).optInt("r", 0)
+    }.getOrDefault(0)
+
+    /**
+     * Host escrow snapshot (online only, P0-1): the full authoritative
+     * state — every hand, the undealt deck and the hidden trump card —
+     * written by the host to `rooms/{code}/escrow`. Database rules let
+     * only the host read it, plus a seated player while the host is
+     * offline so host migration can take over without the seed ever
+     * being broadcast. The snapshot body reuses the offline-save codec
+     * (with its validation/repair on decode); the wrapper carries the
+     * move/state sequence counters so a promoted host resumes the exact
+     * stream position.
+     */
+    data class HostEscrow(
+        val state: DakUiState,
+        val deckQueue: List<Card>,
+        val moveSeq: Long,
+        val stateSeq: Long,
+    )
+
+    fun encodeHostEscrow(
+        state: DakUiState,
+        deckQueue: List<Card>,
+        moveSeq: Long,
+        stateSeq: Long,
+    ): String = JSONObject().apply {
+        put("v", 1)
+        put("moveSeq", moveSeq)
+        put("stateSeq", stateSeq)
+        put("snapshot", JSONObject(encodeFullOfflineMatch(state, deckQueue)))
+    }.toString()
+
+    fun decodeHostEscrow(json: String, baseState: DakUiState): HostEscrow? = runCatching {
+        val obj = JSONObject(json)
+        if (obj.optInt("v", 0) != 1) return null
+        val snapshot = obj.optJSONObject("snapshot") ?: return null
+        val (state, deck) = decodeFullOfflineMatch(snapshot.toString(), baseState) ?: return null
+        HostEscrow(
+            state = state,
+            deckQueue = deck,
+            moveSeq = obj.optLong("moveSeq", 0L),
+            stateSeq = obj.optLong("stateSeq", 0L),
+        )
     }.getOrNull()
 
     /**
@@ -1770,6 +1818,9 @@ object DakSyncCodec {
             val teamYName: String,
             val remoteHumanIndices: Set<Int>,
             override val seq: Long,
+            // Match target for online redacted deals (no seed packet to carry
+            // it). 0 = unspecified (Bluetooth / legacy packets).
+            val targetScore: Int = 0,
         ) : AuthorityMove()
 
         data class Bid(
@@ -1873,6 +1924,7 @@ object DakSyncCodec {
             val rhArr = JSONArray()
             move.remoteHumanIndices.forEach { rhArr.put(it) }
             put("rh", rhArr)
+            if (move.targetScore > 0) put("ts", move.targetScore.coerceIn(15, 500))
         }.toString()
 
         is AuthorityMove.Bid -> JSONObject().apply {
@@ -1962,6 +2014,7 @@ object DakSyncCodec {
                     teamYName = obj.optString("ty", "Team Y"),
                     remoteHumanIndices = rh,
                     seq = seq,
+                    targetScore = obj.optInt("ts", 0).let { if (it > 0) it.coerceIn(15, 500) else 0 },
                 )
             }
             "BID" -> AuthorityMove.Bid(

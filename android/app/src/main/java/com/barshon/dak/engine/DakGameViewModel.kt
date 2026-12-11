@@ -14,6 +14,7 @@ import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.data.DakPreferencesRepository
 import com.barshon.dak.network.DakSyncCodec
 import com.barshon.dak.network.NearbyBluetoothManager
+import com.barshon.dak.network.OnlineProtocol
 import com.barshon.dak.network.OnlineRoomManager
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
@@ -66,6 +67,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private var aiLearningProfile: AiLearningProfile = AiLearningProfile()
 
     private var localPlayerId: String = "dak_${Random.nextInt(100000, 999999)}"
+
+    /**
+     * Online identity: the anonymous Firebase Auth uid (P0-2). Empty until
+     * sign-in resolves; online operations fail in OnlineRoomManager when
+     * there is no uid instead of falling back to [localPlayerId], which is
+     * now only the Bluetooth/offline identity.
+     */
+    @Volatile private var onlinePlayerId: String = ""
+
+    private fun onlineId(): String = onlinePlayerId
     private val peerSeatByPlayerId = mutableMapOf<String, SeatId>()
     private val nearbyEndpointBySeat = mutableMapOf<SeatId, String>()
     private val remoteHumanSeats = mutableSetOf<SeatId>()
@@ -110,7 +121,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private var hostWatchdogJob: Job? = null
     private var reactionCounter = 1L
     private var quickChatCounter = 1L
-    private var packetCounter = 1L
     private var swapRequestCounter = 1L
     private val ignoredQuickChatIds = java.util.Collections.synchronizedSet(HashSet<String>())
     private val hostStateSeq = AtomicLong(0L)
@@ -145,7 +155,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             context = application,
             onStateReceived = { publicJson -> handleRemotePublicState(publicJson) },
             onPrivateHandReceived = { handJson -> handleRemotePrivateHand(handJson) },
-            onPacketReceived = { packetJson -> handleIncomingPacket(packetJson) },
+            onPacketReceived = { senderUid, packetJson ->
+                handleIncomingPacket(packetJson, senderUid = senderUid)
+            },
             onLobbyPlayersChanged = { players, presence, avatars, playerIdsBySeat, botSeats, hostSeat, hostId, teamX, teamY, format ->
                 handleOnlineLobbySync(
                     players = players,
@@ -164,10 +176,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             onRoomStatusChanged = { status ->
                 if (status == "PLAYING" && _uiState.value.phase == GamePhase.TITLE && !isActiveMultiplayerHost()) {
                     val code = _uiState.value.privateRoom.roomCode
-                    if (code.length == 4) {
+                    if (OnlineProtocol.isValidRoomCode(code)) {
                         prefsRepo.saveActiveOnlineSessionSync(
                             roomCode = code,
-                            playerId = localPlayerId,
+                            playerId = onlineId(),
                             seat = _uiState.value.localSeat,
                             teamId = _uiState.value.localSeat.team,
                             isHost = false,
@@ -198,6 +210,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             onRoomDismissed = { reason -> handleMatchDismissed(reason) },
             onVersionMismatch = { msg -> handleVersionMismatch(msg) },
             onActionRejected = { json -> handleActionRejectedJson(json) },
+            onIdentityResolved = { uid -> onlinePlayerId = uid },
             onError = { err ->
                 pendingAckTimeoutJob?.cancel()
                 val rollback = optimisticRollbackState
@@ -502,17 +515,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 if (!hasCheckedPendingOnlineSession && prefs.playerName.isNotBlank()) {
                     hasCheckedPendingOnlineSession = true
                     val pending = prefsRepo.getActiveOnlineSessionSync() ?: prefs.activeOnlineSession
-                    if (pending != null && pending.roomCode.length == 4 && _uiState.value.phase == GamePhase.TITLE) {
+                    if (pending != null && OnlineProtocol.isValidRoomCode(pending.roomCode) && _uiState.value.phase == GamePhase.TITLE) {
                         onlineRoomManager.checkRoomActive(
                             code = pending.roomCode,
-                            playerId = localPlayerId,
+                            playerId = onlineId(),
                         ) { isActive, status, isDismissed, reason, seat, hostId, _ ->
                             if (isActive && _uiState.value.phase == GamePhase.TITLE) {
                                 val resolvedSeat = seat ?: pending.seat
                                 val resolvedSession = pending.copy(
                                     seat = resolvedSeat,
                                     teamId = resolvedSeat.team,
-                                    isHost = if (!hostId.isNullOrBlank()) hostId == localPlayerId else pending.isHost,
+                                    isHost = if (!hostId.isNullOrBlank()) hostId == onlineId() else pending.isHost,
                                 )
                                 if (status == "PLAYING") {
                                     rejoinSavedOnlineSessionFor(resolvedSession)
@@ -553,18 +566,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (curr.localPlayerName.isBlank() || curr.phase != GamePhase.TITLE || resumeCheckInFlight) return
 
         val room = curr.privateRoom
-        val connectedOnlineCode = if (room.isConnected && room.channel == PrivateChannel.ONLINE_ROOM && room.roomCode.length == 4) {
+        val connectedOnlineCode = if (room.isConnected && room.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(room.roomCode)) {
             room.roomCode
         } else {
             null
         }
         val savedSession = prefsRepo.getActiveOnlineSessionSync()
-        val codeToCheck = connectedOnlineCode ?: savedSession?.roomCode?.takeIf { it.length == 4 } ?: return
+        val codeToCheck = connectedOnlineCode ?: savedSession?.roomCode?.takeIf { OnlineProtocol.isValidRoomCode(it) } ?: return
 
         resumeCheckInFlight = true
         onlineRoomManager.checkRoomActive(
             code = codeToCheck,
-            playerId = localPlayerId,
+            playerId = onlineId(),
         ) { isActive, status, isDismissed, reason, seat, hostId, _ ->
             resumeCheckInFlight = false
             val latest = _uiState.value
@@ -576,10 +589,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             if (status == "PLAYING" && latest.phase == GamePhase.TITLE) {
                 val resolvedSeat = seat ?: savedSession?.seat ?: latest.localSeat
-                val resolvedIsHost = if (!hostId.isNullOrBlank()) hostId == localPlayerId else (savedSession?.isHost ?: latest.privateRoom.isHost)
+                val resolvedIsHost = if (!hostId.isNullOrBlank()) hostId == onlineId() else (savedSession?.isHost ?: latest.privateRoom.isHost)
                 val targetSession = SavedOnlineSession(
                     roomCode = codeToCheck,
-                    playerId = localPlayerId,
+                    playerId = onlineId(),
                     seat = resolvedSeat,
                     teamId = resolvedSeat.team,
                     isHost = resolvedIsHost,
@@ -628,9 +641,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val curr = _uiState.value
         if (!curr.isOnlinePrivacyProtected) return
         val code = curr.privateRoom.roomCode
-        if (code.length != 4) return
-        val username = curr.localPlayerName.trim().ifBlank { "A player" }
-        onlineRoomManager.sendScreenshotAlert(code = code, username = username)
+        if (!OnlineProtocol.isValidRoomCode(code)) return
+        onlineRoomManager.sendScreenshotAlert(code = code)
     }
 
     private fun showScreenshotAlertBanner(alertId: String, username: String, timestamp: Long) {
@@ -674,10 +686,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
-            if (newAvatarBase64 != null) {
-                avatarCache[localPlayerId] = newAvatarBase64
+            val profileId = if (_uiState.value.privateRoom.isConnected &&
+                _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM
+            ) {
+                onlineId()
             } else {
-                avatarCache.remove(localPlayerId)
+                localPlayerId
+            }
+            if (newAvatarBase64 != null) {
+                avatarCache[profileId] = newAvatarBase64
+            } else {
+                avatarCache.remove(profileId)
             }
 
             _uiState.update { curr ->
@@ -686,7 +705,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     curr.privateRoom.localSeat
                 }
-                playerIdBySeat[mySeat] = localPlayerId
+                playerIdBySeat[mySeat] = profileId
                 val updatedNames = curr.playerNames.toMutableMap().apply {
                     this[mySeat] = cleanName
                 }
@@ -718,8 +737,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (room.isConnected) {
                 when (room.channel) {
                     PrivateChannel.ONLINE_ROOM -> {
-                        if (room.roomCode.length == 4) {
-                            onlineRoomManager.updatePlayerProfile(room.roomCode, localPlayerId, cleanName, newAvatarBase64)
+                        if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
+                            onlineRoomManager.updatePlayerProfile(room.roomCode, onlineId(), cleanName, newAvatarBase64)
                         }
                     }
                     PrivateChannel.BLUETOOTH_NEARBY -> {
@@ -778,8 +797,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun handleInviteDeepLink(rawCode: String) {
-        val digits = rawCode.trim()
-        if (digits.length != 4 || !digits.all { it.isDigit() }) return
+        val digits = OnlineProtocol.normalizeRoomCode(rawCode)
+        if (!OnlineProtocol.isValidRoomCode(digits)) return
         _uiState.update { curr ->
             curr.copy(
                 pendingInviteRoomCode = digits,
@@ -973,10 +992,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (room.isConnected && room.isHost) {
             when (room.channel) {
                 PrivateChannel.ONLINE_ROOM -> {
-                    if (room.roomCode.length == 4) {
+                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
                         onlineRoomManager.updateRoomSettings(
                             code = room.roomCode,
-                            hostId = localPlayerId,
+                            hostId = onlineId(),
                             hostName = curr.localPlayerName,
                             format = room.format,
                             teamXName = room.teamXName,
@@ -1109,10 +1128,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (isOccupiedByHuman) {
                 val targetPid = playerIdBySeat[targetSeat] ?: return
                 val req = PendingSeatSwapRequest(
-                    requestId = "${localPlayerId}_${System.currentTimeMillis()}_${swapRequestCounter++}",
+                    requestId = "${onlineId()}_${System.currentTimeMillis()}_${swapRequestCounter++}",
                     fromSeat = mySeat,
                     toSeat = targetSeat,
-                    fromPlayerId = localPlayerId,
+                    fromPlayerId = onlineId(),
                     fromPlayerName = curr.localPlayerName.ifBlank { "Player" },
                 )
                 onlineRoomManager.sendSwapRequest(room.roomCode, targetPid, req)
@@ -1121,13 +1140,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(privateRoom = it.privateRoom.copy(statusMessage = "Swap request sent to $targetName"))
                 }
             } else {
-                onlineRoomManager.moveSeatInLobby(room.roomCode, localPlayerId, targetSeat) { moved, humanPid, _ ->
+                onlineRoomManager.moveSeatInLobby(room.roomCode, onlineId(), targetSeat) { moved, humanPid, _ ->
                     if (!moved && !humanPid.isNullOrBlank()) {
                         val req = PendingSeatSwapRequest(
-                            requestId = "${localPlayerId}_${System.currentTimeMillis()}_${swapRequestCounter++}",
+                            requestId = "${onlineId()}_${System.currentTimeMillis()}_${swapRequestCounter++}",
                             fromSeat = mySeat,
                             toSeat = targetSeat,
-                            fromPlayerId = localPlayerId,
+                            fromPlayerId = onlineId(),
                             fromPlayerName = curr.localPlayerName.ifBlank { "Player" },
                         )
                         onlineRoomManager.sendSwapRequest(room.roomCode, humanPid, req)
@@ -1201,11 +1220,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             it.copy(privateRoom = it.privateRoom.copy(pendingSwapRequest = null))
         }
 
-        if (room.channel == PrivateChannel.ONLINE_ROOM && room.roomCode.length == 4) {
+        if (room.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(room.roomCode)) {
             if (accepted) {
-                onlineRoomManager.acceptSwapRequest(room.roomCode, localPlayerId, req) {}
+                onlineRoomManager.acceptSwapRequest(room.roomCode, onlineId(), req) {}
             } else {
-                onlineRoomManager.clearSwapRequest(room.roomCode, localPlayerId)
+                onlineRoomManager.clearSwapRequest(room.roomCode, onlineId())
             }
             return
         }
@@ -1264,7 +1283,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         when (room.channel) {
             PrivateChannel.ONLINE_ROOM -> {
-                if (room.roomCode.length == 4) {
+                if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
                     onlineRoomManager.shuffleSeatsInLobby(room.roomCode)
                 }
             }
@@ -1367,13 +1386,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (room.channel == PrivateChannel.ONLINE_ROOM) {
             createOnlineRoom()
         } else {
-            val code = Random.nextInt(1000, 10000).toString()
+            val code = OnlineProtocol.generateRoomCode()
             updatePrivateRoom { it.copy(roomCode = code) }
         }
     }
 
     /**
-     * 1. ONLINE ROOM (Firebase Realtime Database): Host generates unique 4-digit room code.
+     * 1. ONLINE ROOM (Firebase Realtime Database): Host generates a unique 6-character room code.
      */
     fun createOnlineRoom() {
         sfx.haptic(14)
@@ -1390,7 +1409,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     channel = PrivateChannel.ONLINE_ROOM,
                     isHost = true,
                     hostSeat = SeatId.SOUTH,
-                    hostId = localPlayerId,
+                    hostId = onlineId(),
                     isBusy = true,
                     isConnected = false,
                     localSeat = SeatId.SOUTH,
@@ -1401,7 +1420,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
 
         onlineRoomManager.createRoom(
-            hostId = localPlayerId,
+            hostId = onlineId(),
             hostName = hostName,
             avatarBase64 = curr.localAvatarBase64,
             format = room.format,
@@ -1410,7 +1429,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             onCreated = { code ->
                 prefsRepo.saveActiveOnlineSessionSync(
                     roomCode = code,
-                    playerId = localPlayerId,
+                    playerId = onlineId(),
                     seat = SeatId.SOUTH,
                     teamId = SeatId.SOUTH.team,
                     isHost = true,
@@ -1419,13 +1438,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     prefsRepo.saveLastOnlineRoomCode(code)
                     prefsRepo.saveActiveOnlineSession(
                         roomCode = code,
-                        playerId = localPlayerId,
+                        playerId = onlineId(),
                         seat = SeatId.SOUTH,
                         isHost = true,
                     )
                 }
-                playerIdBySeat[SeatId.SOUTH] = localPlayerId
-                curr.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { avatarCache[localPlayerId] = it }
+                playerIdBySeat[SeatId.SOUTH] = onlineId()
+                curr.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { avatarCache[onlineId()] = it }
                 val (seats, bots) = buildInitialHostSeats(SeatId.SOUTH, hostName, room.format, emptyMap())
                 val presence = seats.keys.associateWith { true }
                 _uiState.update { state ->
@@ -1439,7 +1458,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         privateRoom = state.privateRoom.copy(
                             isHost = true,
                             hostSeat = SeatId.SOUTH,
-                            hostId = localPlayerId,
+                            hostId = onlineId(),
                             isConnected = true,
                             isBusy = false,
                             roomCode = code,
@@ -1458,12 +1477,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * 2. ONLINE ROOM (Firebase Realtime Database): Client joins by 4-digit code or automatically reclaims seat.
+     * 2. ONLINE ROOM (Firebase Realtime Database): Client joins by 6-character code or automatically reclaims seat.
      */
     fun joinOnlineRoom(codeInput: String) {
         sfx.haptic(14)
         disconnectPrivateRoom(keepInputs = true)
-        val cleanCode = codeInput.trim()
+        val cleanCode = OnlineProtocol.normalizeRoomCode(codeInput)
         val currSnapshot = _uiState.value
         val playerName = currSnapshot.localPlayerName.ifBlank { "Friend" }
         val localAvatarB64 = currSnapshot.localAvatarBase64
@@ -1484,16 +1503,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         onlineRoomManager.joinRoom(
             code = cleanCode,
-            playerId = localPlayerId,
+            playerId = onlineId(),
             playerName = playerName,
             avatarBase64 = localAvatarB64,
             onJoined = { assignedSeat, hostSeat, hostId ->
-                val isActualHost = hostId == localPlayerId
-                playerIdBySeat[assignedSeat] = localPlayerId
-                localAvatarB64?.takeIf { it.isNotBlank() }?.let { avatarCache[localPlayerId] = it }
+                val isActualHost = hostId == onlineId()
+                playerIdBySeat[assignedSeat] = onlineId()
+                localAvatarB64?.takeIf { it.isNotBlank() }?.let { avatarCache[onlineId()] = it }
                 prefsRepo.saveActiveOnlineSessionSync(
                     roomCode = cleanCode,
-                    playerId = localPlayerId,
+                    playerId = onlineId(),
                     seat = assignedSeat,
                     teamId = assignedSeat.team,
                     isHost = isActualHost,
@@ -1502,7 +1521,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     prefsRepo.saveLastOnlineRoomCode(cleanCode)
                     prefsRepo.saveActiveOnlineSession(
                         roomCode = cleanCode,
-                        playerId = localPlayerId,
+                        playerId = onlineId(),
                         seat = assignedSeat,
                         isHost = isActualHost,
                     )
@@ -1817,7 +1836,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val reason = "$peerName left the match (connection timed out)"
             when (room.channel) {
                 PrivateChannel.ONLINE_ROOM -> {
-                    if (room.roomCode.length == 4) {
+                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
                         onlineRoomManager.dismissRoom(room.roomCode, reason)
                     }
                 }
@@ -1992,7 +2011,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         onlineRoomManager.rejoinRoom(
             code = session.roomCode,
-            playerId = localPlayerId,
+            playerId = onlineId(),
             playerName = playerName,
             avatarBase64 = _uiState.value.localAvatarBase64,
         ) { payload ->
@@ -2007,7 +2026,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
                 prefsRepo.saveActiveOnlineSessionSync(
                     roomCode = session.roomCode,
-                    playerId = localPlayerId,
+                    playerId = onlineId(),
                     seat = mySeat,
                     teamId = mySeat.team,
                     isHost = payload.isHost,
@@ -2020,30 +2039,24 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     base
                 }
                 val stateMoveSeq = payload.stateJson?.let { DakSyncCodec.extractMoveSeq(it) } ?: 0L
-                val restoredHands = mergedBase.hands.toMutableMap()
-                for (seat in SeatId.entries) {
-                    payload.handsBySeatJson[seat]?.let { hJson ->
-                        DakSyncCodec.decodePrivateHand(hJson)?.let { (decodedSeat, cards) ->
-                            restoredHands[decodedSeat] = if (decodedSeat == mySeat) {
-                                DakRulesAndAi.sortHand(cards)
-                            } else {
-                                cards
-                            }
-                        }
+                // Only our own hand is ever delivered (private/{uid});
+                // other seats stay empty on a guest (P0-1). The host
+                // recovers every hand from the escrow below.
+                val restoredHands = SeatId.entries.associateWith { emptyList<Card>() }
+                    .toMutableMap()
+                payload.ownHandJson?.let { hJson ->
+                    DakSyncCodec.decodePrivateHand(hJson)?.let { (_, cards) ->
+                        restoredHands[mySeat] = DakRulesAndAi.sortHand(cards)
                     }
                 }
-                var workingTrump = mergedBase.trump
-                if (payload.isHost && !workingTrump.isRevealed && !payload.authorityHiddenTrumpCode.isNullOrBlank()) {
-                    DakSyncCodec.decodeShortCardCode(payload.authorityHiddenTrumpCode)?.let { hiddenCard ->
-                        workingTrump = workingTrump.copy(hiddenCard = hiddenCard, suit = hiddenCard.suit)
-                    }
-                }
+                val workingTrump = mergedBase.trump
 
                 val mergedAvatars = resolveCachedAvatars(
                     seatAvatars = payload.avatars,
                     idsBySeat = payload.playerIdsBySeat,
                     localSeat = mySeat,
                     localAvatarB64 = base.localAvatarBase64,
+                    localId = onlineId(),
                 )
                 val syncedNames = SeatId.entries.associateWith { seat ->
                     payload.players[seat]?.takeIf { it.isNotBlank() } ?: "Bot"
@@ -2086,59 +2099,71 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     ),
                 )
 
+                // Host rejoin: the escrow snapshot is the authoritative
+                // state (all hands, deck, hidden trump). Guest rejoin:
+                // public checkpoint + own hand + folded public moves.
+                val escrow = if (payload.isHost &&
+                    workingState.phase != GamePhase.MATCH_OVER &&
+                    !payload.escrowJson.isNullOrBlank()
+                ) {
+                    DakSyncCodec.decodeHostEscrow(payload.escrowJson, workingState)
+                } else {
+                    null
+                }
+                var foldAfterSeq = stateMoveSeq
+                if (escrow != null) {
+                    deckQueue = escrow.deckQueue.toMutableList()
+                    workingState = escrow.state.copy(
+                        matchMode = MatchMode.PRIVATE,
+                        localSeat = mySeat,
+                        playerNames = syncedNames,
+                        teamNames = mapOf(TeamId.X to payload.teamX, TeamId.Y to payload.teamY),
+                        seatAvatarBase64 = mergedAvatars,
+                        peerOnlineStatus = payload.presence,
+                        peerDisconnectDeadlinesMs = cleanedDeadlines,
+                        remoteHumanSeats = remoteHumanSeats.toSet(),
+                        isWaitingForHostAck = false,
+                        pendingActionSeq = 0L,
+                        privateRoom = workingState.privateRoom,
+                    )
+                    foldAfterSeq = maxOf(stateMoveSeq, escrow.moveSeq)
+                }
+                val (foldedState, maxSeq) = foldOnlineMoves(
+                    initial = workingState,
+                    moves = payload.moves,
+                    afterSeq = foldAfterSeq,
+                    mySeat = mySeat,
+                )
+                workingState = foldedState
                 var workingPure = syncPureStateFromUiState(workingState, deckQueue)
-                var maxSeq = stateMoveSeq
-                val engineReplayBatch = ArrayList<EngineAction>()
-                // Replay any moves newer than the checkpoint in < 1ms via DakPureEngine.replay(...)
-                payload.moves.forEach { (mSeq, mJson) ->
-                    val engineDecoded = DakSyncCodec.decodeEngineAction(mJson)
-                    if (engineDecoded != null) {
-                        val (pktSeq, engineAction) = engineDecoded
-                        val seq = if (pktSeq > 0L) pktSeq else mSeq
-                        if (seq > maxSeq) {
-                            engineReplayBatch.add(engineAction)
-                            maxSeq = seq
-                        }
-                    } else {
-                        val decoded = DakSyncCodec.decodeAuthorityMove(mJson)
-                        val seq = decoded?.seq?.takeIf { it > 0L } ?: mSeq
-                        if (seq > maxSeq && decoded != null) {
-                            if (engineReplayBatch.isNotEmpty()) {
-                                val rep = DakPureEngine.replay(workingPure, engineReplayBatch)
-                                if (rep is EngineResult.Success) {
-                                    workingPure = rep.newState
-                                    workingState = applyPureStateToUiStateInstant(workingState, workingPure, mySeat)
-                                }
-                                engineReplayBatch.clear()
-                            }
-                            workingState = foldMoveIntoStateInstant(workingState, decoded, mySeat)
-                            workingPure = syncPureStateFromUiState(workingState, deckQueue)
-                            maxSeq = seq
-                        }
-                    }
-                }
-                if (engineReplayBatch.isNotEmpty()) {
-                    val rep = DakPureEngine.replay(workingPure, engineReplayBatch)
-                    if (rep is EngineResult.Success) {
-                        workingPure = rep.newState
-                        workingState = applyPureStateToUiStateInstant(workingState, workingPure, mySeat)
-                    }
-                    engineReplayBatch.clear()
-                }
                 lastAppliedMoveSeq = maxSeq
                 hostMoveSeq.set(maxSeq)
-                hostStateSeq.set(maxOf(hostStateSeq.get(), workingState.stateSeq))
+                hostStateSeq.set(
+                    maxOf(
+                        hostStateSeq.get(),
+                        workingState.stateSeq,
+                        escrow?.stateSeq ?: 0L,
+                    ),
+                )
                 lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
 
-                if (payload.isHost) {
-                    val restoredDeck = prefsRepo.loadHostDeckBackupSync()?.let { DakSyncCodec.decodeDeckList(it) }
+                if (payload.isHost && escrow == null) {
+                    val restoredDeck = prefsRepo.loadHostDeckBackupSync()
+                        ?.let { DakSyncCodec.decodeDeckList(it) }
                     if (restoredDeck != null && restoredDeck.isNotEmpty()) {
                         deckQueue = restoredDeck.toMutableList()
                     } else if (workingPure.deckQueue.isNotEmpty()) {
                         deckQueue = workingPure.deckQueue.toMutableList()
-                    } else if (workingState.phase in setOf(GamePhase.DEALING_WAVE_1, GamePhase.BIDDING, GamePhase.HIDE_TRUMP)) {
+                    } else if (workingState.phase in setOf(
+                            GamePhase.DEALING_WAVE_1,
+                            GamePhase.BIDDING,
+                            GamePhase.HIDE_TRUMP,
+                        )
+                    ) {
                         deckQueue = reconstructMissingDeck(workingState)
                     }
+                    workingPure = workingPure.copy(deckQueue = deckQueue.toList())
+                } else if (payload.isHost) {
                     workingPure = workingPure.copy(deckQueue = deckQueue.toList())
                 }
 
@@ -2265,7 +2290,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     fun exitFinishedPrivateMatch() {
         val curr = _uiState.value
         val room = curr.privateRoom
-        if (curr.matchMode == MatchMode.PRIVATE && room.isConnected && room.channel == PrivateChannel.ONLINE_ROOM && room.roomCode.length == 4) {
+        if (curr.matchMode == MatchMode.PRIVATE && room.isConnected && room.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(room.roomCode)) {
             val leaverName = curr.localPlayerName.ifBlank { "A player" }
             onlineRoomManager.dismissRoom(room.roomCode, "$leaverName returned to Home")
         }
@@ -2317,7 +2342,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (curr.matchMode == MatchMode.PRIVATE && room.isConnected) {
             when (room.channel) {
                 PrivateChannel.ONLINE_ROOM -> {
-                    if (room.roomCode.length == 4) {
+                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
                         onlineRoomManager.dismissRoom(room.roomCode, reason)
                     }
                 }
@@ -2341,6 +2366,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         idsBySeat: Map<SeatId, String>,
         localSeat: SeatId,
         localAvatarB64: String?,
+        localId: String = localPlayerId,
     ): Map<SeatId, String> {
         idsBySeat.forEach { (seat, pid) ->
             if (pid.isNotBlank()) playerIdBySeat[seat] = pid
@@ -2352,8 +2378,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         if (!localAvatarB64.isNullOrBlank()) {
-            avatarCache[localPlayerId] = localAvatarB64
-            playerIdBySeat[localSeat] = localPlayerId
+            avatarCache[localId] = localAvatarB64
+            playerIdBySeat[localSeat] = localId
         }
         val resolved = mutableMapOf<SeatId, String>()
         for (seat in SeatId.entries) {
@@ -2408,9 +2434,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         format: PrivateFormat,
     ) {
         val currState = _uiState.value
-        val mySeatNow = playerIdsBySeat.entries.firstOrNull { it.value == localPlayerId }?.key
+        val mySeatNow = playerIdsBySeat.entries.firstOrNull { it.value == onlineId() }?.key
             ?: currState.localSeat
-        val amIHost = if (hostId.isNotBlank()) hostId == localPlayerId else currState.privateRoom.isHost
+        val amIHost = if (hostId.isNotBlank()) hostId == onlineId() else currState.privateRoom.isHost
 
         // Debounce the offline edge for every seat: the pill, the 45s grace and
         // the host-migration watchdog must react to *sustained* offline
@@ -2474,6 +2500,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 idsBySeat = playerIdsBySeat,
                 localSeat = resolvedMySeat,
                 localAvatarB64 = curr.localAvatarBase64,
+                localId = onlineId(),
             )
             curr.copy(
                 localSeat = resolvedMySeat,
@@ -2682,6 +2709,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val (seat, cards) = DakSyncCodec.decodePrivateHand(handJson) ?: return@launch
             val localSeat = _uiState.value.localSeat
             if (seat != localSeat) return@launch
+            // Drop a stale previous-round hand replayed on reconnect; a
+            // hand for the current (or just-starting) round always applies.
+            val handRound = DakSyncCodec.extractPrivateHandRound(handJson)
+            val currentRound = _uiState.value.roundNumber
+            if (handRound > 0 && currentRound > 0 && handRound < currentRound &&
+                _uiState.value.phase != GamePhase.TITLE
+            ) {
+                return@launch
+            }
             val sorted = DakRulesAndAi.sortHand(cards)
             _uiState.update { curr ->
                 curr.copy(hands = curr.hands + (localSeat to sorted))
@@ -2794,10 +2830,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 if (merged.roundNumber == 1) {
                     hasRecordedCurrentMatchStats = false
                     lostTrumpTrickInCurrentMatch = false
-                    if (merged.privateRoom.channel == PrivateChannel.ONLINE_ROOM && merged.privateRoom.roomCode.length == 4) {
+                    if (merged.privateRoom.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(merged.privateRoom.roomCode)) {
                         prefsRepo.saveActiveOnlineSessionSync(
                             roomCode = merged.privateRoom.roomCode,
-                            playerId = localPlayerId,
+                            playerId = onlineId(),
                             seat = localSeat,
                             teamId = localSeat.team,
                             isHost = false,
@@ -2993,25 +3029,40 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     lostTrumpTrickInCurrentMatch = false
                 }
                 val roomCode = _uiState.value.privateRoom.roomCode
-                if (move.round == 1 && _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM && roomCode.length == 4) {
+                if (move.round == 1 && _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(roomCode)) {
                     prefsRepo.saveActiveOnlineSessionSync(
                         roomCode = roomCode,
-                        playerId = localPlayerId,
+                        playerId = onlineId(),
                         seat = mySeat,
                         teamId = mySeat.team,
                         isHost = false,
                     )
                 }
 
+                val redactedDeal = wave1BySeat.values.all { it.isEmpty() }
                 _uiState.update { curr ->
                     curr.copy(
                         phase = GamePhase.DEALING_WAVE_1,
                         matchMode = MatchMode.PRIVATE,
                         roundNumber = move.round,
                         dealerSeat = dealer,
+                        matchTargetScore = if (move.targetScore > 0) {
+                            normalizeMatchTargetScore(move.targetScore)
+                        } else {
+                            curr.matchTargetScore
+                        },
                         playerNames = names,
                         teamNames = mapOf(TeamId.X to move.teamXName, TeamId.Y to move.teamYName),
-                        hands = SeatId.entries.associateWith { emptyList() },
+                        // Redacted online deal: our own hand arrives via
+                        // private/{uid} and may already be here — never wipe
+                        // it. Other seats' cards are never sent (P0-1).
+                        hands = SeatId.entries.associateWith { seat ->
+                            if (redactedDeal && seat == mySeat) {
+                                curr.hands[seat].orEmpty()
+                            } else {
+                                emptyList()
+                            }
+                        },
                         remainingDeckCount = 52,
                         dealFlights = emptyList(),
                         biddingOrder = order,
@@ -3051,7 +3102,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 clientAnimJob = viewModelScope.launch {
                     order.forEachIndexed { seatIdx, seat ->
                         val packet = wave1BySeat[seat].orEmpty()
-                        if (packet.isNotEmpty()) {
+                        if (packet.isNotEmpty() || redactedDeal) {
                             val flight = DealFlight(
                                 id = "cdeal-${System.nanoTime()}-${seat.name}-5",
                                 toSeat = seat,
@@ -3062,11 +3113,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 val nextHand = s.hands[seat].orEmpty() + packet
                                 s.copy(
                                     hands = s.hands + (seat to if (seat == mySeat) DakRulesAndAi.sortHand(nextHand) else nextHand),
-                                    remainingDeckCount = (s.remainingDeckCount - packet.size).coerceAtLeast(32),
+                                    remainingDeckCount = (s.remainingDeckCount - 5).coerceAtLeast(32),
                                     dealFlights = (s.dealFlights + flight).takeLast(6),
                                 )
                             }
                             delay(112L)
+                        }
+                    }
+                    if (redactedDeal) {
+                        // Wait for our private wave-1 hand before bidding
+                        // starts (bounded: the public checkpoint/private
+                        // listener will still heal a late delivery).
+                        var waitedMs = 0L
+                        while (_uiState.value.hands[mySeat].orEmpty().size < 5 && waitedMs < 4_000L) {
+                            delay(100L)
+                            waitedMs += 100L
                         }
                     }
                     delay(220L)
@@ -3240,6 +3301,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val dealerSeat = _uiState.value.dealerSeat
                 val dealOrder = DakRulesAndAi.getOrderStartingRightOf(dealerSeat)
                 val queue = move.cards32.toMutableList()
+                val redactedDeal = queue.isEmpty()
                 clientAnimJob = viewModelScope.launch {
                     delay(320L)
                     _uiState.update { it.copy(phase = GamePhase.DEALING_WAVE_2) }
@@ -3247,6 +3309,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     delay(140L)
                     _uiState.update { it.copy(phase = GamePhase.DEALING_WAVE_3) }
                     animateWavePacketsOnClient(dealOrder, queue, mySeat, cardsPerSeat = 4)
+                    if (redactedDeal) {
+                        // Our full hand (12 as bidder, 13 otherwise) arrives
+                        // via private/{uid}; don't start trick play short.
+                        val expected = if (mySeat == _uiState.value.highestBidder) 12 else 13
+                        var waitedMs = 0L
+                        while (_uiState.value.hands[mySeat].orEmpty().size < expected &&
+                            waitedMs < 4_000L
+                        ) {
+                            delay(100L)
+                            waitedMs += 100L
+                        }
+                    }
                     val bidder = _uiState.value.highestBidder ?: dealerSeat
                     val firstLeader = bidder.nextRightSeat()
                     val timer = buildClientTurnTimer(firstLeader, GamePhase.TRICK_PLAY, "t1")
@@ -3498,8 +3572,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         cardsPerSeat: Int,
     ) {
         dealOrder.forEachIndexed { seatIdx, seat ->
+            // Redacted online deal: queue is empty, but the deal flights
+            // still animate; cards themselves arrive via private/{uid}.
             val take = cardsPerSeat.coerceAtMost(queue.size)
-            if (take <= 0) return@forEachIndexed
             val packet = ArrayList<Card>(take)
             repeat(take) { packet.add(queue.removeAt(0)) }
             val flight = DealFlight(
@@ -3512,7 +3587,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val nextHand = s.hands[seat].orEmpty() + packet
                 s.copy(
                     hands = s.hands + (seat to if (seat == mySeat) DakRulesAndAi.sortHand(nextHand) else nextHand),
-                    remainingDeckCount = queue.size,
+                    remainingDeckCount = if (packet.isEmpty()) {
+                        (s.remainingDeckCount - cardsPerSeat).coerceAtLeast(0)
+                    } else {
+                        queue.size
+                    },
                     dealFlights = (s.dealFlights + flight).takeLast(6),
                 )
             }
@@ -3522,13 +3601,66 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(dealFlights = emptyList()) }
     }
 
+    /**
+     * Folds public online moves newer than [afterSeq] into [initial]
+     * (rejoin / host migration). Guests have no seed and no pure-engine
+     * replay of other players' cards: Bid/Pass/PlayCard engine packets
+     * translate to their authority-move folds, CollectTrick is already
+     * reflected by the PlayCard fold, and legacy StartRound/SelectTrump
+     * seed packets (protocol v1) are ignored — such rooms are rejected
+     * at join by the protocol check.
+     */
+    private fun foldOnlineMoves(
+        initial: DakUiState,
+        moves: List<Pair<Long, String>>,
+        afterSeq: Long,
+        mySeat: SeatId,
+    ): Pair<DakUiState, Long> {
+        var state = initial
+        var maxSeq = afterSeq
+        moves.sortedBy { it.first }.forEach { (mSeq, mJson) ->
+            val authority = DakSyncCodec.decodeAuthorityMove(mJson)
+            val engine = if (authority == null) DakSyncCodec.decodeEngineAction(mJson) else null
+            val seq = authority?.seq?.takeIf { it > 0L } ?: engine?.first?.takeIf { it > 0L } ?: mSeq
+            if (seq <= maxSeq) return@forEach
+            maxSeq = seq
+            val foldMove: DakSyncCodec.AuthorityMove? = authority ?: when (val action = engine?.second) {
+                is EngineAction.PlaceBid -> DakSyncCodec.AuthorityMove.Bid(
+                    seatIndex = action.seat,
+                    bid = action.bidAmount,
+                    seq = seq,
+                )
+                is EngineAction.PassBid -> DakSyncCodec.AuthorityMove.Pass(
+                    seatIndex = action.seat,
+                    seq = seq,
+                )
+                is EngineAction.PlayCard -> DakSyncCodec.AuthorityMove.PlayCard(
+                    seatIndex = action.seat,
+                    cardCode = DakSyncCodec.encodeShortCardCode(action.card),
+                    isShowTrump = false,
+                    seq = seq,
+                )
+                else -> null
+            }
+            if (foldMove != null) {
+                state = foldMoveIntoStateInstant(state, foldMove, mySeat)
+            }
+        }
+        return state to maxSeq
+    }
+
     private fun foldMoveIntoStateInstant(state: DakUiState, move: DakSyncCodec.AuthorityMove, mySeat: SeatId): DakUiState {
         return when (move) {
             is DakSyncCodec.AuthorityMove.RoundDeal -> {
                 val dealer = SeatId.fromIndex(move.dealerIndex)
+                val redactedDeal = move.wave1BySeatIndex.values.all { it.isEmpty() }
                 val handsMap = SeatId.entries.associateWith { s ->
                     val raw = move.wave1BySeatIndex[s.seatIndex].orEmpty()
-                    if (s == mySeat) DakRulesAndAi.sortHand(raw) else raw
+                    when {
+                        redactedDeal && s == mySeat -> state.hands[s].orEmpty()
+                        s == mySeat -> DakRulesAndAi.sortHand(raw)
+                        else -> raw
+                    }
                 }
                 state.copy(
                     phase = GamePhase.BIDDING,
@@ -3930,10 +4062,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     lostTrumpTrickInCurrentMatch = false
                 }
                 val roomCode = currUi.privateRoom.roomCode
-                if (started.roundNumber == 1 && currUi.privateRoom.channel == PrivateChannel.ONLINE_ROOM && roomCode.length == 4) {
+                if (started.roundNumber == 1 && currUi.privateRoom.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(roomCode)) {
                     prefsRepo.saveActiveOnlineSessionSync(
                         roomCode = roomCode,
-                        playerId = localPlayerId,
+                        playerId = onlineId(),
                         seat = mySeat,
                         teamId = mySeat.team,
                         isHost = false,
@@ -4215,75 +4347,70 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     private fun attemptOnlineHostMigration(curr: DakUiState) {
         val room = curr.privateRoom
-        if (room.roomCode.length != 4 || migrationInFlight) return
+        if (!OnlineProtocol.isValidRoomCode(room.roomCode) || migrationInFlight) return
         migrationInFlight = true
         onlineRoomManager.tryMigrateHost(
             code = room.roomCode,
             expectedOldHostId = room.hostId,
-            newHostId = localPlayerId,
+            newHostId = onlineId(),
             newHostSeat = curr.localSeat,
-        ) { success, authorityHiddenTrumpCode, moves ->
+        ) { success, escrowJson, moves ->
             if (!success) {
                 migrationInFlight = false
                 return@tryMigrateHost
             }
             viewModelScope.launch(bgCodecDispatcher) {
                 var workingState = _uiState.value
-                var workingPure = syncPureStateFromUiState(workingState, _pureState.value.deckQueue)
-                var maxSeq = lastAppliedMoveSeq
-                val engineReplayBatch = ArrayList<EngineAction>()
-                moves.forEach { (mSeq, mJson) ->
-                    val engineDecoded = DakSyncCodec.decodeEngineAction(mJson)
-                    if (engineDecoded != null) {
-                        val (pktSeq, engineAction) = engineDecoded
-                        val seq = if (pktSeq > 0L) pktSeq else mSeq
-                        if (seq > maxSeq) {
-                            engineReplayBatch.add(engineAction)
-                            maxSeq = seq
-                        }
-                    } else {
-                        val decoded = DakSyncCodec.decodeAuthorityMove(mJson)
-                        val seq = decoded?.seq?.takeIf { it > 0L } ?: mSeq
-                        if (seq > maxSeq && decoded != null) {
-                            if (engineReplayBatch.isNotEmpty()) {
-                                val rep = DakPureEngine.replay(workingPure, engineReplayBatch)
-                                if (rep is EngineResult.Success) {
-                                    workingPure = rep.newState
-                                    workingState = applyPureStateToUiStateInstant(workingState, workingPure, workingState.localSeat)
-                                }
-                                engineReplayBatch.clear()
-                            }
-                            workingState = foldMoveIntoStateInstant(workingState, decoded, workingState.localSeat)
-                            workingPure = syncPureStateFromUiState(workingState, workingPure.deckQueue)
-                            maxSeq = seq
-                        }
-                    }
+                // Escrow is the full authoritative snapshot (all hands,
+                // deck, hidden trump), readable by the new host after
+                // takeover. Without it (e.g. rules not yet deployed and
+                // the old host never wrote one, or a stall-migration the
+                // rules rejected escrow for) migration degrades to the
+                // public state + own hand with a reconstructed deck —
+                // documented in docs/ONLINE_SECURITY.md.
+                val escrow = escrowJson?.takeIf { it.isNotBlank() }?.let {
+                    DakSyncCodec.decodeHostEscrow(it, workingState)
                 }
-                if (engineReplayBatch.isNotEmpty()) {
-                    val rep = DakPureEngine.replay(workingPure, engineReplayBatch)
-                    if (rep is EngineResult.Success) {
-                        workingPure = rep.newState
-                        workingState = applyPureStateToUiStateInstant(workingState, workingPure, workingState.localSeat)
-                    }
-                    engineReplayBatch.clear()
+                var foldAfterSeq = lastAppliedMoveSeq
+                if (escrow != null) {
+                    deckQueue = escrow.deckQueue.toMutableList()
+                    workingState = escrow.state.copy(
+                        matchMode = MatchMode.PRIVATE,
+                        localSeat = workingState.localSeat,
+                        playerNames = workingState.playerNames,
+                        teamNames = workingState.teamNames,
+                        seatAvatarBase64 = workingState.seatAvatarBase64,
+                        peerOnlineStatus = workingState.peerOnlineStatus,
+                        remoteHumanSeats = workingState.remoteHumanSeats,
+                        privateRoom = workingState.privateRoom,
+                    )
+                    foldAfterSeq = maxOf(lastAppliedMoveSeq, escrow.moveSeq)
                 }
-                if (!workingState.trump.isRevealed && !authorityHiddenTrumpCode.isNullOrBlank()) {
-                    DakSyncCodec.decodeShortCardCode(authorityHiddenTrumpCode)?.let { hiddenCard ->
-                        workingState = workingState.copy(
-                            trump = workingState.trump.copy(hiddenCard = hiddenCard, suit = hiddenCard.suit)
-                        )
-                        workingPure = workingPure.copy(hiddenTrumpCard = hiddenCard, trumpSuit = hiddenCard.suit)
-                    }
-                }
+                val (foldedState, maxSeq) = foldOnlineMoves(
+                    initial = workingState,
+                    moves = moves,
+                    afterSeq = foldAfterSeq,
+                    mySeat = workingState.localSeat,
+                )
+                workingState = foldedState
+                var workingPure = syncPureStateFromUiState(workingState, deckQueue)
 
                 lastAppliedMoveSeq = maxSeq
                 hostMoveSeq.set(maxSeq)
-                hostStateSeq.set(maxOf(hostStateSeq.get(), workingState.stateSeq))
+                hostStateSeq.set(
+                    maxOf(hostStateSeq.get(), workingState.stateSeq, escrow?.stateSeq ?: 0L),
+                )
 
-                if (workingPure.deckQueue.isNotEmpty()) {
-                    deckQueue = workingPure.deckQueue.toMutableList()
-                } else if (workingState.phase in setOf(GamePhase.DEALING_WAVE_1, GamePhase.BIDDING, GamePhase.HIDE_TRUMP)) {
+                if (escrow == null &&
+                    workingState.phase in setOf(
+                        GamePhase.DEALING_WAVE_1,
+                        GamePhase.BIDDING,
+                        GamePhase.HIDE_TRUMP,
+                    )
+                ) {
                     deckQueue = reconstructMissingDeck(workingState)
+                    workingPure = workingPure.copy(deckQueue = deckQueue.toList())
+                } else {
                     workingPure = workingPure.copy(deckQueue = deckQueue.toList())
                 }
 
@@ -4299,14 +4426,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     privateRoom = workingState.privateRoom.copy(
                         isHost = true,
                         hostSeat = workingState.localSeat,
-                        hostId = localPlayerId,
+                        hostId = onlineId(),
                         statusMessage = "Host migrated to you seamlessly",
                     ),
                 )
 
                 prefsRepo.saveActiveOnlineSessionSync(
                     roomCode = room.roomCode,
-                    playerId = localPlayerId,
+                    playerId = onlineId(),
                     seat = promoted.localSeat,
                     teamId = promoted.localSeat.team,
                     isHost = true,
@@ -4321,7 +4448,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     emitAuthorityMove(
                         DakSyncCodec.AuthorityMove.HostMigrate(
                             newHostSeatIndex = promoted.localSeat.seatIndex,
-                            newHostId = localPlayerId,
+                            newHostId = onlineId(),
                             seq = hostMoveSeq.incrementAndGet(),
                         )
                     )
@@ -4344,19 +4471,57 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 privateRoom = curr.privateRoom.copy(
                     hostId = newHostId,
                     hostSeat = newHostSeat,
-                    isHost = newHostId == localPlayerId,
+                    isHost = newHostId == onlineId(),
                     statusMessage = "Host switched to ${curr.playerNames[newHostSeat] ?: newHostSeat.name}",
                 )
             )
         }
     }
 
-    private fun handleIncomingPacket(packetJson: String, senderEndpointId: String? = null) {
+    private fun handleIncomingPacket(
+        packetJson: String,
+        senderEndpointId: String? = null,
+        senderUid: String? = null,
+    ) {
         viewModelScope.launch(bgCodecDispatcher) {
-            val packet = DakSyncCodec.decodeClientPacket(packetJson) ?: return@launch
+            val decodedPacket = DakSyncCodec.decodeClientPacket(packetJson) ?: return@launch
             val packetTs = DakSyncCodec.extractClientPacketTs(packetJson)
             val clientSeq = runCatching { JSONObject(packetJson).optLong("seq", 0L) }.getOrDefault(0L)
-            val senderPlayerId = DakSyncCodec.extractClientPacketPlayerId(packetJson)
+            val isOnline = _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM
+            // Online identity comes from the lastAction/{uid} path (rules
+            // restrict it to that uid); packet playerId/seat claims are
+            // never trusted (P0-4). Bluetooth keeps endpoint identity.
+            val senderPlayerId = if (isOnline) {
+                senderUid
+            } else {
+                DakSyncCodec.extractClientPacketPlayerId(packetJson)
+            }
+            val derivedSeat = if (isOnline) {
+                OnlineProtocol.seatForUid(playerIdBySeat.toMap(), senderUid.orEmpty())
+            } else {
+                null
+            }
+            if (isOnline && derivedSeat == null) return@launch
+            val packet: DakSyncCodec.ClientPacket = if (isOnline && derivedSeat != null) {
+                when (decodedPacket) {
+                    is DakSyncCodec.ClientPacket.Bid -> decodedPacket.copy(seat = derivedSeat)
+                    is DakSyncCodec.ClientPacket.Pass -> decodedPacket.copy(seat = derivedSeat)
+                    is DakSyncCodec.ClientPacket.HideTrump -> decodedPacket.copy(seat = derivedSeat)
+                    is DakSyncCodec.ClientPacket.PlayCard -> decodedPacket.copy(seat = derivedSeat)
+                    is DakSyncCodec.ClientPacket.ShowTrump -> decodedPacket.copy(seat = derivedSeat)
+                    is DakSyncCodec.ClientPacket.QuickChat -> decodedPacket.copy(seat = derivedSeat)
+                    is DakSyncCodec.ClientPacket.RematchVote -> decodedPacket.copy(seat = derivedSeat)
+                    // Lobby/seat management online goes through RTDB nodes,
+                    // never packets; ignore forged packet versions.
+                    is DakSyncCodec.ClientPacket.JoinHello,
+                    is DakSyncCodec.ClientPacket.MoveSeat,
+                    is DakSyncCodec.ClientPacket.SwapRequest,
+                    is DakSyncCodec.ClientPacket.SwapResponse,
+                    -> return@launch
+                }
+            } else {
+                decodedPacket
+            }
 
             if (_uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM && packetTs > 0L) {
                 val seatForPing = when (packet) {
@@ -4599,8 +4764,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 return "Move not from your seat"
             }
         }
-        // Online: the sender player id must be the one the host seated there.
-        if (!senderPlayerId.isNullOrBlank()) {
+        // Online: sender identity is the uid from the lastAction/{uid}
+        // path and must be exactly the uid seated here. An empty or
+        // mismatched identity never bypasses the check (P0-4).
+        if (room.channel == PrivateChannel.ONLINE_ROOM) {
+            if (!OnlineProtocol.isPacketFromSeat(playerIdBySeat.toMap(), senderPlayerId, seat)) {
+                return "Move not from your seat"
+            }
+        } else if (!senderPlayerId.isNullOrBlank()) {
             val expectedPlayerId = playerIdBySeat[seat]
             if (expectedPlayerId != null && expectedPlayerId != senderPlayerId) {
                 return "Move not from your seat"
@@ -4733,8 +4904,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 nearbyBluetoothManager.sendJsonTo(targetEndpoint, msg)
             }
         } else if (room.channel == PrivateChannel.ONLINE_ROOM) {
-            if (room.roomCode.length == 4) {
-                onlineRoomManager.sendActionRejected(room.roomCode, seat, clientSeq, reason)
+            val targetUid = playerIdBySeat[seat]?.takeIf { it.isNotBlank() }
+            if (OnlineProtocol.isValidRoomCode(room.roomCode) && targetUid != null) {
+                onlineRoomManager.sendActionRejected(
+                    room.roomCode,
+                    targetUid,
+                    seat,
+                    clientSeq,
+                    reason,
+                )
             }
         }
         broadcastAuthoritativeStateIfNeeded()
@@ -4776,15 +4954,90 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * Broadcasts a compact `< 60 byte` `EngineAction` packet (`SR`, `BID`, `PASS`, `TRUMP`, `SHOW`, `PLAY`, `COL`)
      * to all connected Online Room or Nearby Bluetooth peers BEFORE local animation delays.
      */
+    /**
+     * Host -> guests move emission.
+     *
+     * Bluetooth keeps the deterministic EngineAction stream (seed included;
+     * Nearby is a physically-present channel — audit P1-7 tracks its own
+     * hardening). Online (P0-1) the seed and the hidden trump card must
+     * never reach guests, so StartRound/SelectTrump/RevealTrump are
+     * translated to redacted authority moves and each guest's cards are
+     * delivered separately under `private/{uid}`:
+     * - StartRound  -> RoundDeal with NO cards (names/teams/target only)
+     * - SelectTrump -> HideTrump (seat only) + Wave23Deal with NO cards
+     * - RevealTrump -> ShowTrump with the card (legitimate reveal)
+     * Bid/Pass/PlayCard/CollectTrick carry no secret and stay as-is.
+     */
     private fun emitEngineActionMove(action: EngineAction) {
         if (!isActiveMultiplayerHost()) return
         val room = _uiState.value.privateRoom
+        if (room.channel == PrivateChannel.ONLINE_ROOM) {
+            when (action) {
+                is EngineAction.StartRound -> {
+                    val state = _uiState.value
+                    emitAuthorityMove(
+                        DakSyncCodec.AuthorityMove.RoundDeal(
+                            round = action.roundNumber,
+                            dealerIndex = action.dealerSeat,
+                            hostSeatIndex = state.localSeat.seatIndex,
+                            keepHistory = action.keepHistory,
+                            wave1BySeatIndex = emptyMap(),
+                            playerNamesBySeatIndex = state.playerNames
+                                .mapKeys { it.key.seatIndex },
+                            teamXName = state.teamNames[TeamId.X] ?: "Team X",
+                            teamYName = state.teamNames[TeamId.Y] ?: "Team Y",
+                            remoteHumanIndices = remoteHumanSeats.map { it.seatIndex }.toSet(),
+                            seq = hostMoveSeq.incrementAndGet(),
+                            targetScore = if (action.targetScore > 0) {
+                                action.targetScore
+                            } else {
+                                state.matchTargetScore
+                            },
+                        ),
+                    )
+                    distributePrivateHandsOnline()
+                    return
+                }
+                is EngineAction.SelectTrump -> {
+                    emitAuthorityMove(
+                        DakSyncCodec.AuthorityMove.HideTrump(
+                            seatIndex = action.seat,
+                            seq = hostMoveSeq.incrementAndGet(),
+                        ),
+                    )
+                    emitAuthorityMove(
+                        DakSyncCodec.AuthorityMove.Wave23Deal(
+                            round = _uiState.value.roundNumber,
+                            cards32 = emptyList(),
+                            seq = hostMoveSeq.incrementAndGet(),
+                        ),
+                    )
+                    distributePrivateHandsOnline()
+                    return
+                }
+                is EngineAction.RevealTrump -> {
+                    val hiddenCard = _pureState.value.hiddenTrumpCard
+                        ?: _uiState.value.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
+                    if (hiddenCard != null) {
+                        emitAuthorityMove(
+                            DakSyncCodec.AuthorityMove.ShowTrump(
+                                seatIndex = action.seat,
+                                hiddenCardCode = DakSyncCodec.encodeShortCardCode(hiddenCard),
+                                seq = hostMoveSeq.incrementAndGet(),
+                            ),
+                        )
+                        return
+                    }
+                }
+                else -> Unit
+            }
+        }
         val seq = hostMoveSeq.incrementAndGet()
         viewModelScope.launch(bgCodecDispatcher) {
             val json = DakSyncCodec.encodeEngineAction(action, seq = seq)
             when (room.channel) {
                 PrivateChannel.ONLINE_ROOM -> {
-                    if (room.roomCode.length == 4) {
+                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
                         onlineRoomManager.appendMove(room.roomCode, seq, json)
                     }
                 }
@@ -4802,7 +5055,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val json = DakSyncCodec.encodeAuthorityMove(move)
             when (room.channel) {
                 PrivateChannel.ONLINE_ROOM -> {
-                    if (room.roomCode.length == 4) {
+                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
                         onlineRoomManager.appendMove(room.roomCode, move.seq, json)
                     }
                 }
@@ -4810,6 +5063,48 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     nearbyBluetoothManager.broadcastJson(json)
                 }
             }
+        }
+    }
+
+    /** Escrow JSON for the current authoritative (pure) state, or "" to clear. */
+    private fun currentEscrowJson(state: DakUiState, moveSeq: Long, stateSeq: Long): String {
+        if (state.phase == GamePhase.TITLE || state.phase == GamePhase.MATCH_OVER) return ""
+        val pure = _pureState.value
+        val escrowState = applyPureStateToUiStateInstant(state, pure, state.localSeat)
+        return DakSyncCodec.encodeHostEscrow(
+            state = escrowState,
+            deckQueue = pure.deckQueue,
+            moveSeq = moveSeq,
+            stateSeq = stateSeq,
+        )
+    }
+
+    /**
+     * Deal-time private distribution (online host): every guest human seat
+     * gets exactly its own hand under `private/{uid}`, taken from the pure
+     * authoritative state (full wave-1 / post-trump hands even while the
+     * host UI is still animating the deal), plus a fresh escrow snapshot.
+     */
+    private fun distributePrivateHandsOnline() {
+        val state = _uiState.value
+        val room = state.privateRoom
+        if (room.channel != PrivateChannel.ONLINE_ROOM ||
+            !OnlineProtocol.isValidRoomCode(room.roomCode)
+        ) {
+            return
+        }
+        val pure = _pureState.value
+        val handsByUid = mutableMapOf<String, String>()
+        for (seat in remoteHumanSeats.toSet()) {
+            val uid = playerIdBySeat[seat]?.takeIf { it.isNotBlank() } ?: continue
+            val cards = pure.hands[seat.seatIndex].orEmpty()
+            handsByUid[uid] = DakSyncCodec.encodePrivateHand(seat, cards, state.roundNumber)
+            lastBroadcastHandSigBySeat[seat] =
+                "${state.roundNumber}:${cards.joinToString(",") { it.id }}"
+        }
+        val escrowJson = currentEscrowJson(state, hostMoveSeq.get(), hostStateSeq.get())
+        viewModelScope.launch(bgCodecDispatcher) {
+            onlineRoomManager.writePrivateDistribution(room.roomCode, handsByUid, escrowJson)
         }
     }
 
@@ -4823,6 +5118,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val room = state.privateRoom
         val endpointSnapshot = nearbyEndpointBySeat.toMap()
         val hostClockMs = currentAuthorityTimeMs(room.channel)
+        val pureSnapshot = _pureState.value
+        val escrowJson = if (room.channel == PrivateChannel.ONLINE_ROOM) {
+            currentEscrowJson(state, currentMoveSeq, nextSeq)
+        } else {
+            null
+        }
 
         viewModelScope.launch(bgCodecDispatcher) {
             val publicJson = DakSyncCodec.encodeSanitizedPublicState(
@@ -4833,21 +5134,40 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
             val changedHandsBySeat = mutableMapOf<SeatId, String>()
             for (seat in SeatId.entries) {
-                val cards = state.hands[seat].orEmpty()
+                // Online private hands come from the pure authoritative
+                // state (never a mid-animation UI hand); Bluetooth keeps
+                // the UI hand so its wave animation timing is unchanged.
+                val cards = if (room.channel == PrivateChannel.ONLINE_ROOM) {
+                    pureSnapshot.hands[seat.seatIndex].orEmpty()
+                } else {
+                    state.hands[seat].orEmpty()
+                }
                 val sig = "${state.roundNumber}:${cards.joinToString(",") { it.id }}"
                 if (includeStaticMeta || lastBroadcastHandSigBySeat[seat] != sig) {
                     lastBroadcastHandSigBySeat[seat] = sig
-                    changedHandsBySeat[seat] = DakSyncCodec.encodePrivateHand(seat, cards)
+                    changedHandsBySeat[seat] =
+                        DakSyncCodec.encodePrivateHand(seat, cards, state.roundNumber)
                 }
             }
 
             when (room.channel) {
                 PrivateChannel.ONLINE_ROOM -> {
-                    if (room.roomCode.length == 4) {
+                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
+                        // Each guest's hand goes only to their own uid node;
+                        // bot/host seats have no private node (escrow covers
+                        // host migration).
+                        val handsByUid = mutableMapOf<String, String>()
+                        for ((seat, handJson) in changedHandsBySeat) {
+                            if (seat !in humanSeatsSnapshot) continue
+                            val uid = playerIdBySeat[seat]?.takeIf { it.isNotBlank() }
+                                ?: continue
+                            handsByUid[uid] = handJson
+                        }
                         onlineRoomManager.broadcastSanitizedState(
                             code = room.roomCode,
                             publicStateJson = publicJson,
-                            changedPrivateHandsBySeat = changedHandsBySeat,
+                            changedPrivateHandsByUid = handsByUid,
+                            escrowJson = escrowJson,
                         )
                     }
                 }
@@ -4873,18 +5193,24 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val clientSeq = snapshot.stateSeq
         lastClientActionElapsedMs = SystemClock.elapsedRealtime()
         val sentTs = if (room.channel == PrivateChannel.ONLINE_ROOM) onlineRoomManager.currentServerTimeMs() else 0L
+        // Informational only online: the host derives identity from the
+        // lastAction/{uid} path and ignores this field (P0-4).
+        val senderId = if (room.channel == PrivateChannel.ONLINE_ROOM) {
+            onlineId()
+        } else {
+            localPlayerId
+        }
         viewModelScope.launch(bgCodecDispatcher) {
             val json = DakSyncCodec.encodeClientPacket(
                 packet = packet,
                 sentServerTs = sentTs,
                 clientStateSeq = clientSeq,
-                senderPlayerId = localPlayerId,
+                senderPlayerId = senderId,
             )
             when (room.channel) {
                 PrivateChannel.ONLINE_ROOM -> {
-                    if (room.roomCode.length == 4) {
-                        val key = "${System.currentTimeMillis()}_${packetCounter++}_${localPlayerId.takeLast(4)}"
-                        onlineRoomManager.sendPacket(room.roomCode, key, json)
+                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
+                        onlineRoomManager.sendPacket(room.roomCode, json)
                     }
                 }
                 PrivateChannel.BLUETOOTH_NEARBY -> nearbyBluetoothManager.broadcastJson(json)
@@ -5116,15 +5442,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val room = curr.privateRoom
         val mySeat = room.localSeat
         val myName = curr.localPlayerName.trim()
-        if (room.channel == PrivateChannel.ONLINE_ROOM && room.isHost && room.isConnected && room.roomCode.length == 4) {
+        if (room.channel == PrivateChannel.ONLINE_ROOM && room.isHost && room.isConnected && OnlineProtocol.isValidRoomCode(room.roomCode)) {
             prefsRepo.saveActiveOnlineSessionSync(
                 roomCode = room.roomCode,
-                playerId = localPlayerId,
+                playerId = onlineId(),
                 seat = mySeat,
                 teamId = mySeat.team,
                 isHost = true,
             )
-            onlineRoomManager.markMatchStarted(room.roomCode, localPlayerId)
+            onlineRoomManager.markMatchStarted(room.roomCode, onlineId())
         } else if (room.channel == PrivateChannel.BLUETOOTH_NEARBY && room.isHost) {
             nearbyBluetoothManager.stopLobbyDiscoveryAndAdvertising()
         }
@@ -5155,7 +5481,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 remoteHumanSeats = remoteHumanSeats.toSet(),
                 privateRoom = it.privateRoom.copy(
                     hostSeat = mySeat,
-                    hostId = localPlayerId,
+                    hostId = if (room.channel == PrivateChannel.ONLINE_ROOM) {
+                        onlineId()
+                    } else {
+                        localPlayerId
+                    },
                     pendingSwapRequest = null,
                 ),
             )
@@ -5200,10 +5530,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 prefsRepo.resetMatchProgress()
                 prefsRepo.clearOfflineMatch()
             }
-        } else if (curr.privateRoom.channel == PrivateChannel.ONLINE_ROOM && curr.privateRoom.roomCode.length == 4) {
+        } else if (curr.privateRoom.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(curr.privateRoom.roomCode)) {
             prefsRepo.saveActiveOnlineSessionSync(
                 roomCode = curr.privateRoom.roomCode,
-                playerId = localPlayerId,
+                playerId = onlineId(),
                 seat = curr.localSeat,
                 teamId = curr.localSeat.team,
                 isHost = curr.privateRoom.isHost,
@@ -5211,7 +5541,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             viewModelScope.launch {
                 prefsRepo.saveActiveOnlineSession(
                     roomCode = curr.privateRoom.roomCode,
-                    playerId = localPlayerId,
+                    playerId = onlineId(),
                     seat = curr.localSeat,
                     isHost = curr.privateRoom.isHost,
                 )
@@ -5526,13 +5856,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         if (mode == MatchMode.PRIVATE && _uiState.value.privateRoom.isHost && _uiState.value.privateRoom.isConnected) {
             val room = _uiState.value.privateRoom
-            if (room.channel == PrivateChannel.ONLINE_ROOM && room.roomCode.length == 4) {
+            if (room.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(room.roomCode)) {
                 onlineRoomManager.clearMovesForNewRound(room.roomCode)
                 prefsRepo.saveHostDeckBackupSync(DakSyncCodec.encodeDeckList(deckQueue))
             }
             hostMoveSeq.set(0L)
             lastAppliedMoveSeq = 0L
-            // Broadcast compact < 60B EngineAction.StartRound ("SR") packet BEFORE local deal animation
+            // Broadcast the round-start move BEFORE local deal animation.
+            // Online this is a redacted RoundDeal (no seed/cards, P0-1);
+            // Bluetooth keeps the deterministic StartRound packet.
             emitEngineActionMove(startAction)
         }
 
@@ -5879,13 +6211,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         // Broadcast compact < 60B TRUMP packet BEFORE local animation delays
         if (isActiveMultiplayerHost()) {
-            val room = curr.privateRoom
-            if (room.channel == PrivateChannel.ONLINE_ROOM && room.roomCode.length == 4) {
-                onlineRoomManager.storeAuthorityHiddenTrump(
-                    room.roomCode,
-                    DakSyncCodec.encodeShortCardCode(selectedEvent.hiddenCard),
-                )
-            }
+            // Online: emitEngineActionMove translates this to a redacted
+            // HideTrump + Wave23Deal and distributes private hands; the
+            // hidden card itself only ever goes into the host escrow.
             emitEngineActionMove(
                 EngineAction.SelectTrump(
                     seat = seat.seatIndex,
@@ -6015,6 +6343,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (isActiveMultiplayerHost()) {
                 emitEngineActionMove(revealAction)
             }
+        } else if (isActiveMultiplayerHost() &&
+            curr.privateRoom.channel == PrivateChannel.ONLINE_ROOM
+        ) {
+            // Trick-13 auto-reveal: online guests have no seed/pure state
+            // to derive the card from, so the host must send the reveal.
+            emitEngineActionMove(EngineAction.RevealTrump(seat = triggeredBy.seatIndex))
         }
 
         sfx.playTrumpReveal()
@@ -6783,10 +7117,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         showSeatReaction(localSeat, cleanText)
         when (room.channel) {
             PrivateChannel.ONLINE_ROOM -> {
-                if (room.roomCode.length == 4) {
-                    val chatId = "${localPlayerId}_${System.currentTimeMillis()}_${quickChatCounter++}"
+                if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
+                    val chatId = "${onlineId()}_${System.currentTimeMillis()}_${quickChatCounter++}"
                     ignoredQuickChatIds.add(chatId)
-                    onlineRoomManager.sendQuickChat(room.roomCode, chatId, localSeat, cleanText)
+                    onlineRoomManager.sendQuickChat(room.roomCode, chatId, cleanText)
                 }
             }
             PrivateChannel.BLUETOOTH_NEARBY -> {

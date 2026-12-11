@@ -53,6 +53,7 @@ import com.barshon.dak.network.AdMobManager
 import com.barshon.dak.network.AppCheckProvider
 import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.DakMessagingService
+import com.barshon.dak.network.OnlineProtocol
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.UpdateManager
 import com.barshon.dak.ui.components.AppUpdateModal
@@ -215,8 +216,8 @@ class MainActivity : ComponentActivity() {
             else -> uri.getQueryParameter("room")
                 ?: uri.pathSegments.firstOrNull()
         } ?: return null
-        val code = rawCode.trim()
-        return code.takeIf { it.length == 4 && it.all { ch -> ch.isDigit() } }
+        val code = OnlineProtocol.normalizeRoomCode(rawCode)
+        return code.takeIf { OnlineProtocol.isValidRoomCode(it) }
     }
 
     override fun onStart() {
@@ -390,7 +391,7 @@ fun DakGameRoot(
     // Open Online Room Join flow directly when launched via a dak:// invite deep link
     LaunchedEffect(state.pendingInviteRoomCode, state.phase, state.isPrefsLoaded, showLaunchWelcome) {
         val inviteCode = state.pendingInviteRoomCode ?: return@LaunchedEffect
-        if (inviteCode.length == 4 && state.phase == GamePhase.TITLE) {
+        if (OnlineProtocol.isValidRoomCode(inviteCode) && state.phase == GamePhase.TITLE) {
             if (state.isPrefsLoaded && state.localPlayerName.isNotBlank()) {
                 showLaunchWelcome = false
                 privateLobbyOpen = true

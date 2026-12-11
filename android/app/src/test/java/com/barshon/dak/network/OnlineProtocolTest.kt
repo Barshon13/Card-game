@@ -1,0 +1,227 @@
+package com.barshon.dak.network
+
+import com.barshon.dak.engine.Card
+import com.barshon.dak.engine.DakUiState
+import com.barshon.dak.engine.GamePhase
+import com.barshon.dak.engine.SeatId
+import com.barshon.dak.engine.Suit
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.random.Random
+
+/**
+ * P0-1..P0-4 online security: protocol/code helpers, redacted authority
+ * moves (no seed, no hidden trump, no other hands on the public stream),
+ * and the host escrow snapshot round-trip.
+ */
+class OnlineProtocolTest {
+
+    @Test
+    fun roomCodeIsSixUnambiguousChars() {
+        repeat(200) {
+            val code = OnlineProtocol.generateRoomCode(Random(it))
+            assertEquals(6, code.length)
+            assertTrue(code.all { ch -> ch in OnlineProtocol.ROOM_CODE_ALPHABET })
+            assertTrue(OnlineProtocol.isValidRoomCode(code))
+        }
+        // Ambiguous glyphs are never valid.
+        assertFalse(OnlineProtocol.isValidRoomCode("ABC10O"))
+        assertFalse(OnlineProtocol.isValidRoomCode("ABCIL2"))
+        // Old 4-digit codes are rejected.
+        assertFalse(OnlineProtocol.isValidRoomCode("1234"))
+        assertFalse(OnlineProtocol.isValidRoomCode(""))
+        assertFalse(OnlineProtocol.isValidRoomCode("ABCDEFG"))
+    }
+
+    @Test
+    fun roomCodeNormalizationAcceptsCopiedShareText() {
+        assertEquals("ABCDEF", OnlineProtocol.normalizeRoomCode(" abc-def "))
+        assertEquals("ABCDEF", OnlineProtocol.normalizeRoomCode("ABC DEF"))
+        assertTrue(OnlineProtocol.isValidRoomCode("abc-def"))
+    }
+
+    @Test
+    fun protocolRangeRejectsOldAndFutureRooms() {
+        assertFalse(OnlineProtocol.isProtocolCompatible(0)) // pre-v26 room, no field
+        assertFalse(OnlineProtocol.isProtocolCompatible(1)) // seed-broadcast protocol
+        assertTrue(OnlineProtocol.isProtocolCompatible(OnlineProtocol.PROTOCOL_VERSION))
+        assertFalse(OnlineProtocol.isProtocolCompatible(99))
+    }
+
+    @Test
+    fun packetIdentityComesFromUidSeatMappingOnly() {
+        val seats = mapOf(
+            SeatId.SOUTH to "host-uid",
+            SeatId.WEST to "guest-uid",
+            SeatId.NORTH to "bot_north",
+        )
+        assertEquals(SeatId.WEST, OnlineProtocol.seatForUid(seats, "guest-uid"))
+        assertNull(OnlineProtocol.seatForUid(seats, "stranger"))
+        assertNull(OnlineProtocol.seatForUid(seats, ""))
+
+        assertTrue(OnlineProtocol.isPacketFromSeat(seats, "guest-uid", SeatId.WEST))
+        // Claiming another seat never passes, whatever the packet says.
+        assertFalse(OnlineProtocol.isPacketFromSeat(seats, "guest-uid", SeatId.SOUTH))
+        assertFalse(OnlineProtocol.isPacketFromSeat(seats, "guest-uid", SeatId.NORTH))
+        // Empty/unknown identity never bypasses (the old P0-4 hole).
+        assertFalse(OnlineProtocol.isPacketFromSeat(seats, null, SeatId.WEST))
+        assertFalse(OnlineProtocol.isPacketFromSeat(seats, "", SeatId.WEST))
+        assertFalse(OnlineProtocol.isPacketFromSeat(seats, "stranger", SeatId.WEST))
+    }
+
+    @Test
+    fun chooseOpenSeatPrefersWestAndReportsFull() {
+        assertEquals(SeatId.WEST, OnlineProtocol.chooseOpenSeat(setOf(SeatId.SOUTH)))
+        assertEquals(
+            SeatId.EAST,
+            OnlineProtocol.chooseOpenSeat(setOf(SeatId.SOUTH, SeatId.WEST, SeatId.NORTH)),
+        )
+        assertNull(OnlineProtocol.chooseOpenSeat(SeatId.entries.toSet()))
+    }
+
+    @Test
+    fun humanCapRollbackIsDeterministic() {
+        val joined = mapOf("host" to 100L, "guest-a" to 200L, "guest-b" to 300L)
+        assertFalse(OnlineProtocol.shouldRollbackJoin(joined, cap = 2, myUid = "host"))
+        assertFalse(OnlineProtocol.shouldRollbackJoin(joined, cap = 2, myUid = "guest-a"))
+        assertTrue(OnlineProtocol.shouldRollbackJoin(joined, cap = 2, myUid = "guest-b"))
+        assertFalse(OnlineProtocol.shouldRollbackJoin(joined, cap = 4, myUid = "guest-b"))
+        // Tie on joinedAt breaks by uid, same answer on every device.
+        val tied = mapOf("b-uid" to 100L, "a-uid" to 100L, "c-uid" to 100L)
+        assertFalse(OnlineProtocol.shouldRollbackJoin(tied, cap = 2, myUid = "a-uid"))
+        assertTrue(OnlineProtocol.shouldRollbackJoin(tied, cap = 2, myUid = "c-uid"))
+    }
+
+    @Test
+    fun escrowReadableOnlyByHostOrSeatedWhileHostOffline() {
+        val seated = setOf("host-uid", "guest-uid")
+        assertTrue(OnlineProtocol.canReadEscrow("host-uid", "host-uid", seated, hostOnline = true))
+        assertTrue(OnlineProtocol.canReadEscrow("host-uid", "host-uid", seated, hostOnline = false))
+        // The P0-1 leak: a seated guest must not read it while host is live.
+        assertFalse(OnlineProtocol.canReadEscrow("guest-uid", "host-uid", seated, hostOnline = true))
+        // Migration window: host offline, seated guest may take over.
+        assertTrue(OnlineProtocol.canReadEscrow("guest-uid", "host-uid", seated, hostOnline = false))
+        assertFalse(OnlineProtocol.canReadEscrow("stranger", "host-uid", seated, hostOnline = false))
+        assertFalse(OnlineProtocol.canReadEscrow(null, "host-uid", seated, hostOnline = false))
+        assertFalse(OnlineProtocol.canReadEscrow("", "host-uid", seated, hostOnline = false))
+    }
+
+    private fun card(suit: Suit, rank: Int) =
+        Card(id = "${suit.name.lowercase()}-$rank", suit = suit, rank = rank)
+
+    @Test
+    fun redactedRoundDealCarriesNoCardsOrSeed() {
+        val move = DakSyncCodec.AuthorityMove.RoundDeal(
+            round = 2,
+            dealerIndex = 1,
+            hostSeatIndex = 0,
+            keepHistory = true,
+            wave1BySeatIndex = emptyMap(),
+            playerNamesBySeatIndex = mapOf(0 to "Host", 3 to "Guest"),
+            teamXName = "Team X",
+            teamYName = "Team Y",
+            remoteHumanIndices = setOf(3),
+            seq = 7L,
+            targetScore = 50,
+        )
+        val json = DakSyncCodec.encodeAuthorityMove(move)
+        // No seed field, no card codes anywhere in the public packet.
+        assertFalse(json.contains("\"sd\""))
+        for (suit in Suit.entries) {
+            for (rank in 2..14) {
+                val code = DakSyncCodec.encodeShortCardCode(card(suit, rank))
+                assertFalse("leaked $code in $json", json.contains("\"$code\""))
+            }
+        }
+        val decoded = DakSyncCodec.decodeAuthorityMove(json)
+            as DakSyncCodec.AuthorityMove.RoundDeal
+        assertEquals(2, decoded.round)
+        assertEquals(50, decoded.targetScore)
+        assertTrue(decoded.wave1BySeatIndex.values.all { it.isEmpty() })
+    }
+
+    @Test
+    fun redactedWave23AndHideTrumpCarryNoCards() {
+        val wave = DakSyncCodec.encodeAuthorityMove(
+            DakSyncCodec.AuthorityMove.Wave23Deal(round = 1, cards32 = emptyList(), seq = 9L),
+        )
+        val decodedWave = DakSyncCodec.decodeAuthorityMove(wave)
+            as DakSyncCodec.AuthorityMove.Wave23Deal
+        assertTrue(decodedWave.cards32.isEmpty())
+
+        val hide = DakSyncCodec.encodeAuthorityMove(
+            DakSyncCodec.AuthorityMove.HideTrump(seatIndex = 3, seq = 8L),
+        )
+        assertFalse(hide.contains("\"c\""))
+        val decodedHide = DakSyncCodec.decodeAuthorityMove(hide)
+            as DakSyncCodec.AuthorityMove.HideTrump
+        assertEquals(3, decodedHide.seatIndex)
+    }
+
+    @Test
+    fun showTrumpRevealCarriesTheCardOnlyOnReveal() {
+        val hidden = card(Suit.HEARTS, 14)
+        val json = DakSyncCodec.encodeAuthorityMove(
+            DakSyncCodec.AuthorityMove.ShowTrump(
+                seatIndex = 3,
+                hiddenCardCode = DakSyncCodec.encodeShortCardCode(hidden),
+                seq = 20L,
+            ),
+        )
+        val decoded = DakSyncCodec.decodeAuthorityMove(json)
+            as DakSyncCodec.AuthorityMove.ShowTrump
+        assertEquals("AH", decoded.hiddenCardCode)
+    }
+
+    @Test
+    fun privateHandRoundTagRoundTrips() {
+        val hand = listOf(card(Suit.SPADES, 14), card(Suit.CLUBS, 7))
+        val json = DakSyncCodec.encodePrivateHand(SeatId.WEST, hand, round = 3)
+        assertEquals(3, DakSyncCodec.extractPrivateHandRound(json))
+        val (seat, cards) = DakSyncCodec.decodePrivateHand(json)!!
+        assertEquals(SeatId.WEST, seat)
+        assertEquals(hand.map { it.id }, cards.map { it.id })
+        // Legacy hands without a round tag read as round 0.
+        val legacy = DakSyncCodec.encodePrivateHand(SeatId.WEST, hand)
+        assertEquals(0, DakSyncCodec.extractPrivateHandRound(legacy))
+    }
+
+    @Test
+    fun hostEscrowRoundTripsFullState() {
+        val pool = Suit.entries
+            .flatMap { suit -> (2..14).map { rank -> card(suit, rank) } }
+            .toMutableList()
+        fun take(n: Int): List<Card> = List(n) { pool.removeAt(0) }
+        val hands = SeatId.entries.associateWith { take(5) }
+        val deck = pool.toList()
+        val state = DakUiState(
+            phase = GamePhase.BIDDING,
+            roundNumber = 2,
+            dealerSeat = SeatId.EAST,
+            hands = hands,
+            biddingOrder = listOf(SeatId.NORTH, SeatId.WEST, SeatId.SOUTH, SeatId.EAST),
+            currentBidderIndex = 0,
+            activeTurnSeat = SeatId.NORTH,
+            matchTargetScore = 50,
+        )
+        val json = DakSyncCodec.encodeHostEscrow(state, deck, moveSeq = 42L, stateSeq = 17L)
+        val escrow = DakSyncCodec.decodeHostEscrow(json, DakUiState())
+        assertNotNull(escrow)
+        assertEquals(42L, escrow!!.moveSeq)
+        assertEquals(17L, escrow.stateSeq)
+        assertEquals(32, escrow.deckQueue.size)
+        for (seat in SeatId.entries) {
+            assertEquals(
+                hands[seat]!!.map { it.id }.toSet(),
+                escrow.state.hands[seat]!!.map { it.id }.toSet(),
+            )
+        }
+        // Corrupt / foreign payloads decode to null, never a half state.
+        assertNull(DakSyncCodec.decodeHostEscrow("{\"v\":2}", DakUiState()))
+        assertNull(DakSyncCodec.decodeHostEscrow("not json", DakUiState()))
+    }
+}

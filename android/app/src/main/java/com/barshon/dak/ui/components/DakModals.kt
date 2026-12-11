@@ -133,6 +133,7 @@ import com.barshon.dak.engine.NearbyDiscoveredHost
 import com.barshon.dak.engine.PrivateChannel
 import com.barshon.dak.engine.PrivateFormat
 import com.barshon.dak.engine.PrivateRoomState
+import com.barshon.dak.network.OnlineProtocol
 import com.barshon.dak.engine.RoundHistoryEntry
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.TableTheme
@@ -2374,7 +2375,7 @@ fun PrivateLobbyModal(
                         PrivateChannel.BLUETOOTH_NEARBY -> "Host (Nearby Radar)"
                     },
                     false to when (room.channel) {
-                        PrivateChannel.ONLINE_ROOM -> "Join by 4-Digit Code"
+                        PrivateChannel.ONLINE_ROOM -> "Join by 6-Character Code"
                         PrivateChannel.BLUETOOTH_NEARBY -> "Join (Scan Nearby)"
                     },
                 )
@@ -2494,7 +2495,7 @@ fun PrivateLobbyModal(
                                 .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                         ) {
-                            if (room.isConnected && room.roomCode.length == 4) {
+                            if (room.isConnected && OnlineProtocol.isValidRoomCode(room.roomCode)) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2590,8 +2591,9 @@ fun PrivateLobbyModal(
                                 OutlinedTextField(
                                     value = room.joinCodeInput,
                                     onValueChange = { raw ->
-                                        val digits = raw.filter { it.isDigit() }.take(4)
-                                        onUpdateRoom { it.copy(joinCodeInput = digits, errorMessage = null) }
+                                        val code = OnlineProtocol.normalizeRoomCode(raw)
+                                            .take(OnlineProtocol.ROOM_CODE_LENGTH)
+                                        onUpdateRoom { it.copy(joinCodeInput = code, errorMessage = null) }
                                     },
                                     singleLine = true,
                                     label = { Text(strings.enterFourDigitCode, fontSize = 10.sp) },
@@ -2605,14 +2607,14 @@ fun PrivateLobbyModal(
                                 )
                                 Button(
                                     onClick = { onJoinOnlineRoom(room.joinCodeInput) },
-                                    enabled = !room.isBusy && room.joinCodeInput.length == 4,
+                                    enabled = !room.isBusy && OnlineProtocol.isValidRoomCode(room.joinCodeInput),
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB), contentColor = Color.White),
                                     shape = RoundedCornerShape(10.dp),
                                 ) {
                                     Text(if (room.isBusy) strings.joining else strings.joinRoom, fontSize = 11.5.sp, fontWeight = FontWeight.Black)
                                 }
                             }
-                            if (!room.isConnected && room.lastOnlineRoomCode.length == 4) {
+                            if (!room.isConnected && OnlineProtocol.isValidRoomCode(room.lastOnlineRoomCode)) {
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))

@@ -22,23 +22,38 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.random.Random
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Low-latency Firebase Realtime Database Online Room Manager (`rooms/{code}`):
- * - Explicit regional `DATABASE_URL` (`asia-southeast1`) + 10s connect timeout
- * - Zero-lag move-only delta streaming under `moves/{seq}` (`ChildEventListener`) + compact checkpoint `gameState`
- * - Open Lobby free seat selection, non-blocking Swap Requests, Team Shuffle & match-start hard-lock
- * - Automatic Host Migration via Firebase RTDB atomic transaction on `hostId`
- * - Multiplayer Protocol Version Lock (`appVersionCode`) blocking mismatched versions gracefully
+ * Low-latency Firebase Realtime Database Online Room Manager (`rooms/{code}`).
+ *
+ * Security model (P0-1..P0-4, protocol v2 — see OnlineProtocol and
+ * docs/ONLINE_SECURITY.md):
+ * - Identity IS the anonymous Firebase Auth uid. Online create/join/rejoin
+ *   fail with a clear error when sign-in fails; there is no fallback to a
+ *   forgeable locally generated id, and no plaintext reclaim token is ever
+ *   written to the readable tree. Seat reclaim is bound to the uid.
+ * - Guest writes are scoped to uid-owned nodes (`lastAction/{uid}/...`,
+ *   `quickChat/{uid}`, `alerts/{uid}/...`, `players/{uid}`); the host
+ *   derives the sender's seat from the uid path, never from packet fields.
+ * - Private hands live under `private/{uid}` (own hand only); the full
+ *   authoritative snapshot lives under `escrow`, readable per rules only
+ *   by the host (or a seated player while the host is offline, for
+ *   migration). The round seed and the hidden trump card are never sent
+ *   to guests. Residual: the host device necessarily knows every hand
+ *   (host-authoritative, no server) — see docs.
+ * - Room codes are 6 unambiguous alphanumeric chars (~887M possibilities).
+ * - Rooms carry `protocolVersion`; join accepts a supported range, not an
+ *   exact app-version lock. Old-protocol rooms get a clear mismatch error.
+ * - Seat claims are transactional on `seats/{SEAT}`; host migration is a
+ *   transaction on `hostId`.
  */
 class OnlineRoomManager(
     private val context: Context,
     private val onStateReceived: (String) -> Unit,
     private val onPrivateHandReceived: (String) -> Unit,
-    private val onPacketReceived: (String) -> Unit,
+    private val onPacketReceived: (senderUid: String, json: String) -> Unit,
     private val onLobbyPlayersChanged: (
         players: Map<SeatId, String>,
         presence: Map<SeatId, Boolean>,
@@ -60,12 +75,13 @@ class OnlineRoomManager(
     private val onRoomDismissed: (reason: String) -> Unit = {},
     private val onVersionMismatch: (String) -> Unit = {},
     private val onActionRejected: (String) -> Unit = {},
+    private val onIdentityResolved: (uid: String) -> Unit = {},
     private val onError: (String) -> Unit,
 ) {
     companion object {
         private const val DATABASE_URL = "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
         private const val CONNECTION_TIMEOUT_MS = 10_000L
-        private const val AUTH_TIMEOUT_MS = 5_000L
+        private const val AUTH_TIMEOUT_MS = 10_000L
         private const val ROOM_EXPIRY_MS = 2 * 60 * 60 * 1000L
     }
 
@@ -138,11 +154,13 @@ class OnlineRoomManager(
     private var actionRejectionsListener: ChildEventListener? = null
     private var alertsRef: DatabaseReference? = null
     private var alertsListener: ChildEventListener? = null
+    // Nested per-uid child listeners (lastAction/{uid}/..., alerts/{uid}/...)
+    private val nestedListeners = mutableMapOf<String, Pair<DatabaseReference, ChildEventListener>>()
+    private val seenQuickChatIds = HashSet<String>()
 
     private val seenAlertKeys = HashSet<String>()
     private val seenMoveKeys = HashSet<String>()
     private var listenStartedServerMs: Long = 0L
-    private var lastSeenQuickChatId: String? = null
     private var lastDispatchedStateJson: String? = null
     private var dismissedNotified = AtomicBoolean(false)
 
@@ -163,51 +181,177 @@ class OnlineRoomManager(
 
     fun currentServerTimeMs(): Long = System.currentTimeMillis() + serverTimeOffsetMs
 
+    /** The signed-in anonymous uid, or null when there is no session yet. */
+    fun currentUid(): String? = runCatching {
+        if (FirebaseApp.getApps(context).isEmpty()) null
+        else FirebaseAuth.getInstance().currentUser?.uid?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
     /**
-     * Silently ensures an anonymous Firebase Auth session before online room
-     * operations, so Realtime Database rules can require authentication later.
-     * Never blocks play: proceeds immediately when already signed in, and on
-     * BOTH success and failure (or after [AUTH_TIMEOUT_MS]) otherwise — while
-     * rules are not yet deployed, auth must not break online rooms. No UI and
-     * no uid/token logging; the continuation runs exactly once.
+     * Ensures an anonymous Firebase Auth session and reports the uid.
+     * The uid IS the online identity (P0-2/P0-3/P0-4): callers must fail
+     * the operation when this reports null instead of falling back to a
+     * locally generated, forgeable id. The continuation runs exactly once;
+     * a sign-in that completes after the timeout still resolves the
+     * identity for the next attempt.
      */
-    private fun ensureAnonymousSignIn(continuation: () -> Unit) {
+    private fun ensureAnonymousSignIn(continuation: (uid: String?) -> Unit) {
         val proceeded = AtomicBoolean(false)
-        fun proceedOnce() {
+        fun proceedOnce(uid: String?) {
+            if (uid != null) onIdentityResolved(uid)
             if (proceeded.compareAndSet(false, true)) {
-                continuation()
+                continuation(uid)
             }
         }
         runCatching {
             if (FirebaseApp.getApps(context).isEmpty()) {
-                proceedOnce()
+                proceedOnce(null)
                 return
             }
             val auth = FirebaseAuth.getInstance()
-            if (auth.currentUser != null) {
-                proceedOnce()
+            val existing = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+            if (existing != null) {
+                proceedOnce(existing)
                 return
             }
-            mainHandler.postDelayed({ proceedOnce() }, AUTH_TIMEOUT_MS)
-            auth.signInAnonymously().addOnCompleteListener { proceedOnce() }
-        }.onFailure { proceedOnce() }
+            mainHandler.postDelayed({ proceedOnce(currentUid()) }, AUTH_TIMEOUT_MS)
+            auth.signInAnonymously().addOnCompleteListener { task ->
+                proceedOnce(
+                    if (task.isSuccessful) {
+                        task.result?.user?.uid?.takeIf { it.isNotBlank() } ?: currentUid()
+                    } else {
+                        null
+                    },
+                )
+            }
+        }.onFailure { proceedOnce(null) }
     }
 
-    private fun getOrCreatePlayerToken(): String? {
-        return runCatching {
-            val preferences = context.getSharedPreferences("dak_device_identity_prefs", Context.MODE_PRIVATE)
-            preferences.getString("player_token", null)?.takeIf { it.isNotBlank() }?.let { return@runCatching it }
-            val token = UUID.randomUUID().toString()
-            if (preferences.edit().putString("player_token", token).commit()) token else null
-        }.getOrNull()
+    /** Runs [block] with the uid, or reports a clear sign-in error. */
+    private fun requireUid(block: (uid: String) -> Unit) {
+        ensureAnonymousSignIn { uid ->
+            if (uid == null) {
+                onError(
+                    "Online play needs a secure guest sign-in, which failed. " +
+                        "Check your internet connection and try again.",
+                )
+            } else {
+                block(uid)
+            }
+        }
     }
 
-    private fun isRoomExpired(snapshot: DataSnapshot): Boolean {
-        val expiresAt = snapshot.child("expiresAt").getValue(Long::class.java)
-            ?: snapshot.child("createdAt").getValue(Long::class.java)?.plus(ROOM_EXPIRY_MS)
-            ?: return false
-        return expiresAt <= currentServerTimeMs()
+    /**
+     * Targeted multi-child read: fetches each named child of [ref]
+     * individually instead of the whole room, so database rules never need
+     * a whole-room read grant (which would expose private hands/escrow).
+     * A failed child (e.g. rules deny escrow to a guest) arrives as null.
+     */
+    private fun fetchChildren(
+        ref: DatabaseReference,
+        names: List<String>,
+        onDone: (Map<String, DataSnapshot?>) -> Unit,
+    ) {
+        if (names.isEmpty()) {
+            onDone(emptyMap())
+            return
+        }
+        val results = mutableMapOf<String, DataSnapshot?>()
+        val remaining = AtomicInteger(names.size)
+        val finished = AtomicBoolean(false)
+        fun oneDone(name: String, snap: DataSnapshot?) {
+            synchronized(results) { results[name] = snap }
+            if (remaining.decrementAndGet() == 0 && finished.compareAndSet(false, true)) {
+                onDone(synchronized(results) { results.toMap() })
+            }
+        }
+        names.forEach { name ->
+            runCatching {
+                ref.child(name).get()
+                    .addOnSuccessListener { snap -> oneDone(name, snap) }
+                    .addOnFailureListener { oneDone(name, null) }
+            }.onFailure { oneDone(name, null) }
+        }
     }
+
+    /** Public room metadata + roster, read without touching private nodes. */
+    private data class RoomMeta(
+        val exists: Boolean,
+        val status: String,
+        val hostId: String,
+        val hostSeat: SeatId,
+        val mode: String,
+        val appVersionCode: Int,
+        val protocolVersion: Int,
+        val teamXName: String,
+        val teamYName: String,
+        val createdAt: Long?,
+        val expiresAt: Long?,
+        val dismissReason: String?,
+        val playersSnap: DataSnapshot?,
+        val seatsSnap: DataSnapshot?,
+    ) {
+        fun isExpired(nowMs: Long): Boolean {
+            val expiry = expiresAt ?: createdAt?.plus(ROOM_EXPIRY_MS) ?: return false
+            return expiry <= nowMs
+        }
+    }
+
+    private fun fetchRoomMeta(
+        ref: DatabaseReference,
+        includeRoster: Boolean = true,
+        onDone: (RoomMeta) -> Unit,
+    ) {
+        val names = mutableListOf(
+            "status", "hostId", "hostSeat", "mode", "appVersionCode",
+            "protocolVersion", "teamXName", "teamYName", "createdAt",
+            "expiresAt", "dismissReason",
+        )
+        if (includeRoster) {
+            names.add("players")
+            names.add("seats")
+        }
+        fetchChildren(ref, names) { map ->
+            fun str(name: String): String? =
+                map[name]?.takeIf { it.exists() }?.getValue(String::class.java)
+            fun long(name: String): Long? =
+                map[name]?.takeIf { it.exists() }?.getValue(Long::class.java)
+            val status = str("status")
+            val hostId = str("hostId")
+            onDone(
+                RoomMeta(
+                    exists = status != null || hostId != null,
+                    status = status ?: "LOBBY",
+                    hostId = hostId.orEmpty(),
+                    hostSeat = str("hostSeat")?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
+                        ?: SeatId.SOUTH,
+                    mode = str("mode") ?: "2_HUMANS_2_BOTS",
+                    appVersionCode = map["appVersionCode"]?.takeIf { it.exists() }
+                        ?.getValue(Int::class.java) ?: 0,
+                    protocolVersion = map["protocolVersion"]?.takeIf { it.exists() }
+                        ?.getValue(Int::class.java) ?: 0,
+                    teamXName = str("teamXName") ?: "Team X",
+                    teamYName = str("teamYName") ?: "Team Y",
+                    createdAt = long("createdAt"),
+                    expiresAt = long("expiresAt"),
+                    dismissReason = str("dismissReason"),
+                    playersSnap = map["players"]?.takeIf { it.exists() },
+                    seatsSnap = map["seats"]?.takeIf { it.exists() },
+                ),
+            )
+        }
+    }
+
+    private fun protocolMismatchMessage(code: String, roomProtocol: Int): String =
+        if (roomProtocol > OnlineProtocol.MAX_SUPPORTED_PROTOCOL) {
+            "Room #$code uses a newer online protocol (v$roomProtocol). " +
+                "Please update DAK on Google Play to join."
+        } else {
+            "Room #$code was created by an older version of DAK with an " +
+                "incompatible online protocol. Ask the host to update DAK " +
+                "and create a new room."
+        }
+
 
     fun createRoom(
         hostId: String,
@@ -218,8 +362,9 @@ class OnlineRoomManager(
         teamYName: String,
         onCreated: (String) -> Unit,
     ) {
-        ensureAnonymousSignIn {
-            createRoomInternal(hostId, hostName, avatarBase64, format, teamXName, teamYName, onCreated)
+        // The claimed hostId is ignored: identity is the auth uid (P0-2).
+        requireUid { uid ->
+            createRoomInternal(uid, hostName, avatarBase64, format, teamXName, teamYName, onCreated)
         }
     }
 
@@ -232,14 +377,8 @@ class OnlineRoomManager(
         teamYName: String,
         onCreated: (String) -> Unit,
     ) {
-        val playerToken = getOrCreatePlayerToken()
-        if (playerToken == null) {
-            onError("Unable to securely save this device's room token")
-            return
-        }
         val cleanHostName = hostName.trim().ifBlank { "Host" }
         val mode = if (format == PrivateFormat.FOUR_FRIENDS) "4_HUMANS" else "2_HUMANS_2_BOTS"
-
         val roomsDb = db ?: run {
             onError("Online play is unavailable right now (Firebase could not start).")
             return
@@ -253,6 +392,13 @@ class OnlineRoomManager(
         }
         mainHandler.postDelayed(timeoutRunnable, CONNECTION_TIMEOUT_MS)
 
+        fun fail(message: String) {
+            if (completed.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                onError(message)
+            }
+        }
+
         val initialPlayers = mutableMapOf<String, Any>(
             hostId to mutableMapOf<String, Any>(
                 "name" to cleanHostName,
@@ -261,11 +407,12 @@ class OnlineRoomManager(
                 "online" to true,
                 "isBot" to false,
                 "appVersionCode" to BuildConfig.VERSION_CODE,
-                "playerToken" to playerToken,
+                "joinedAt" to currentServerTimeMs(),
             ).apply {
                 if (!avatarBase64.isNullOrBlank()) put("avatarBase64", avatarBase64)
-            }
+            },
         )
+        val initialSeats = mutableMapOf<String, Any>(SeatId.SOUTH.name to hostId)
         if (mode == "2_HUMANS_2_BOTS") {
             initialPlayers["bot_north"] = mapOf(
                 "name" to "Bot",
@@ -281,14 +428,16 @@ class OnlineRoomManager(
                 "online" to true,
                 "isBot" to true,
             )
+            initialSeats[SeatId.NORTH.name] = "bot_north"
+            initialSeats[SeatId.EAST.name] = "bot_east"
         }
 
         val attemptedCodes = mutableSetOf<String>()
         fun attemptCreate(retriesRemaining: Int) {
             if (completed.get()) return
-            var code = Random.nextInt(1000, 10000).toString()
+            var code = OnlineProtocol.generateRoomCode()
             while (!attemptedCodes.add(code)) {
-                code = Random.nextInt(1000, 10000).toString()
+                code = OnlineProtocol.generateRoomCode()
             }
             val ref = roomsDb.child(code)
             val createdAt = currentServerTimeMs()
@@ -298,65 +447,52 @@ class OnlineRoomManager(
                 "mode" to mode,
                 "status" to "LOBBY",
                 "appVersionCode" to BuildConfig.VERSION_CODE,
+                "protocolVersion" to OnlineProtocol.PROTOCOL_VERSION,
                 "teamXName" to teamXName.ifBlank { "Team X" },
                 "teamYName" to teamYName.ifBlank { "Team Y" },
                 "createdAt" to createdAt,
                 "expiresAt" to createdAt + ROOM_EXPIRY_MS,
                 "players" to initialPlayers,
+                "seats" to initialSeats,
             )
-
-            try {
-                ref.runTransaction(object : Transaction.Handler {
-                    override fun doTransaction(currentData: MutableData): Transaction.Result {
-                        val existing = currentData.value
-                        val status = currentData.child("status").getValue(String::class.java)
-                        val existingExpiresAt = currentData.child("expiresAt").getValue(Long::class.java)
-                            ?: currentData.child("createdAt").getValue(Long::class.java)?.plus(ROOM_EXPIRY_MS)
-                        val isActive = existing != null &&
-                            status != "DISMISSED" &&
-                            (existingExpiresAt == null || existingExpiresAt > createdAt)
-                        if (isActive) return Transaction.abort()
-                        currentData.value = roomData
-                        return Transaction.success(currentData)
+            // No whole-room transaction: rules must never grant a whole-room
+            // read. Check the public meta first; the write itself is
+            // create-only under the rules (an active room cannot be
+            // overwritten), and 6-char codes make collisions negligible.
+            fetchRoomMeta(ref, includeRoster = false) { meta ->
+                if (completed.get()) return@fetchRoomMeta
+                val isActive = meta.exists &&
+                    meta.status != "DISMISSED" &&
+                    !meta.isExpired(createdAt)
+                if (isActive) {
+                    if (retriesRemaining > 0) {
+                        attemptCreate(retriesRemaining - 1)
+                    } else {
+                        fail("Unable to generate a unique room code after 5 retries")
                     }
-
-                    override fun onComplete(
-                        error: DatabaseError?,
-                        committed: Boolean,
-                        currentData: DataSnapshot?,
-                    ) {
-                        if (completed.get()) return
-                        when {
-                            error != null -> {
-                                if (completed.compareAndSet(false, true)) {
-                                    mainHandler.removeCallbacks(timeoutRunnable)
-                                    onError(error.message)
-                                }
-                            }
-                            committed -> {
-                                if (!completed.compareAndSet(false, true)) return
-                                mainHandler.removeCallbacks(timeoutRunnable)
-                                cachedHostId = hostId
-                                cachedHostSeat = SeatId.SOUTH
-                                cachedBotSeats = if (mode == "4_HUMANS") emptySet() else setOf(SeatId.NORTH, SeatId.EAST)
-                                listenToRoom(code, isHost = true, localSeat = SeatId.SOUTH, playerId = hostId)
-                                onCreated(code)
-                            }
-                            retriesRemaining > 0 -> attemptCreate(retriesRemaining - 1)
-                            else -> {
-                                if (completed.compareAndSet(false, true)) {
-                                    mainHandler.removeCallbacks(timeoutRunnable)
-                                    onError("Unable to generate a unique room code after 5 retries")
-                                }
-                            }
+                    return@fetchRoomMeta
+                }
+                ref.setValue(roomData)
+                    .addOnSuccessListener {
+                        if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        cachedHostId = hostId
+                        cachedHostSeat = SeatId.SOUTH
+                        cachedBotSeats = if (mode == "4_HUMANS") {
+                            emptySet()
+                        } else {
+                            setOf(SeatId.NORTH, SeatId.EAST)
+                        }
+                        listenToRoom(code, isHost = true, localSeat = SeatId.SOUTH, playerId = hostId)
+                        onCreated(code)
+                    }
+                    .addOnFailureListener { err ->
+                        if (retriesRemaining > 0 && !completed.get()) {
+                            attemptCreate(retriesRemaining - 1)
+                        } else {
+                            fail(err.localizedMessage ?: err.message ?: err.toString())
                         }
                     }
-                }, false)
-            } catch (e: Exception) {
-                if (completed.compareAndSet(false, true)) {
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    onError(e.localizedMessage ?: e.message ?: e.toString())
-                }
             }
         }
 
@@ -370,8 +506,9 @@ class OnlineRoomManager(
         avatarBase64: String? = null,
         onJoined: (assignedSeat: SeatId, hostSeat: SeatId, hostId: String) -> Unit,
     ) {
-        ensureAnonymousSignIn {
-            joinRoomInternal(code, playerId, playerName, avatarBase64, onJoined)
+        // The claimed playerId is ignored: identity is the auth uid (P0-2).
+        requireUid { uid ->
+            joinRoomInternal(code, uid, playerName, avatarBase64, onJoined)
         }
     }
 
@@ -382,14 +519,9 @@ class OnlineRoomManager(
         avatarBase64: String? = null,
         onJoined: (assignedSeat: SeatId, hostSeat: SeatId, hostId: String) -> Unit,
     ) {
-        val cleanCode = code.trim()
-        if (cleanCode.length != 4 || cleanCode.any { !it.isDigit() }) {
-            onError("Enter a valid 4-digit Room Code")
-            return
-        }
-        val playerToken = getOrCreatePlayerToken()
-        if (playerToken == null) {
-            onError("Unable to securely save this device's room token")
+        val cleanCode = OnlineProtocol.normalizeRoomCode(code)
+        if (!OnlineProtocol.isValidRoomCode(cleanCode)) {
+            onError("Enter a valid 6-character Room Code")
             return
         }
         val cleanPlayerName = playerName.trim().ifBlank { "Friend" }
@@ -407,174 +539,200 @@ class OnlineRoomManager(
         }
         mainHandler.postDelayed(timeoutRunnable, CONNECTION_TIMEOUT_MS)
 
-        try {
-            ref.get().addOnSuccessListener { snap ->
-                if (completed.get()) return@addOnSuccessListener
-                if (!snap.exists()) {
-                    if (completed.compareAndSet(false, true)) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        onError("Room #$cleanCode not found")
-                    }
-                    return@addOnSuccessListener
-                }
-
-                if (isRoomExpired(snap)) {
-                    ref.removeValue()
-                    if (completed.compareAndSet(false, true)) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        onError("Room #$cleanCode has expired")
-                    }
-                    return@addOnSuccessListener
-                }
-
-                val roomVersionCode = snap.child("appVersionCode").getValue(Int::class.java) ?: 0
-                if (roomVersionCode != BuildConfig.VERSION_CODE) {
-                    if (completed.compareAndSet(false, true)) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        val msg = if (BuildConfig.VERSION_CODE < roomVersionCode) {
-                            "Room #$cleanCode requires a newer version of DAK (v$roomVersionCode vs your v${BuildConfig.VERSION_CODE}). Please tap Update App to update on Google Play."
-                        } else if (roomVersionCode <= 0) {
-                            "Room #$cleanCode was created on an older version of DAK. All players must update the app on Google Play to play together."
-                        } else {
-                            "Room #$cleanCode is running an older version of DAK (v$roomVersionCode vs your v${BuildConfig.VERSION_CODE}). All players must update the app on Google Play."
-                        }
-                        onVersionMismatch(msg)
-                    }
-                    return@addOnSuccessListener
-                }
-
-                val mode = snap.child("mode").getValue(String::class.java) ?: "2_HUMANS_2_BOTS"
-                val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
-                val hostId = snap.child("hostId").getValue(String::class.java).orEmpty()
-                val hostSeatName = snap.child("hostSeat").getValue(String::class.java)
-                val parsedHostSeat = hostSeatName?.let { runCatching { SeatId.valueOf(it) }.getOrNull() } ?: SeatId.SOUTH
-
-                if (status == "DISMISSED") {
-                    val reason = snap.child("dismissReason").getValue(String::class.java) ?: "Match was dismissed"
-                    if (completed.compareAndSet(false, true)) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        onError(reason)
-                    }
-                    return@addOnSuccessListener
-                }
-                val playersSnap = snap.child("players")
-
-                // 1. Automatic Seat Rejoin if same playerId was already seated in this room
-                val existingSelf = playersSnap.child(playerId)
-                if (existingSelf.exists()) {
-                    val storedPlayerToken = existingSelf.child("playerToken").getValue(String::class.java)
-                    if (storedPlayerToken != playerToken) {
-                        if (completed.compareAndSet(false, true)) {
-                            mainHandler.removeCallbacks(timeoutRunnable)
-                            onError("This device is not authorized to reclaim that seat")
-                        }
-                        return@addOnSuccessListener
-                    }
-                    val seatName = existingSelf.child("seatName").getValue(String::class.java) ?: SeatId.WEST.name
-                    val assignedSeat = runCatching { SeatId.valueOf(seatName) }.getOrDefault(SeatId.WEST)
-                    val playerRef = ref.child("players").child(playerId)
-                    val rejoinUpdates = mutableMapOf<String, Any?>(
-                        "name" to cleanPlayerName,
-                        "online" to true,
-                        "disconnectedAt" to null,
-                        "appVersionCode" to BuildConfig.VERSION_CODE,
-                        "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
-                    )
-                    playerRef.updateChildren(rejoinUpdates).addOnSuccessListener {
-                        if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        cachedHostId = hostId
-                        cachedHostSeat = parsedHostSeat
-                        onJoined(assignedSeat, parsedHostSeat, hostId)
-                        listenToRoom(cleanCode, isHost = (hostId == playerId), localSeat = assignedSeat, playerId = playerId)
-                    }.addOnFailureListener { err ->
-                        if (!completed.compareAndSet(false, true)) return@addOnFailureListener
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        onError(err.localizedMessage ?: err.message ?: err.toString())
-                    }
-                    return@addOnSuccessListener
-                }
-
-                if (status != "LOBBY") {
-                    if (completed.compareAndSet(false, true)) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        onError("Match in Room #$cleanCode has already started")
-                    }
-                    return@addOnSuccessListener
-                }
-
-                // 2. Find an open seat (checks ALL 4 seats because host/humans can move freely in Lobby!)
-                val occupiedSeats = mutableSetOf<SeatId>()
-                val botKeysBySeat = mutableMapOf<SeatId, String>()
-                for (child in playersSnap.children) {
-                    val pid = child.key ?: continue
-                    val parsed = parseSeatSnapshot(child) ?: continue
-                    val isBot = child.child("isBot").getValue(Boolean::class.java) ?: pid.startsWith("bot_")
-                    occupiedSeats.add(parsed)
-                    if (isBot) {
-                        botKeysBySeat[parsed] = pid
-                    }
-                }
-
-                val preferredOrder = listOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST, SeatId.SOUTH)
-                val openSeat = preferredOrder.firstOrNull { it !in occupiedSeats }
-                if (openSeat == null) {
-                    if (completed.compareAndSet(false, true)) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        onError("Room #$cleanCode is full")
-                    }
-                    return@addOnSuccessListener
-                }
-
-                // Enforce max 2 humans in 2_HUMANS_2_BOTS
-                val humanCount = playersSnap.children.count { child ->
-                    val pid = child.key.orEmpty()
-                    !(child.child("isBot").getValue(Boolean::class.java) ?: pid.startsWith("bot_"))
-                }
-                if (mode == "2_HUMANS_2_BOTS" && humanCount >= 2) {
-                    if (completed.compareAndSet(false, true)) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        onError("Room #$cleanCode is full (2 Humans + 2 Bots)")
-                    }
-                    return@addOnSuccessListener
-                }
-
-                val seatIndex = openSeat.seatIndex
-                val playerRef = ref.child("players").child(playerId)
-                val playerData = mutableMapOf<String, Any>(
-                    "name" to cleanPlayerName,
-                    "seat" to seatIndex,
-                    "seatName" to openSeat.name,
-                    "online" to true,
-                    "isBot" to false,
-                    "appVersionCode" to BuildConfig.VERSION_CODE,
-                    "playerToken" to playerToken,
-                )
-                if (!avatarBase64.isNullOrBlank()) {
-                    playerData["avatarBase64"] = avatarBase64
-                }
-                playerRef.setValue(playerData).addOnSuccessListener {
-                    if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    cachedHostId = hostId
-                    cachedHostSeat = parsedHostSeat
-                    onJoined(openSeat, parsedHostSeat, hostId)
-                    listenToRoom(cleanCode, isHost = false, localSeat = openSeat, playerId = playerId)
-                }.addOnFailureListener { err ->
-                    if (!completed.compareAndSet(false, true)) return@addOnFailureListener
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    onError(err.localizedMessage ?: err.message ?: err.toString())
-                }
-            }.addOnFailureListener { err ->
-                if (!completed.compareAndSet(false, true)) return@addOnFailureListener
-                mainHandler.removeCallbacks(timeoutRunnable)
-                onError(err.localizedMessage ?: err.message ?: err.toString())
-            }
-        } catch (e: Exception) {
+        fun fail(message: String) {
             if (completed.compareAndSet(false, true)) {
                 mainHandler.removeCallbacks(timeoutRunnable)
-                onError(e.localizedMessage ?: e.message ?: e.toString())
+                onError(message)
             }
+        }
+        fun succeed(assignedSeat: SeatId, hostSeat: SeatId, hostId: String) {
+            if (!completed.compareAndSet(false, true)) return
+            mainHandler.removeCallbacks(timeoutRunnable)
+            cachedHostId = hostId
+            cachedHostSeat = hostSeat
+            onJoined(assignedSeat, hostSeat, hostId)
+            listenToRoom(cleanCode, isHost = (hostId == playerId), localSeat = assignedSeat, playerId = playerId)
+        }
+
+        fetchRoomMeta(ref) { meta ->
+            if (completed.get()) return@fetchRoomMeta
+            if (!meta.exists) {
+                fail("Room #$cleanCode not found")
+                return@fetchRoomMeta
+            }
+            if (meta.isExpired(currentServerTimeMs())) {
+                ref.removeValue()
+                fail("Room #$cleanCode has expired")
+                return@fetchRoomMeta
+            }
+            if (!OnlineProtocol.isProtocolCompatible(meta.protocolVersion)) {
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    onVersionMismatch(protocolMismatchMessage(cleanCode, meta.protocolVersion))
+                }
+                return@fetchRoomMeta
+            }
+            if (meta.status == "DISMISSED") {
+                fail(meta.dismissReason ?: "Match was dismissed")
+                return@fetchRoomMeta
+            }
+            val playersSnap = meta.playersSnap
+
+            // 1. Seat reclaim: the uid already owns a seat in this room.
+            // No token check — rules only let this uid write players/{uid}.
+            val existingSelf = playersSnap?.child(playerId)
+            if (existingSelf != null && existingSelf.exists()) {
+                val assignedSeat = parseSeatSnapshot(existingSelf) ?: SeatId.WEST
+                val updates = mutableMapOf<String, Any?>(
+                    "players/$playerId/name" to cleanPlayerName,
+                    "players/$playerId/online" to true,
+                    "players/$playerId/disconnectedAt" to null,
+                    "players/$playerId/appVersionCode" to BuildConfig.VERSION_CODE,
+                    "players/$playerId/avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
+                    // Repair the seat claim if it ever drifted.
+                    "seats/${assignedSeat.name}" to playerId,
+                )
+                ref.updateChildren(updates)
+                    .addOnSuccessListener { succeed(assignedSeat, meta.hostSeat, meta.hostId) }
+                    .addOnFailureListener { err ->
+                        fail(err.localizedMessage ?: err.message ?: err.toString())
+                    }
+                return@fetchRoomMeta
+            }
+
+            if (meta.status != "LOBBY") {
+                fail("Match in Room #$cleanCode has already started")
+                return@fetchRoomMeta
+            }
+
+            // Occupancy from both the roster and the transactional seat map.
+            val occupiedSeats = mutableSetOf<SeatId>()
+            val joinedAtByUid = mutableMapOf<String, Long>()
+            playersSnap?.children?.forEach { child ->
+                val pid = child.key ?: return@forEach
+                parseSeatSnapshot(child)?.let { occupiedSeats.add(it) }
+                val isBot = child.child("isBot").getValue(Boolean::class.java) ?: pid.startsWith("bot_")
+                if (!isBot) {
+                    joinedAtByUid[pid] =
+                        child.child("joinedAt").getValue(Long::class.java) ?: 0L
+                }
+            }
+            meta.seatsSnap?.children?.forEach { child ->
+                child.key?.let { name ->
+                    runCatching { SeatId.valueOf(name) }.getOrNull()?.let { occupiedSeats.add(it) }
+                }
+            }
+            val openSeat = OnlineProtocol.chooseOpenSeat(occupiedSeats)
+            if (openSeat == null) {
+                fail("Room #$cleanCode is full")
+                return@fetchRoomMeta
+            }
+            val humanCap = if (meta.mode == "2_HUMANS_2_BOTS") 2 else 4
+            if (joinedAtByUid.size >= humanCap) {
+                fail(
+                    if (humanCap == 2) {
+                        "Room #$cleanCode is full (2 Humans + 2 Bots)"
+                    } else {
+                        "Room #$cleanCode is full"
+                    },
+                )
+                return@fetchRoomMeta
+            }
+
+            // 2. Transactional seat claim on seats/{SEAT}: two joiners can
+            // never take the same seat, even racing (audit P1-2).
+            val seatRef = ref.child("seats").child(openSeat.name)
+            seatRef.runTransaction(object : Transaction.Handler {
+                override fun doTransaction(currentData: MutableData): Transaction.Result {
+                    val current = currentData.getValue(String::class.java)
+                    if (!current.isNullOrBlank() && current != playerId) {
+                        return Transaction.abort()
+                    }
+                    currentData.value = playerId
+                    return Transaction.success(currentData)
+                }
+
+                override fun onComplete(
+                    error: DatabaseError?,
+                    committed: Boolean,
+                    currentData: DataSnapshot?,
+                ) {
+                    if (completed.get()) return
+                    val holder = currentData?.getValue(String::class.java)
+                    if (error != null || (!committed && holder != playerId)) {
+                        fail("That seat was just taken — please try joining again")
+                        return
+                    }
+                    val joinedAt = currentServerTimeMs()
+                    val playerData = mutableMapOf<String, Any>(
+                        "name" to cleanPlayerName,
+                        "seat" to openSeat.seatIndex,
+                        "seatName" to openSeat.name,
+                        "online" to true,
+                        "isBot" to false,
+                        "appVersionCode" to BuildConfig.VERSION_CODE,
+                        "joinedAt" to joinedAt,
+                    )
+                    if (!avatarBase64.isNullOrBlank()) {
+                        playerData["avatarBase64"] = avatarBase64
+                    }
+                    ref.child("players").child(playerId).setValue(playerData)
+                        .addOnSuccessListener {
+                            // 3. Post-claim re-check: the match may have
+                            // started, or a racing joiner may have pushed
+                            // the room over its human cap. Roll back our
+                            // own claim deterministically if so.
+                            fetchRoomMeta(ref) { after ->
+                                if (completed.get()) return@fetchRoomMeta
+                                val afterJoined = mutableMapOf<String, Long>()
+                                after.playersSnap?.children?.forEach { child ->
+                                    val pid = child.key ?: return@forEach
+                                    val isBot = child.child("isBot")
+                                        .getValue(Boolean::class.java) ?: pid.startsWith("bot_")
+                                    if (!isBot) {
+                                        afterJoined[pid] = child.child("joinedAt")
+                                            .getValue(Long::class.java) ?: 0L
+                                    }
+                                }
+                                val afterCap = if (after.mode == "2_HUMANS_2_BOTS") 2 else 4
+                                val mustRollback = after.status != "LOBBY" ||
+                                    OnlineProtocol.shouldRollbackJoin(afterJoined, afterCap, playerId)
+                                if (mustRollback) {
+                                    ref.child("players").child(playerId).removeValue()
+                                    seatRef.runTransaction(object : Transaction.Handler {
+                                        override fun doTransaction(
+                                            currentData: MutableData,
+                                        ): Transaction.Result {
+                                            if (currentData.getValue(String::class.java) == playerId) {
+                                                currentData.value = null
+                                                return Transaction.success(currentData)
+                                            }
+                                            return Transaction.abort()
+                                        }
+
+                                        override fun onComplete(
+                                            error: DatabaseError?,
+                                            committed: Boolean,
+                                            currentData: DataSnapshot?,
+                                        ) = Unit
+                                    })
+                                    fail(
+                                        if (after.status != "LOBBY") {
+                                            "Match in Room #$cleanCode has already started"
+                                        } else {
+                                            "Room #$cleanCode is full"
+                                        },
+                                    )
+                                } else {
+                                    succeed(openSeat, after.hostSeat, after.hostId)
+                                }
+                            }
+                        }
+                        .addOnFailureListener { err ->
+                            fail(err.localizedMessage ?: err.message ?: err.toString())
+                        }
+                }
+            })
         }
     }
 
@@ -591,8 +749,12 @@ class OnlineRoomManager(
             hostSeat: SeatId?,
         ) -> Unit,
     ) {
-        ensureAnonymousSignIn {
-            checkRoomActiveInternal(code, playerId, onResult)
+        ensureAnonymousSignIn { uid ->
+            if (uid == null) {
+                onResult(false, "", false, null, null, null, null)
+            } else {
+                checkRoomActiveInternal(code, uid, onResult)
+            }
         }
     }
 
@@ -609,8 +771,8 @@ class OnlineRoomManager(
             hostSeat: SeatId?,
         ) -> Unit,
     ) {
-        val cleanCode = code.trim()
-        if (cleanCode.length != 4) {
+        val cleanCode = OnlineProtocol.normalizeRoomCode(code)
+        if (!OnlineProtocol.isValidRoomCode(cleanCode)) {
             onResult(false, "", false, null, null, null, null)
             return
         }
@@ -626,43 +788,39 @@ class OnlineRoomManager(
         }
         mainHandler.postDelayed(timeoutRunnable, 6_000L)
 
-        runCatching {
-            roomsDb.child(cleanCode).get()
-                .addOnSuccessListener { snap ->
-                    if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    if (!snap.exists()) {
-                        onResult(false, "", false, null, null, null, null)
-                        return@addOnSuccessListener
-                    }
-                    val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
-                    if (status == "DISMISSED") {
-                        val reason = snap.child("dismissReason").getValue(String::class.java)
-                            ?.takeIf { it.isNotBlank() } ?: "Match was dismissed"
-                        onResult(false, status, true, reason, null, null, null)
-                        return@addOnSuccessListener
-                    }
-                    val playerSnap = snap.child("players").child(playerId)
-                    if (!playerSnap.exists()) {
-                        onResult(false, status, false, null, null, null, null)
-                        return@addOnSuccessListener
-                    }
-                    val seat = parseSeatSnapshot(playerSnap)
-                    val hostId = snap.child("hostId").getValue(String::class.java)
-                    val hostSeat = snap.child("hostSeat").getValue(String::class.java)
-                        ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
-                    onResult(true, status, false, null, seat, hostId, hostSeat)
-                }
-                .addOnFailureListener {
-                    if (!completed.compareAndSet(false, true)) return@addOnFailureListener
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    onResult(false, "", false, null, null, null, null)
-                }
-        }.onFailure {
-            if (completed.compareAndSet(false, true)) {
-                mainHandler.removeCallbacks(timeoutRunnable)
+        fetchRoomMeta(roomsDb.child(cleanCode)) { meta ->
+            if (!completed.compareAndSet(false, true)) return@fetchRoomMeta
+            mainHandler.removeCallbacks(timeoutRunnable)
+            if (!meta.exists) {
                 onResult(false, "", false, null, null, null, null)
+                return@fetchRoomMeta
             }
+            if (meta.status == "DISMISSED") {
+                onResult(
+                    false,
+                    meta.status,
+                    true,
+                    meta.dismissReason?.takeIf { it.isNotBlank() } ?: "Match was dismissed",
+                    null,
+                    null,
+                    null,
+                )
+                return@fetchRoomMeta
+            }
+            val playerSnap = meta.playersSnap?.child(playerId)
+            if (playerSnap == null || !playerSnap.exists()) {
+                onResult(false, meta.status, false, null, null, null, null)
+                return@fetchRoomMeta
+            }
+            onResult(
+                true,
+                meta.status,
+                false,
+                null,
+                parseSeatSnapshot(playerSnap),
+                meta.hostId.takeIf { it.isNotBlank() },
+                meta.hostSeat,
+            )
         }
     }
 
@@ -673,9 +831,11 @@ class OnlineRoomManager(
         val hostSeat: SeatId,
         val hostId: String,
         val stateJson: String?,
-        val handsBySeatJson: Map<SeatId, String>,
+        /** Only this player's own hand (`private/{uid}`), never anyone else's. */
+        val ownHandJson: String?,
+        /** Full authoritative snapshot; non-null only for the host (rules-gated). */
+        val escrowJson: String?,
         val moves: List<Pair<Long, String>>,
-        val authorityHiddenTrumpCode: String?,
         val format: PrivateFormat,
         val teamX: String,
         val teamY: String,
@@ -688,7 +848,10 @@ class OnlineRoomManager(
 
     /**
      * Unified Host / Client rejoin & background-resume snapshot loader.
-     * Respects `hostId` on the server so a migrating host is never overwritten!
+     * Reads only targeted nodes: public meta/roster, the public checkpoint,
+     * the public move stream, this uid's private hand, and — for the host
+     * only — the escrow snapshot. Respects `hostId` on the server so a
+     * migrating host is never overwritten.
      */
     fun rejoinRoom(
         code: String,
@@ -697,8 +860,8 @@ class OnlineRoomManager(
         avatarBase64: String? = null,
         onRejoined: (RejoinRoomPayload) -> Unit,
     ) {
-        ensureAnonymousSignIn {
-            rejoinRoomInternal(code, playerId, playerName, avatarBase64, onRejoined)
+        requireUid { uid ->
+            rejoinRoomInternal(code, uid, playerName, avatarBase64, onRejoined)
         }
     }
 
@@ -709,10 +872,9 @@ class OnlineRoomManager(
         avatarBase64: String? = null,
         onRejoined: (RejoinRoomPayload) -> Unit,
     ) {
-        val cleanCode = code.trim()
-        val playerToken = getOrCreatePlayerToken()
-        if (playerToken == null) {
-            onError("Unable to securely save this device's room token")
+        val cleanCode = OnlineProtocol.normalizeRoomCode(code)
+        if (!OnlineProtocol.isValidRoomCode(cleanCode)) {
+            onError("Room #$cleanCode is no longer available")
             return
         }
         val roomsDb = db ?: run {
@@ -728,53 +890,57 @@ class OnlineRoomManager(
         }
         mainHandler.postDelayed(timeoutRunnable, CONNECTION_TIMEOUT_MS)
 
-        ref.get().addOnSuccessListener { snap ->
-            if (!completed.compareAndSet(false, true)) return@addOnSuccessListener
-            mainHandler.removeCallbacks(timeoutRunnable)
-            if (!snap.exists()) {
-                onError("Room #$cleanCode is no longer available")
-                return@addOnSuccessListener
-            }
-            if (isRoomExpired(snap)) {
-                ref.removeValue()
-                onError("Room #$cleanCode has expired")
-                return@addOnSuccessListener
-            }
-            val roomVersionCode = snap.child("appVersionCode").getValue(Int::class.java) ?: 0
-            if (roomVersionCode != BuildConfig.VERSION_CODE) {
-                val msg = if (BuildConfig.VERSION_CODE < roomVersionCode) {
-                    "Room #$cleanCode requires a newer version of DAK (v$roomVersionCode vs your v${BuildConfig.VERSION_CODE}). Please tap Update App to update on Google Play."
-                } else {
-                    "Room #$cleanCode is running an older version of DAK. All players must update the app on Google Play."
+        fetchRoomMeta(ref) { meta ->
+            if (completed.get()) return@fetchRoomMeta
+            if (!meta.exists) {
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    onError("Room #$cleanCode is no longer available")
                 }
-                onVersionMismatch(msg)
-                return@addOnSuccessListener
+                return@fetchRoomMeta
             }
-            val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
-            if (status == "DISMISSED") {
-                val reason = snap.child("dismissReason").getValue(String::class.java) ?: "Match was dismissed"
-                onRoomDismissed(reason)
-                return@addOnSuccessListener
+            if (meta.isExpired(currentServerTimeMs())) {
+                ref.removeValue()
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    onError("Room #$cleanCode has expired")
+                }
+                return@fetchRoomMeta
+            }
+            if (!OnlineProtocol.isProtocolCompatible(meta.protocolVersion)) {
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    onVersionMismatch(protocolMismatchMessage(cleanCode, meta.protocolVersion))
+                }
+                return@fetchRoomMeta
+            }
+            if (meta.status == "DISMISSED") {
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    onRoomDismissed(meta.dismissReason ?: "Match was dismissed")
+                }
+                return@fetchRoomMeta
+            }
+            val playersSnap = meta.playersSnap
+            val playerSnapshot = playersSnap?.child(playerId)
+            if (playerSnapshot == null || !playerSnapshot.exists()) {
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    onError("This device is not authorized to reclaim that seat")
+                }
+                return@fetchRoomMeta
             }
 
-            val playerSnapshot = snap.child("players").child(playerId)
-            if (!playerSnapshot.exists() ||
-                playerSnapshot.child("playerToken").getValue(String::class.java) != playerToken
-            ) {
-                onError("This device is not authorized to reclaim that seat")
-                return@addOnSuccessListener
-            }
-
-            val serverHostId = snap.child("hostId").getValue(String::class.java).orEmpty()
-            val actualIsHost = serverHostId == playerId
-            val extracted = extractPlayersAndPresence(snap.child("players"))
-            val mySeat = extracted.playerIdsBySeat.entries.firstOrNull { it.value == playerId }?.key
-                ?: snap.child("players").child(playerId).let(::parseSeatSnapshot)
+            val actualIsHost = meta.hostId == playerId
+            val extracted = playersSnap?.let { extractPlayersAndPresence(it) }
+                ?: ExtractedPlayers(emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptySet())
+            val mySeat = extracted.playerIdsBySeat.entries
+                .firstOrNull { it.value == playerId }?.key
+                ?: parseSeatSnapshot(playerSnapshot)
                 ?: SeatId.SOUTH
-            val hostSeatFromIds = extracted.playerIdsBySeat.entries.firstOrNull { it.value == serverHostId }?.key
-            val serverHostSeat = hostSeatFromIds
-                ?: snap.child("hostSeat").getValue(String::class.java)?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
-                ?: SeatId.SOUTH
+            val serverHostSeat = extracted.playerIdsBySeat.entries
+                .firstOrNull { it.value == meta.hostId }?.key
+                ?: meta.hostSeat
 
             val cleanName = playerName.trim().ifBlank { "Player" }
             ref.child("players").child(playerId).updateChildren(
@@ -783,89 +949,100 @@ class OnlineRoomManager(
                     "online" to true,
                     "disconnectedAt" to null,
                     "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
-                )
+                ),
             )
             runCatching { ref.onDisconnect().cancel() }
 
-            val mode = snap.child("mode").getValue(String::class.java) ?: "2_HUMANS_2_BOTS"
-            val format = if (mode == "4_HUMANS") PrivateFormat.FOUR_FRIENDS else PrivateFormat.TWO_FRIENDS_TWO_BOTS
-            val teamX = snap.child("teamXName").getValue(String::class.java) ?: "Team X"
-            val teamY = snap.child("teamYName").getValue(String::class.java) ?: "Team Y"
-            val stateJson = snap.child("gameState").getValue(String::class.java)
-                ?: snap.child("stateJson").getValue(String::class.java)
-            val authorityHiddenTrump = snap.child("authorityHiddenTrump").getValue(String::class.java)
-                ?.takeIf { it.isNotBlank() && it != "null" }
-
-            val handsMap = mutableMapOf<SeatId, String>()
-            for (seat in SeatId.entries) {
-                snap.child("privateHands").child(seat.name).getValue(String::class.java)?.let {
-                    handsMap[seat] = it
-                }
+            val format = if (meta.mode == "4_HUMANS") {
+                PrivateFormat.FOUR_FRIENDS
+            } else {
+                PrivateFormat.TWO_FRIENDS_TWO_BOTS
             }
-
-            val movesList = mutableListOf<Pair<Long, String>>()
-            snap.child("moves").children.forEach { moveSnap ->
-                val seq = moveSnap.key?.toLongOrNull() ?: 0L
-                val json = moveSnap.getValue(String::class.java)
-                if (!json.isNullOrBlank()) {
-                    movesList.add(seq to json)
+            // Escrow is fetched only when we are the host; rules deny it to
+            // guests while the host is online, so don't even ask.
+            val extraNames = mutableListOf("gameState", "moves", "private/$playerId")
+            if (actualIsHost) extraNames.add("escrow")
+            fetchChildren(ref, extraNames) { map ->
+                if (!completed.compareAndSet(false, true)) return@fetchChildren
+                mainHandler.removeCallbacks(timeoutRunnable)
+                val stateJson = map["gameState"]?.takeIf { it.exists() }
+                    ?.getValue(String::class.java)
+                val ownHandJson = map["private/$playerId"]?.takeIf { it.exists() }
+                    ?.getValue(String::class.java)
+                val escrowJson = map["escrow"]?.takeIf { it.exists() }
+                    ?.getValue(String::class.java)?.takeIf { it.isNotBlank() && it != "null" }
+                val movesList = mutableListOf<Pair<Long, String>>()
+                map["moves"]?.takeIf { it.exists() }?.children?.forEach { moveSnap ->
+                    val seq = moveSnap.key?.toLongOrNull() ?: 0L
+                    val json = moveSnap.getValue(String::class.java)
+                    if (!json.isNullOrBlank()) {
+                        movesList.add(seq to json)
+                    }
                 }
-            }
-            movesList.sortBy { it.first }
+                movesList.sortBy { it.first }
 
-            cachedHostId = serverHostId
-            cachedHostSeat = serverHostSeat
-            cachedBotSeats = extracted.botSeats
+                cachedHostId = meta.hostId
+                cachedHostSeat = serverHostSeat
+                cachedBotSeats = extracted.botSeats
 
-            listenToRoom(cleanCode, isHost = actualIsHost, localSeat = mySeat, playerId = playerId)
-            onRejoined(
-                RejoinRoomPayload(
-                    status = status,
-                    isHost = actualIsHost,
-                    localSeat = mySeat,
-                    hostSeat = serverHostSeat,
-                    hostId = serverHostId,
-                    stateJson = stateJson,
-                    handsBySeatJson = handsMap,
-                    moves = movesList,
-                    authorityHiddenTrumpCode = authorityHiddenTrump,
-                    format = format,
-                    teamX = teamX,
-                    teamY = teamY,
-                    players = extracted.players,
-                    presence = extracted.presence,
-                    avatars = extracted.avatars,
-                    playerIdsBySeat = extracted.playerIdsBySeat,
-                    botSeats = extracted.botSeats,
+                listenToRoom(cleanCode, isHost = actualIsHost, localSeat = mySeat, playerId = playerId)
+                onRejoined(
+                    RejoinRoomPayload(
+                        status = meta.status,
+                        isHost = actualIsHost,
+                        localSeat = mySeat,
+                        hostSeat = serverHostSeat,
+                        hostId = meta.hostId,
+                        stateJson = stateJson,
+                        ownHandJson = ownHandJson,
+                        escrowJson = escrowJson,
+                        moves = movesList,
+                        format = format,
+                        teamX = meta.teamXName,
+                        teamY = meta.teamYName,
+                        players = extracted.players,
+                        presence = extracted.presence,
+                        avatars = extracted.avatars,
+                        playerIdsBySeat = extracted.playerIdsBySeat,
+                        botSeats = extracted.botSeats,
+                    ),
                 )
-            )
-        }.addOnFailureListener { err ->
-            if (!completed.compareAndSet(false, true)) return@addOnFailureListener
-            mainHandler.removeCallbacks(timeoutRunnable)
-            onError(err.localizedMessage ?: err.message ?: err.toString())
+            }
         }
     }
 
+    /**
+     * Dismiss is a seated-player action: it requires a signed-in uid and
+     * rules only accept it from a seated uid (or the host). The reason is
+     * display text only; receivers derive who left from presence/seats.
+     */
     fun dismissRoom(code: String, reason: String) {
-        if (code.length != 4) return
-        val ref = db?.child(code) ?: return
-        runCatching { ref.onDisconnect().cancel() }
-        ref.updateChildren(
-            mapOf(
-                "status" to "DISMISSED",
-                "dismissReason" to reason,
+        val cleanCode = OnlineProtocol.normalizeRoomCode(code)
+        if (!OnlineProtocol.isValidRoomCode(cleanCode)) return
+        ensureAnonymousSignIn { uid ->
+            if (uid == null) return@ensureAnonymousSignIn
+            val ref = db?.child(cleanCode) ?: return@ensureAnonymousSignIn
+            runCatching { ref.onDisconnect().cancel() }
+            ref.updateChildren(
+                mapOf(
+                    "status" to "DISMISSED",
+                    "dismissReason" to reason.take(200),
+                ),
             )
-        )
+        }
     }
 
     fun updatePlayerProfile(code: String, playerId: String, playerName: String, avatarBase64: String?) {
-        if (code.length != 4) return
-        db?.child(code)?.child("players")?.child(playerId)?.updateChildren(
-            mapOf(
-                "name" to playerName.trim().ifBlank { "Player" },
-                "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
+        if (!OnlineProtocol.isValidRoomCode(code)) return
+        // Own node only: a claimed id that is not our uid is ignored.
+        if (currentUid() != playerId) return
+        db?.child(OnlineProtocol.normalizeRoomCode(code))
+            ?.child("players")?.child(playerId)?.updateChildren(
+                mapOf(
+                    "name" to playerName.trim().ifBlank { "Player" }.take(64),
+                    "avatarBase64" to avatarBase64?.takeIf { it.isNotBlank() },
+                ),
             )
-        )
     }
 
     fun updateRoomSettings(
@@ -876,36 +1053,33 @@ class OnlineRoomManager(
         teamXName: String,
         teamYName: String,
     ) {
-        if (code.length != 4) return
+        if (!OnlineProtocol.isValidRoomCode(code)) return
+        if (currentUid() != hostId) return
         val mode = if (format == PrivateFormat.FOUR_FRIENDS) "4_HUMANS" else "2_HUMANS_2_BOTS"
-        val ref = db?.child(code) ?: return
-        ref.get().addOnSuccessListener { snap ->
-            if (!snap.exists()) return@addOnSuccessListener
-            val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
-            if (status != "LOBBY") return@addOnSuccessListener
-
+        val ref = db?.child(OnlineProtocol.normalizeRoomCode(code)) ?: return
+        fetchRoomMeta(ref) { meta ->
+            if (!meta.exists || meta.status != "LOBBY" || meta.hostId != hostId) return@fetchRoomMeta
             val updates = mutableMapOf<String, Any?>(
                 "mode" to mode,
-                "teamXName" to teamXName.ifBlank { "Team X" },
-                "teamYName" to teamYName.ifBlank { "Team Y" },
-                "players/$hostId/name" to hostName.ifBlank { "Host" },
+                "teamXName" to teamXName.ifBlank { "Team X" }.take(32),
+                "teamYName" to teamYName.ifBlank { "Team Y" }.take(32),
+                "players/$hostId/name" to hostName.ifBlank { "Host" }.take(64),
             )
-
-            val playersSnap = snap.child("players")
             val humanSeats = mutableSetOf<SeatId>()
-            val existingBots = mutableListOf<String>()
-            for (child in playersSnap.children) {
-                val pid = child.key ?: continue
+            val existingBots = mutableListOf<Pair<String, SeatId?>>()
+            meta.playersSnap?.children?.forEach { child ->
+                val pid = child.key ?: return@forEach
                 val isBot = child.child("isBot").getValue(Boolean::class.java) ?: pid.startsWith("bot_")
                 val seat = parseSeatSnapshot(child)
                 if (isBot) {
-                    existingBots.add(pid)
+                    existingBots.add(pid to seat)
                 } else if (seat != null) {
                     humanSeats.add(seat)
                 }
             }
-            existingBots.forEach { botKey ->
+            existingBots.forEach { (botKey, botSeat) ->
                 updates["players/$botKey"] = null
+                if (botSeat != null) updates["seats/${botSeat.name}"] = null
             }
             if (mode == "2_HUMANS_2_BOTS") {
                 val preferredBotSeats = listOf(SeatId.NORTH, SeatId.EAST, SeatId.WEST, SeatId.SOUTH)
@@ -920,6 +1094,7 @@ class OnlineRoomManager(
                         "online" to true,
                         "isBot" to true,
                     )
+                    updates["seats/${seat.name}"] = botKey
                 }
             }
             ref.updateChildren(updates)
@@ -927,8 +1102,9 @@ class OnlineRoomManager(
     }
 
     /**
-     * Moves `playerId` cleanly into an empty seat or swaps with a Bot seat in Lobby.
-     * Blocked once `status != "LOBBY"`.
+     * Moves the caller's own seat into an empty seat or swaps with a Bot
+     * seat in Lobby. Blocked once `status != "LOBBY"`. Only the uid owner
+     * (or, for the bot side, the host rules path) can move a seat.
      */
     fun moveSeatInLobby(
         code: String,
@@ -936,57 +1112,47 @@ class OnlineRoomManager(
         toSeat: SeatId,
         onResult: (moved: Boolean, occupiedByHumanId: String?, occupiedByHumanSeat: SeatId?) -> Unit,
     ) {
-        if (code.length != 4) {
+        if (!OnlineProtocol.isValidRoomCode(code) || currentUid() != playerId) {
             onResult(false, null, null)
             return
         }
-        val ref = db?.child(code) ?: run {
+        val ref = db?.child(OnlineProtocol.normalizeRoomCode(code)) ?: run {
             onResult(false, null, null)
             return
         }
-        ref.get().addOnSuccessListener { snap ->
-            if (!snap.exists()) {
+        fetchRoomMeta(ref) { meta ->
+            if (!meta.exists || meta.status != "LOBBY") {
                 onResult(false, null, null)
-                return@addOnSuccessListener
+                return@fetchRoomMeta
             }
-            val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
-            if (status != "LOBBY") {
-                onResult(false, null, null)
-                return@addOnSuccessListener
-            }
-
-            val hostId = snap.child("hostId").getValue(String::class.java).orEmpty()
-            val playersSnap = snap.child("players")
-            val selfSnap = playersSnap.child(playerId)
-            val fromSeat = parseSeatSnapshot(selfSnap)
+            val playersSnap = meta.playersSnap
+            val fromSeat = playersSnap?.child(playerId)?.let { parseSeatSnapshot(it) }
             if (fromSeat == null || fromSeat == toSeat) {
                 onResult(false, null, null)
-                return@addOnSuccessListener
+                return@fetchRoomMeta
             }
-
             var targetKey: String? = null
             var targetIsBot = false
-            for (child in playersSnap.children) {
-                val pid = child.key ?: continue
-                if (pid == playerId) continue
-                val seat = parseSeatSnapshot(child) ?: continue
-                if (seat == toSeat) {
+            playersSnap?.children?.forEach { child ->
+                val pid = child.key ?: return@forEach
+                if (pid == playerId) return@forEach
+                if (parseSeatSnapshot(child) == toSeat) {
                     targetKey = pid
-                    targetIsBot = child.child("isBot").getValue(Boolean::class.java) ?: pid.startsWith("bot_")
-                    break
+                    targetIsBot = child.child("isBot").getValue(Boolean::class.java)
+                        ?: pid.startsWith("bot_")
                 }
             }
-
             if (targetKey != null && !targetIsBot) {
                 onResult(false, targetKey, toSeat)
-                return@addOnSuccessListener
+                return@fetchRoomMeta
             }
-
             val updates = mutableMapOf<String, Any?>(
                 "players/$playerId/seat" to toSeat.seatIndex,
                 "players/$playerId/seatName" to toSeat.name,
+                "seats/${toSeat.name}" to playerId,
+                "seats/${fromSeat.name}" to targetKey?.takeIf { targetIsBot },
             )
-            if (playerId == hostId) {
+            if (playerId == meta.hostId) {
                 updates["hostSeat"] = toSeat.name
             }
             if (targetKey != null && targetIsBot) {
@@ -1003,27 +1169,31 @@ class OnlineRoomManager(
                 .addOnFailureListener {
                     onResult(false, null, null)
                 }
-        }.addOnFailureListener {
-            onResult(false, null, null)
         }
     }
 
     fun sendSwapRequest(code: String, targetPlayerId: String, request: PendingSeatSwapRequest) {
-        if (code.length != 4 || targetPlayerId.isBlank()) return
-        db?.child(code)?.child("swapRequests")?.child(targetPlayerId)?.setValue(
-            mapOf(
-                "requestId" to request.requestId,
-                "fromSeat" to request.fromSeat.name,
-                "toSeat" to request.toSeat.name,
-                "fromPlayerId" to request.fromPlayerId,
-                "fromPlayerName" to request.fromPlayerName,
+        if (!OnlineProtocol.isValidRoomCode(code) || targetPlayerId.isBlank()) return
+        val uid = currentUid() ?: return
+        // Sender identity is the uid; any claimed fromPlayerId is replaced.
+        db?.child(OnlineProtocol.normalizeRoomCode(code))
+            ?.child("swapRequests")?.child(targetPlayerId)?.setValue(
+                mapOf(
+                    "requestId" to request.requestId.take(128),
+                    "fromSeat" to request.fromSeat.name,
+                    "toSeat" to request.toSeat.name,
+                    "fromPlayerId" to uid,
+                    "fromPlayerName" to request.fromPlayerName.take(64),
+                ),
             )
-        )
     }
 
     fun clearSwapRequest(code: String, targetPlayerId: String) {
-        if (code.length != 4 || targetPlayerId.isBlank()) return
-        db?.child(code)?.child("swapRequests")?.child(targetPlayerId)?.removeValue()
+        if (!OnlineProtocol.isValidRoomCode(code)) return
+        // Only the addressed player clears their own swap-request node.
+        if (currentUid() != targetPlayerId) return
+        db?.child(OnlineProtocol.normalizeRoomCode(code))
+            ?.child("swapRequests")?.child(targetPlayerId)?.removeValue()
     }
 
     fun acceptSwapRequest(
@@ -1032,38 +1202,44 @@ class OnlineRoomManager(
         request: PendingSeatSwapRequest,
         onDone: (Boolean) -> Unit,
     ) {
-        if (code.length != 4) {
+        if (!OnlineProtocol.isValidRoomCode(code) || currentUid() != targetPlayerId) {
             onDone(false)
             return
         }
-        val ref = db?.child(code) ?: run {
+        val ref = db?.child(OnlineProtocol.normalizeRoomCode(code)) ?: run {
             onDone(false)
             return
         }
-        ref.get().addOnSuccessListener { snap ->
-            if (!snap.exists()) {
-                onDone(false)
-                return@addOnSuccessListener
-            }
-            val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
+        fetchChildren(ref, listOf("status", "hostId", "players", "swapRequests/$targetPlayerId")) { map ->
+            val status = map["status"]?.getValue(String::class.java) ?: "LOBBY"
             if (status != "LOBBY") {
                 onDone(false)
-                return@addOnSuccessListener
+                return@fetchChildren
             }
-            val hostId = snap.child("hostId").getValue(String::class.java).orEmpty()
-            val playersSnap = snap.child("players")
-            val fromSeatNow = parseSeatSnapshot(playersSnap.child(request.fromPlayerId))
-            val targetSeatNow = parseSeatSnapshot(playersSnap.child(targetPlayerId))
+            // The stored request must match the one being accepted, and the
+            // requester must actually sit at the claimed fromSeat.
+            val stored = map["swapRequests/$targetPlayerId"]
+            val storedFromId = stored?.child("fromPlayerId")?.getValue(String::class.java)
+            if (stored == null || !stored.exists() || storedFromId != request.fromPlayerId) {
+                onDone(false)
+                return@fetchChildren
+            }
+            val hostId = map["hostId"]?.getValue(String::class.java).orEmpty()
+            val playersSnap = map["players"]
+            val fromSeatNow = playersSnap?.child(request.fromPlayerId)?.let { parseSeatSnapshot(it) }
+            val targetSeatNow = playersSnap?.child(targetPlayerId)?.let { parseSeatSnapshot(it) }
             if (fromSeatNow == null || targetSeatNow == null || fromSeatNow == targetSeatNow) {
                 ref.child("swapRequests").child(targetPlayerId).removeValue()
                 onDone(false)
-                return@addOnSuccessListener
+                return@fetchChildren
             }
             val updates = mutableMapOf<String, Any?>(
                 "players/${request.fromPlayerId}/seat" to targetSeatNow.seatIndex,
                 "players/${request.fromPlayerId}/seatName" to targetSeatNow.name,
                 "players/$targetPlayerId/seat" to fromSeatNow.seatIndex,
                 "players/$targetPlayerId/seatName" to fromSeatNow.name,
+                "seats/${targetSeatNow.name}" to request.fromPlayerId,
+                "seats/${fromSeatNow.name}" to targetPlayerId,
                 "swapRequests/$targetPlayerId" to null,
             )
             if (request.fromPlayerId == hostId) {
@@ -1074,33 +1250,27 @@ class OnlineRoomManager(
             ref.updateChildren(updates)
                 .addOnSuccessListener { onDone(true) }
                 .addOnFailureListener { onDone(false) }
-        }.addOnFailureListener { onDone(false) }
+        }
     }
 
     fun shuffleSeatsInLobby(code: String, onDone: (Boolean) -> Unit = {}) {
-        if (code.length != 4) {
+        if (!OnlineProtocol.isValidRoomCode(code) || !currentIsHost) {
             onDone(false)
             return
         }
-        val ref = db?.child(code) ?: run {
+        val ref = db?.child(OnlineProtocol.normalizeRoomCode(code)) ?: run {
             onDone(false)
             return
         }
-        ref.get().addOnSuccessListener { snap ->
-            if (!snap.exists()) {
+        fetchRoomMeta(ref) { meta ->
+            if (!meta.exists || meta.status != "LOBBY" || meta.hostId != currentUid()) {
                 onDone(false)
-                return@addOnSuccessListener
+                return@fetchRoomMeta
             }
-            val status = snap.child("status").getValue(String::class.java) ?: "LOBBY"
-            if (status != "LOBBY") {
-                onDone(false)
-                return@addOnSuccessListener
-            }
-            val hostId = snap.child("hostId").getValue(String::class.java).orEmpty()
-            val playerKeys = snap.child("players").children.mapNotNull { it.key }
+            val playerKeys = meta.playersSnap?.children?.mapNotNull { it.key }.orEmpty()
             if (playerKeys.size < 2) {
                 onDone(false)
-                return@addOnSuccessListener
+                return@fetchRoomMeta
             }
             val shuffledSeats = SeatId.entries.shuffled()
             val updates = mutableMapOf<String, Any?>("swapRequests" to null)
@@ -1108,68 +1278,77 @@ class OnlineRoomManager(
                 val seat = shuffledSeats[idx % shuffledSeats.size]
                 updates["players/$pid/seat"] = seat.seatIndex
                 updates["players/$pid/seatName"] = seat.name
-                if (pid == hostId) {
+                updates["seats/${seat.name}"] = pid
+                if (pid == meta.hostId) {
                     updates["hostSeat"] = seat.name
                 }
             }
             ref.updateChildren(updates)
                 .addOnSuccessListener { onDone(true) }
                 .addOnFailureListener { onDone(false) }
-        }.addOnFailureListener { onDone(false) }
+        }
     }
 
     fun markMatchStarted(code: String, hostId: String) {
-        val ref = db?.child(code) ?: return
+        if (!OnlineProtocol.isValidRoomCode(code) || currentUid() != hostId) return
+        val ref = db?.child(OnlineProtocol.normalizeRoomCode(code)) ?: return
         ref.onDisconnect().cancel()
         val hostRef = ref.child("players").child(hostId)
         hostRef.onDisconnect().updateChildren(
             mapOf(
                 "online" to false,
                 "disconnectedAt" to ServerValue.TIMESTAMP,
-            )
+            ),
         )
         hostRef.updateChildren(mapOf("online" to true, "disconnectedAt" to null))
         ref.updateChildren(
             mapOf(
                 "status" to "PLAYING",
                 "swapRequests" to null,
-            )
+            ),
         )
     }
 
+    /** Host-only: clears the public move stream and all private material for a new round. */
     fun clearMovesForNewRound(code: String) {
-        if (code.length != 4) return
-        db?.child(code)?.updateChildren(
+        if (!OnlineProtocol.isValidRoomCode(code) || !currentIsHost) return
+        db?.child(OnlineProtocol.normalizeRoomCode(code))?.updateChildren(
             mapOf(
                 "moves" to null,
-                "authorityHiddenTrump" to null,
-            )
+                "private" to null,
+                "escrow" to null,
+            ),
         )
     }
 
+    /** Host-only: appends one public (secret-free) move to the stream. */
     fun appendMove(code: String, seq: Long, moveJson: String) {
-        if (code.length != 4) return
+        if (!OnlineProtocol.isValidRoomCode(code) || !currentIsHost) return
         val key = seq.toString().padStart(10, '0')
-        db?.child(code)?.child("moves")?.child(key)?.setValue(moveJson)
-    }
-
-    fun storeAuthorityHiddenTrump(code: String, cardCode: String?) {
-        if (code.length != 4) return
-        db?.child(code)?.child("authorityHiddenTrump")?.setValue(cardCode)
+        db?.child(OnlineProtocol.normalizeRoomCode(code))
+            ?.child("moves")?.child(key)?.setValue(moveJson)
     }
 
     /**
-     * Atomic Firebase transaction claiming Host role if the current `hostId` is still `expectedOldHostId`.
+     * Atomic Firebase transaction claiming the Host role if the current
+     * `hostId` is still `expectedOldHostId`. Rules additionally require
+     * the old host to be offline, so a seated guest cannot usurp a live
+     * host and then read the escrow. On success the escrow snapshot and
+     * public move stream are returned for state reconstruction.
      */
     fun tryMigrateHost(
         code: String,
         expectedOldHostId: String,
         newHostId: String,
         newHostSeat: SeatId,
-        onResult: (success: Boolean, authorityHiddenTrumpCode: String?, moves: List<Pair<Long, String>>) -> Unit,
+        onResult: (success: Boolean, escrowJson: String?, moves: List<Pair<Long, String>>) -> Unit,
     ) {
-        ensureAnonymousSignIn {
-            tryMigrateHostInternal(code, expectedOldHostId, newHostId, newHostSeat, onResult)
+        ensureAnonymousSignIn { uid ->
+            if (uid == null || uid != newHostId) {
+                onResult(false, null, emptyList())
+            } else {
+                tryMigrateHostInternal(code, expectedOldHostId, uid, newHostSeat, onResult)
+            }
         }
     }
 
@@ -1178,13 +1357,14 @@ class OnlineRoomManager(
         expectedOldHostId: String,
         newHostId: String,
         newHostSeat: SeatId,
-        onResult: (success: Boolean, authorityHiddenTrumpCode: String?, moves: List<Pair<Long, String>>) -> Unit,
+        onResult: (success: Boolean, escrowJson: String?, moves: List<Pair<Long, String>>) -> Unit,
     ) {
-        if (code.length != 4 || newHostId.isBlank()) {
+        val cleanCode = OnlineProtocol.normalizeRoomCode(code)
+        if (!OnlineProtocol.isValidRoomCode(cleanCode) || newHostId.isBlank()) {
             onResult(false, null, emptyList())
             return
         }
-        val ref = db?.child(code) ?: run {
+        val ref = db?.child(cleanCode) ?: run {
             onResult(false, null, emptyList())
             return
         }
@@ -1214,21 +1394,19 @@ class OnlineRoomManager(
                     updates["players/$expectedOldHostId/online"] = false
                 }
                 ref.updateChildren(updates).addOnCompleteListener {
-                    ref.get().addOnSuccessListener { snap ->
-                        val hiddenCode = snap.child("authorityHiddenTrump").getValue(String::class.java)
+                    fetchChildren(ref, listOf("escrow", "moves")) { map ->
+                        val escrowJson = map["escrow"]?.takeIf { it.exists() }
+                            ?.getValue(String::class.java)
                             ?.takeIf { it.isNotBlank() && it != "null" }
                         val movesList = mutableListOf<Pair<Long, String>>()
-                        snap.child("moves").children.forEach { m ->
+                        map["moves"]?.takeIf { it.exists() }?.children?.forEach { m ->
                             val seq = m.key?.toLongOrNull() ?: 0L
                             val json = m.getValue(String::class.java)
                             if (!json.isNullOrBlank()) movesList.add(seq to json)
                         }
                         movesList.sortBy { it.first }
-                        switchToHostRole(code, newHostId, newHostSeat)
-                        onResult(true, hiddenCode, movesList)
-                    }.addOnFailureListener {
-                        switchToHostRole(code, newHostId, newHostSeat)
-                        onResult(true, null, emptyList())
+                        switchToHostRole(cleanCode, newHostId, newHostSeat)
+                        onResult(true, escrowJson, movesList)
                     }
                 }
             }
@@ -1260,71 +1438,114 @@ class OnlineRoomManager(
     }
 
     /**
-     * Host writes ONLY the changed child nodes (`gameState` checkpoint + changed `privateHands`),
-     * never rewriting the entire `rooms/{code}` tree or touching `players/{id}/avatarBase64`.
+     * Host writes the public checkpoint plus each guest's own hand under
+     * `private/{uid}` and the full snapshot under `escrow`. An empty
+     * [escrowJson] clears the escrow (match over); null leaves it as-is.
+     * Never rewrites the whole room or touches avatars.
      */
     fun broadcastSanitizedState(
         code: String,
         publicStateJson: String,
-        changedPrivateHandsBySeat: Map<SeatId, String>,
+        changedPrivateHandsByUid: Map<String, String>,
+        escrowJson: String? = null,
     ) {
-        val updates = HashMap<String, Any>(1 + changedPrivateHandsBySeat.size)
+        if (!OnlineProtocol.isValidRoomCode(code) || !currentIsHost) return
+        val updates = HashMap<String, Any?>()
         updates["gameState"] = publicStateJson
-        changedPrivateHandsBySeat.forEach { (seat, handJson) ->
-            updates["privateHands/${seat.name}"] = handJson
+        changedPrivateHandsByUid.forEach { (uid, handJson) ->
+            if (uid.isNotBlank()) updates["private/$uid"] = handJson
         }
-        db?.child(code)?.updateChildren(updates)
-    }
-
-    fun sendPacket(code: String, key: String, jsonPayload: String) {
-        db?.child(code)?.child("lastAction")?.child(key)?.setValue(jsonPayload)
+        if (escrowJson != null) {
+            updates["escrow"] = escrowJson.ifBlank { null }
+        }
+        db?.child(OnlineProtocol.normalizeRoomCode(code))?.updateChildren(updates)
     }
 
     /**
-     * Host -> one guest: a rejected move, with the reason.
-     * Written under `actionRejections/{pushKey}`; the addressed guest reads
-     * it once and deletes it, mirroring the guest -> host `lastAction`
-     * channel. Other seats ignore it by seat. Covered by the generic
-     * `$node` rule in `database.rules.json`, like `lastAction`/`moves`.
+     * Host-only private distribution at deal time: each guest receives
+     * exactly their own hand under `private/{uid}`, plus a fresh escrow.
      */
-    fun sendActionRejected(code: String, seat: SeatId, rejectedSeq: Long, reason: String) {
-        if (code.length != 4) return
+    fun writePrivateDistribution(
+        code: String,
+        privateHandsByUid: Map<String, String>,
+        escrowJson: String?,
+    ) {
+        if (!OnlineProtocol.isValidRoomCode(code) || !currentIsHost) return
+        if (privateHandsByUid.isEmpty() && escrowJson == null) return
+        val updates = HashMap<String, Any?>()
+        privateHandsByUid.forEach { (uid, handJson) ->
+            if (uid.isNotBlank()) updates["private/$uid"] = handJson
+        }
+        if (escrowJson != null) {
+            updates["escrow"] = escrowJson.ifBlank { null }
+        }
+        db?.child(OnlineProtocol.normalizeRoomCode(code))?.updateChildren(updates)
+    }
+
+    /** Guest -> host packet, written only under the sender's own uid node. */
+    fun sendPacket(code: String, jsonPayload: String) {
+        if (!OnlineProtocol.isValidRoomCode(code)) return
+        val uid = currentUid() ?: return
+        db?.child(OnlineProtocol.normalizeRoomCode(code))
+            ?.child("lastAction")?.child(uid)?.push()?.setValue(jsonPayload)
+    }
+
+    /**
+     * Host -> one guest: a rejected move, with the reason. Written under
+     * `actionRejections/{uid}` so only that guest can read/delete it.
+     */
+    fun sendActionRejected(
+        code: String,
+        targetUid: String,
+        seat: SeatId,
+        rejectedSeq: Long,
+        reason: String,
+    ) {
+        if (!OnlineProtocol.isValidRoomCode(code) || !currentIsHost || targetUid.isBlank()) return
         val json = DakSyncCodec.encodeActionRejected(seat, rejectedSeq, reason)
-        db?.child(code)?.child("actionRejections")?.push()?.setValue(json)
+        db?.child(OnlineProtocol.normalizeRoomCode(code))
+            ?.child("actionRejections")?.child(targetUid)?.push()?.setValue(json)
     }
 
-    fun sendQuickChat(code: String, chatId: String, seat: SeatId, text: String) {
-        if (code.length != 4) return
-        val cleanText = text.trim()
+    /**
+     * Quick chat under the sender's own uid node. No seat is sent: every
+     * receiver derives the seat from the uid -> seat roster mapping, so a
+     * modified client cannot chat as another seat.
+     */
+    fun sendQuickChat(code: String, chatId: String, text: String) {
+        if (!OnlineProtocol.isValidRoomCode(code)) return
+        val uid = currentUid() ?: return
+        val cleanText = text.trim().take(200)
         if (cleanText.isEmpty()) return
-        db?.child(code)?.child("quickChat")?.setValue(
-            mapOf(
-                "id" to chatId,
-                "ts" to currentServerTimeMs(),
-                "seat" to seat.name,
-                "text" to cleanText,
+        db?.child(OnlineProtocol.normalizeRoomCode(code))
+            ?.child("quickChat")?.child(uid)?.setValue(
+                mapOf(
+                    "id" to chatId.take(128),
+                    "ts" to currentServerTimeMs(),
+                    "text" to cleanText,
+                ),
             )
-        )
     }
 
-    fun sendScreenshotAlert(code: String, username: String) {
-        if (code.length != 4) return
-        val cleanUser = username.trim().ifBlank { "A player" }
-        val payload = mapOf(
-            "type" to "SCREENSHOT_ALERT",
-            "username" to cleanUser,
-            "timestamp" to currentServerTimeMs(),
-        )
-        db?.child(code)?.child("alerts")?.push()?.setValue(payload)
+    /**
+     * Screenshot alert under the sender's own uid node. No username is
+     * sent: receivers resolve the display name from the roster.
+     */
+    fun sendScreenshotAlert(code: String) {
+        if (!OnlineProtocol.isValidRoomCode(code)) return
+        val uid = currentUid() ?: return
+        db?.child(OnlineProtocol.normalizeRoomCode(code))
+            ?.child("alerts")?.child(uid)?.push()?.setValue(
+                mapOf(
+                    "type" to "SCREENSHOT_ALERT",
+                    "timestamp" to currentServerTimeMs(),
+                ),
+            )
     }
 
     fun updateLocalSeatListener(newSeat: SeatId) {
-        if (currentLocalSeat == newSeat) return
+        // Private hands are uid-scoped, so a seat move needs no re-attach.
         currentLocalSeat = newSeat
-        val ref = activeRoomRef ?: return
-        if (!currentIsHost) {
-            attachPrivateHandListener(ref, newSeat)
-        }
     }
 
     private fun parseSeatSnapshot(child: DataSnapshot?): SeatId? {
@@ -1395,20 +1616,26 @@ class OnlineRoomManager(
         )
     }
 
+    /**
+     * Host side of `lastAction/{uid}/{pushId}`: a child listener per
+     * sender uid, so the sender identity comes from the path the rules
+     * restrict to that uid — never from fields inside the packet (P0-4).
+     */
     private fun attachHostActionListener(ref: DatabaseReference) {
         lastActionListener?.let { lastActionRef?.removeEventListener(it) }
         val actRef = ref.child("lastAction")
         lastActionRef = actRef
         val actListener = object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
-                val payload = snapshot.getValue(String::class.java) ?: return
-                snapshot.ref.removeValue()
-                bgScope.launch {
-                    onPacketReceived(payload)
+                val senderUid = snapshot.key ?: return
+                attachNestedPacketListener("lastAction/$senderUid", snapshot.ref) { payload ->
+                    onPacketReceived(senderUid, payload)
                 }
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
-            override fun onChildRemoved(snapshot: DataSnapshot) {}
+            override fun onChildRemoved(snapshot: DataSnapshot) {
+                snapshot.key?.let { detachNestedListener("lastAction/$it") }
+            }
             override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) {}
             override fun onCancelled(error: DatabaseError) {}
         }
@@ -1416,9 +1643,40 @@ class OnlineRoomManager(
         actRef.addChildEventListener(actListener)
     }
 
-    private fun attachPrivateHandListener(ref: DatabaseReference, localSeat: SeatId) {
+    /** Consumes string children under [uidRef] one-shot (dispatch + delete). */
+    private fun attachNestedPacketListener(
+        key: String,
+        uidRef: DatabaseReference,
+        onPayload: (String) -> Unit,
+    ) {
+        if (nestedListeners.containsKey(key)) return
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val payload = snapshot.getValue(String::class.java) ?: return
+                snapshot.ref.removeValue()
+                bgScope.launch { onPayload(payload) }
+            }
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
+            override fun onChildRemoved(snapshot: DataSnapshot) {}
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) {}
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        nestedListeners[key] = uidRef to listener
+        uidRef.addChildEventListener(listener)
+    }
+
+    private fun detachNestedListener(key: String) {
+        nestedListeners.remove(key)?.let { (ref, listener) ->
+            ref.removeEventListener(listener)
+        }
+    }
+
+    /** Own hand only: `private/{uid}` (rules: owner + host read). */
+    private fun attachPrivateHandListener(ref: DatabaseReference) {
         privateHandListener?.let { privateHandRef?.removeEventListener(it) }
-        val hRef = ref.child("privateHands").child(localSeat.name)
+        val uid = currentPlayerId
+        if (uid.isBlank()) return
+        val hRef = ref.child("private").child(uid)
         privateHandRef = hRef
         val hListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
@@ -1452,7 +1710,7 @@ class OnlineRoomManager(
         gsRef.addValueEventListener(gsListener)
 
         // Private hand fallback listener
-        attachPrivateHandListener(ref, localSeat)
+        attachPrivateHandListener(ref)
 
         // Zero-lag compact move listener
         seenMoveKeys.clear()
@@ -1478,10 +1736,10 @@ class OnlineRoomManager(
         movesListener = mvListener
         mvRef.addChildEventListener(mvListener)
 
-        // Host -> guest rejected-move channel (`ACTION_REJECTED` with a reason).
-        // One-shot delivery, mirroring the host-side `lastAction` listener:
-        // each child is removed after dispatch so a reconnect never replays it.
-        val arRef = ref.child("actionRejections")
+        // Host -> guest rejected-move channel (`ACTION_REJECTED` with a
+        // reason), scoped to `actionRejections/{uid}`: one-shot delivery,
+        // each child removed after dispatch so a reconnect never replays it.
+        val arRef = ref.child("actionRejections").child(currentPlayerId)
         actionRejectionsRef = arRef
         val arListener = object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
@@ -1700,7 +1958,10 @@ class OnlineRoomManager(
                     ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
                 val fromPid = snapshot.child("fromPlayerId").getValue(String::class.java).orEmpty()
                 val fromName = snapshot.child("fromPlayerName").getValue(String::class.java).orEmpty()
-                if (reqId.isNotBlank() && fromSeat != null && toSeat != null && fromPid.isNotBlank()) {
+                val rosterSeat = OnlineProtocol.seatForUid(cachedPlayerIdsBySeat, fromPid)
+                if (reqId.isNotBlank() && fromSeat != null && toSeat != null && fromPid.isNotBlank() &&
+                    (rosterSeat == null || rosterSeat == fromSeat)
+                ) {
                     bgScope.launch {
                         onSwapRequestReceived(
                             PendingSeatSwapRequest(
@@ -1719,26 +1980,30 @@ class OnlineRoomManager(
         swapReqListener = srListener
         srRef.addValueEventListener(srListener)
 
-        // 3. Targeted QuickChat listener
+        // 3. QuickChat listener: `quickChat/{uid}` — seat derived from the
+        // uid roster mapping, never from a claimed seat field (P0-4).
         listenStartedServerMs = currentServerTimeMs()
+        seenQuickChatIds.clear()
         val qcRef = ref.child("quickChat")
         quickChatRef = qcRef
         val qcListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 if (!snapshot.exists()) return
-                val chatId = snapshot.child("id").getValue(String::class.java) ?: return
-                val chatTs = snapshot.child("ts").getValue(Long::class.java)
-                    ?: snapshot.child("ts").getValue(Double::class.java)?.toLong()
-                    ?: 0L
-                val chatSeatName = snapshot.child("seat").getValue(String::class.java)
-                val chatText = snapshot.child("text").getValue(String::class.java)
-                bgScope.launch {
-                    if (chatId != lastSeenQuickChatId && chatTs >= listenStartedServerMs - 2_000L) {
-                        lastSeenQuickChatId = chatId
-                        val chatSeat = chatSeatName?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
-                        if (chatSeat != null && !chatText.isNullOrBlank()) {
-                            onQuickChatReceived(chatId, chatSeat, chatText)
-                        }
+                for (child in snapshot.children) {
+                    val senderUid = child.key ?: continue
+                    val chatId = child.child("id").getValue(String::class.java) ?: continue
+                    val chatTs = child.child("ts").getValue(Long::class.java)
+                        ?: child.child("ts").getValue(Double::class.java)?.toLong()
+                        ?: 0L
+                    val chatText = child.child("text").getValue(String::class.java)
+                    if (chatText.isNullOrBlank()) continue
+                    if (chatTs < listenStartedServerMs - 2_000L) continue
+                    if (!seenQuickChatIds.add(chatId)) continue
+                    val chatSeat = OnlineProtocol.seatForUid(cachedPlayerIdsBySeat, senderUid)
+                        ?: continue
+                    val cleanText = chatText.take(200)
+                    bgScope.launch {
+                        onQuickChatReceived(chatId, chatSeat, cleanText)
                     }
                 }
             }
@@ -1747,33 +2012,52 @@ class OnlineRoomManager(
         quickChatListener = qcListener
         qcRef.addValueEventListener(qcListener)
 
-        // 4. Screenshot Alerts listener
+        // 4. Screenshot Alerts listener: `alerts/{uid}/{pushId}` — the
+        // display name is resolved from the roster, not sent by the sender.
         seenAlertKeys.clear()
         val aRef = ref.child("alerts")
         alertsRef = aRef
         val aListener = object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
-                val key = snapshot.key ?: return
-                if (!seenAlertKeys.add(key)) return
-                val type = snapshot.child("type").getValue(String::class.java) ?: return
-                if (type != "SCREENSHOT_ALERT") return
-                val username = snapshot.child("username").getValue(String::class.java)
-                    ?.takeIf { it.isNotBlank() } ?: "A player"
-                val ts = snapshot.child("timestamp").getValue(Long::class.java)
-                    ?: snapshot.child("timestamp").getValue(Double::class.java)?.toLong()
-                    ?: currentServerTimeMs()
-                if (ts < listenStartedServerMs - 6_000L) return
-                bgScope.launch {
-                    onScreenshotAlertReceived(key, username, ts)
+                val senderUid = snapshot.key ?: return
+                val key = "alerts/$senderUid"
+                if (nestedListeners.containsKey(key)) return
+                val uidRef = snapshot.ref
+                val listener = object : ChildEventListener {
+                    override fun onChildAdded(alertSnap: DataSnapshot, prev: String?) {
+                        val pushKey = alertSnap.key ?: return
+                        val dedupeKey = "$senderUid/$pushKey"
+                        if (!seenAlertKeys.add(dedupeKey)) return
+                        val type = alertSnap.child("type").getValue(String::class.java) ?: return
+                        if (type != "SCREENSHOT_ALERT") return
+                        val ts = alertSnap.child("timestamp").getValue(Long::class.java)
+                            ?: alertSnap.child("timestamp").getValue(Double::class.java)?.toLong()
+                            ?: currentServerTimeMs()
+                        if (ts < listenStartedServerMs - 6_000L) return
+                        val seat = OnlineProtocol.seatForUid(cachedPlayerIdsBySeat, senderUid)
+                        val username = seat?.let { cachedPlayers[it] }
+                            ?.takeIf { it.isNotBlank() } ?: "A player"
+                        bgScope.launch {
+                            onScreenshotAlertReceived(dedupeKey, username, ts)
+                        }
+                    }
+                    override fun onChildChanged(s: DataSnapshot, prev: String?) {}
+                    override fun onChildRemoved(s: DataSnapshot) {}
+                    override fun onChildMoved(s: DataSnapshot, prev: String?) {}
+                    override fun onCancelled(error: DatabaseError) {}
                 }
+                nestedListeners[key] = uidRef to listener
+                uidRef.limitToLast(5).addChildEventListener(listener)
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
-            override fun onChildRemoved(snapshot: DataSnapshot) {}
+            override fun onChildRemoved(snapshot: DataSnapshot) {
+                snapshot.key?.let { detachNestedListener("alerts/$it") }
+            }
             override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) {}
             override fun onCancelled(error: DatabaseError) {}
         }
         alertsListener = aListener
-        aRef.limitToLast(5).addChildEventListener(aListener)
+        aRef.addChildEventListener(aListener)
 
         if (isHost) {
             attachHostActionListener(ref)
@@ -1835,9 +2119,11 @@ class OnlineRoomManager(
         lastActionRef = null
         actionRejectionsRef = null
         alertsRef = null
+        nestedListeners.values.forEach { (ref, listener) -> ref.removeEventListener(listener) }
+        nestedListeners.clear()
         seenAlertKeys.clear()
         seenMoveKeys.clear()
-        lastSeenQuickChatId = null
+        seenQuickChatIds.clear()
         lastDispatchedStateJson = null
         activeRoomCode = ""
         currentPlayerId = ""

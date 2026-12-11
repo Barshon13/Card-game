@@ -37,7 +37,7 @@ Experience the ultimate authentic 2v2 trick-taking card game with DAK! Whether y
 
 KEY FEATURES:
 ♠ OFFLINE GRANDMASTER AI: Play anytime without internet against an expert 2v2 partnership AI featuring exact expected-trick bidding (minimum bid 7; humans may bid up to 13, bots are capped at 10), advanced card-counting, and smart hidden trump selection.
-♣ ONLINE 4-PLAYER ROOMS: Create or join private 4-digit rooms powered by low-latency Firebase Realtime Database. Enjoy seamless seat swapping, 1-tap team shuffling, and 45s automatic host/client reconnection!
+♣ ONLINE 4-PLAYER ROOMS: Create or join private 6-character rooms powered by low-latency Firebase Realtime Database. Enjoy seamless seat swapping, 1-tap team shuffling, and 45s automatic host/client reconnection!
 ♦ OFFLINE BLUETOOTH / NEARBY: Connect instantly with nearby friends using Google Nearby Connections (P2P Star) for zero-lag local 2v2 multiplayer without cellular data.
 ♥ FAIR TRUMP DISTRIBUTION: After trump selection, a symmetric guard checks the remaining 32 cards to keep the bidder's full hand at 3–6 trumps and prevent any non-bidding player from receiving 6 or more trumps.
 ♠ UNIFIED SHOW-TRUMP RULE: When void in the lead suit, any player can tap Show Trump to reveal the hidden trump card and play any trump suit card to turn the tide.
