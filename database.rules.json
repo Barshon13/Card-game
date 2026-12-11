@@ -89,7 +89,7 @@
         },
         "mode": {
           ".read": "auth != null",
-          ".validate": "newData.isString() && (newData.val() === 'TWO_HUMANS_TWO_BOTS' || newData.val() === 'FOUR_HUMANS')",
+          ".validate": "newData.isString() && (newData.val() === '2_HUMANS_2_BOTS' || newData.val() === '4_HUMANS')",
           ".write": "auth != null && root.child('rooms').child($code).child('hostId').val() === auth.uid"
         },
         "moves": {
