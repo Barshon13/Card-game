@@ -123,7 +123,9 @@ import com.barshon.dak.ui.components.ReconnectingPill
 import com.barshon.dak.ui.components.drawKingCrownEmblem
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
+import com.barshon.dak.ui.theme.ThemePanelColors
 import com.barshon.dak.ui.theme.tableThemeFeltColors
+import com.barshon.dak.ui.theme.tableThemePanelColors
 import com.barshon.dak.ui.theme.tableThemeRailColors
 import com.barshon.dak.ui.theme.tableThemeTrimColor
 import com.barshon.dak.ui.theme.dakPressScale
@@ -156,6 +158,12 @@ fun GameTableScreen(
     val rightSeat = bottomSeat.nextRightSeat()
     val topSeat = rightSeat.nextRightSeat()
     val leftSeat = topSeat.nextRightSeat()
+
+    // v21: floating-panel colours follow the active table theme (glass on
+    // Liquid Glass, paper on Heritage/Minimal, neon-edged on Neon Night).
+    val panelColors = remember(state.activeTableTheme) {
+        tableThemePanelColors(state.activeTableTheme)
+    }
 
     val localHand = state.hands[bottomSeat].orEmpty()
     val legalCardIds = remember(state.isHumanTrickTurn, localHand, state.leadSuit, state.trump, bottomSeat) {
@@ -255,6 +263,7 @@ fun GameTableScreen(
                 icon = Icons.Rounded.ChevronLeft,
                 contentDescription = "Home",
                 onClick = onBack,
+                panelColors = panelColors,
             )
 
             // Single Unified Top-Right HUD Row (Zero overlap on every phone aspect ratio):
@@ -273,11 +282,15 @@ fun GameTableScreen(
                     .size(34.dp)
                     .shadow(if (hasLastTrick) 5.dp else 0.dp, CircleShape)
                     .clip(CircleShape)
-                    .background(DakColors.PanelDarkAlpha.copy(alpha = if (hasLastTrick) 0.92f else 0.45f))
+                    .background(
+                        panelColors.fill.copy(
+                            alpha = panelColors.fill.alpha * if (hasLastTrick) 1f else 0.55f,
+                        ),
+                    )
                     .border(
                         1.dp,
-                        if (hasLastTrick) DakColors.GoldWarm.copy(alpha = 0.72f)
-                        else Color.White.copy(alpha = 0.16f),
+                        if (hasLastTrick) panelColors.border
+                        else panelColors.border.copy(alpha = panelColors.border.alpha * 0.4f),
                         CircleShape,
                     )
                     .clickable(
@@ -292,7 +305,7 @@ fun GameTableScreen(
                 Icon(
                     imageVector = Icons.Rounded.History,
                     contentDescription = "Last Trick",
-                    tint = if (hasLastTrick) DakColors.GoldSoft else Color.White.copy(alpha = 0.35f),
+                    tint = if (hasLastTrick) panelColors.ink else panelColors.muted,
                     modifier = Modifier.size(17.dp),
                 )
             }
@@ -311,8 +324,8 @@ fun GameTableScreen(
                     .height(34.dp)
                     .shadow(5.dp, RoundedCornerShape(50))
                     .clip(RoundedCornerShape(50))
-                    .background(DakColors.PanelDarkAlpha)
-                    .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.68f), RoundedCornerShape(50))
+                    .background(panelColors.fill)
+                    .border(1.dp, panelColors.border, RoundedCornerShape(50))
                     .clickable(
                         interactionSource = scoreboardInteraction,
                         indication = null,
@@ -323,12 +336,12 @@ fun GameTableScreen(
                 Icon(
                     imageVector = Icons.Rounded.Description,
                     contentDescription = "Scoreboard",
-                    tint = DakColors.GoldSoft,
+                    tint = panelColors.accent,
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
                     text = "$scoreX | $scoreY",
-                    color = Color.White,
+                    color = panelColors.ink,
                     style = DakTabularStyle,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
@@ -337,7 +350,7 @@ fun GameTableScreen(
                 )
                 Text(
                     text = "(${strings.targetShortLabel} $targetPts)",
-                    color = DakColors.GoldSoft,
+                    color = panelColors.muted,
                     style = DakTabularStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -354,6 +367,7 @@ fun GameTableScreen(
                         lastTrickOpen = false
                         quickChatOpen = !quickChatOpen
                     },
+                    panelColors = panelColors,
                 )
             }
 
@@ -394,6 +408,7 @@ fun GameTableScreen(
                 icon = Icons.Rounded.Info,
                 contentDescription = "Rules",
                 onClick = onOpenRules,
+                panelColors = panelColors,
             )
 
             // 5b. 1-Time Offline Single-Player Undo (Rewarded Video Ad)
@@ -465,6 +480,7 @@ fun GameTableScreen(
                     icon = Icons.Rounded.Pause,
                     contentDescription = "Pause",
                     onClick = onOpenPause,
+                    panelColors = panelColors,
                 )
             }
 
@@ -473,6 +489,7 @@ fun GameTableScreen(
                 icon = Icons.Rounded.Settings,
                 contentDescription = "Settings",
                 onClick = onOpenSettings,
+                panelColors = panelColors,
             )
             }
         }
@@ -561,6 +578,7 @@ fun GameTableScreen(
                     // Responsively inset so it sits 100% inside the green felt,
                     // completely clear of the curved mahogany border and the left avatar!
                     TopLeftTrumpSlot(
+                        panelColors = panelColors,
                         trump = state.trump,
                         localSeat = bottomSeat,
                         isHumanHideTrumpTurn = state.isHumanHideTrumpTurn,
@@ -592,6 +610,7 @@ fun GameTableScreen(
                         showPlusOneBadge = state.trickResolution?.sweeping == true && state.trickResolution.winnerSeat == topSeat,
                         isTopSeat = true,
                         isLeftSeat = false,
+                        panelColors = panelColors,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .padding(top = 4.dp)
@@ -618,6 +637,7 @@ fun GameTableScreen(
                         showPlusOneBadge = state.trickResolution?.sweeping == true && state.trickResolution.winnerSeat == leftSeat,
                         isTopSeat = false,
                         isLeftSeat = true,
+                        panelColors = panelColors,
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .padding(start = 8.dp)
@@ -644,6 +664,7 @@ fun GameTableScreen(
                         showPlusOneBadge = state.trickResolution?.sweeping == true && state.trickResolution.winnerSeat == rightSeat,
                         isTopSeat = false,
                         isLeftSeat = false,
+                        panelColors = panelColors,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .padding(end = 8.dp)
@@ -688,6 +709,7 @@ fun GameTableScreen(
                             }
                         }
                         BiddingPanel(
+                            panelColors = panelColors,
                             highestBid = state.highestBid,
                             highestBidderName = bidderDisplayName,
                             isAutoSevenMandatory = state.isHumanAutoSevenMandatory,
@@ -712,13 +734,13 @@ fun GameTableScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .background(DakColors.PanelDarkAlpha)
-                                .border(1.dp, DakColors.GoldBright, RoundedCornerShape(50))
+                                .background(panelColors.fill)
+                                .border(1.dp, panelColors.accent, RoundedCornerShape(50))
                                 .padding(horizontal = 14.dp, vertical = 6.dp),
                         ) {
                             Text(
                                 text = "Sending move to host…",
-                                color = DakColors.GoldBright,
+                                color = panelColors.accent,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -744,19 +766,19 @@ fun GameTableScreen(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
-                    .background(DakColors.PanelDarkAlpha)
-                    .border(1.dp, DakColors.GoldBright, RoundedCornerShape(50))
+                    .background(panelColors.fill)
+                    .border(1.dp, panelColors.accent, RoundedCornerShape(50))
                     .padding(horizontal = 14.dp, vertical = 5.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Lock,
                     contentDescription = "Select Trump",
-                    tint = DakColors.GoldBright,
+                    tint = panelColors.accent,
                     modifier = Modifier.size(13.dp),
                 )
                 Text(
                     text = "Select Trump",
-                    color = DakColors.GoldSoft,
+                    color = panelColors.ink,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -1047,7 +1069,7 @@ private fun QuickChatPopup(
 
 @Composable
 private fun EmeraldFeltTableCanvas(
-    tableTheme: TableTheme = TableTheme.EMERALD,
+    tableTheme: TableTheme = TableTheme.LIQUID_GLASS,
     modifier: Modifier = Modifier,
 ) {
     // Four-stop felt per theme (see tableThemeFeltColors): the extra deep edge
@@ -1182,6 +1204,35 @@ private fun EmeraldFeltTableCanvas(
             drawCircle(filigreeColor, radius = 1.6.dp.toPx(), center = Offset(filigreePad, h - filigreePad))
             drawCircle(filigreeColor, radius = 1.6.dp.toPx(), center = Offset(w - filigreePad, h - filigreePad))
         }
+        // Heritage alpana: two hand-dotted rows (brass + warm paper,
+        // slightly uneven size/alpha) along the inner top and bottom edges.
+        if (tableTheme == TableTheme.HERITAGE) {
+            val alpana = Random(20261211)
+            val dotStep = 26.dp.toPx()
+            val insetX = stitchPad + 10.dp.toPx()
+            val topY = stitchPad + 7.dp.toPx()
+            val bottomY = size.height - stitchPad - 7.dp.toPx()
+            var dotX = insetX
+            var dotIndex = 0
+            while (dotX < size.width - insetX) {
+                val isBrass = dotIndex % 2 == 0
+                val dotColor = if (isBrass) Color(0xFFD9A441) else Color(0xFFFAF5E9)
+                val dotRadius = (if (isBrass) 2.1f else 1.4f) + alpana.nextFloat() * 0.7f
+                val dotAlpha = 0.55f + alpana.nextFloat() * 0.35f
+                drawCircle(
+                    color = dotColor.copy(alpha = dotAlpha),
+                    radius = dotRadius.dp.toPx(),
+                    center = Offset(dotX, topY + (alpana.nextFloat() - 0.5f) * 2f),
+                )
+                drawCircle(
+                    color = dotColor.copy(alpha = dotAlpha),
+                    radius = dotRadius.dp.toPx(),
+                    center = Offset(dotX, bottomY + (alpana.nextFloat() - 0.5f) * 2f),
+                )
+                dotX += dotStep
+                dotIndex++
+            }
+        }
     }
 }
 
@@ -1194,6 +1245,7 @@ private fun EmeraldFeltTableCanvas(
  */
 @Composable
 private fun TopLeftTrumpSlot(
+    panelColors: ThemePanelColors,
     trump: TrumpState,
     localSeat: SeatId,
     isHumanHideTrumpTurn: Boolean,
@@ -1254,13 +1306,13 @@ private fun TopLeftTrumpSlot(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
-                        .background(DakColors.PanelDarkAlpha)
-                        .border(1.dp, DakColors.GoldBright.copy(alpha = 0.85f), RoundedCornerShape(50))
+                        .background(panelColors.fill)
+                        .border(1.dp, panelColors.accent.copy(alpha = 0.85f), RoundedCornerShape(50))
                         .padding(horizontal = 6.dp, vertical = 1.dp),
                 ) {
                     Text(
                         text = "TRUMP",
-                        color = DakColors.GoldSoft,
+                        color = panelColors.ink,
                         fontSize = 7.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.7.sp,
@@ -1319,8 +1371,8 @@ private fun TopLeftTrumpSlot(
                         modifier = Modifier
                             .dakPressScale(peekInteraction)
                             .clip(RoundedCornerShape(50))
-                            .background(DakColors.PanelDarkAlpha)
-                            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.65f), RoundedCornerShape(50))
+                            .background(panelColors.fill)
+                            .border(1.dp, panelColors.border, RoundedCornerShape(50))
                             .clickable(
                                 interactionSource = peekInteraction,
                                 indication = null,
@@ -1330,12 +1382,12 @@ private fun TopLeftTrumpSlot(
                         Icon(
                             imageVector = if (peekingOwnTrump) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                             contentDescription = if (peekingOwnTrump) "Hide" else "Peek",
-                            tint = DakColors.GoldSoft,
+                            tint = panelColors.ink,
                             modifier = Modifier.size(9.5.dp),
                         )
                         Text(
                             text = if (peekingOwnTrump) "Hide" else "Peek",
-                            color = DakColors.GoldSoft,
+                            color = panelColors.ink,
                             fontSize = 7.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -1349,8 +1401,8 @@ private fun TopLeftTrumpSlot(
                     modifier = Modifier
                         .size(width = 38.dp, height = 54.dp)
                         .clip(RoundedCornerShape(7.dp))
-                        .background(DakColors.PanelDarkAlpha)
-                        .border(1.dp, DakColors.GoldBright, RoundedCornerShape(7.dp)),
+                        .background(panelColors.fill)
+                        .border(1.dp, panelColors.accent, RoundedCornerShape(7.dp)),
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1359,12 +1411,12 @@ private fun TopLeftTrumpSlot(
                         Icon(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = "Select Trump",
-                            tint = DakColors.GoldBright,
+                            tint = panelColors.accent,
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
                             text = "TRUMP",
-                            color = DakColors.GoldSoft,
+                            color = panelColors.ink,
                             fontSize = 6.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -1839,6 +1891,7 @@ private fun DealFlightCard(
 
 @Composable
 private fun BiddingPanel(
+    panelColors: ThemePanelColors,
     highestBid: Int?,
     highestBidderName: String?,
     isAutoSevenMandatory: Boolean,
@@ -1860,12 +1913,8 @@ private fun BiddingPanel(
             .widthIn(min = 248.dp, max = 368.dp)
             .shadow(18.dp, RoundedCornerShape(18.dp))
             .clip(RoundedCornerShape(18.dp))
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color(0xEB072318), Color(0xF503130D))
-                )
-            )
-            .border(1.2.dp, DakColors.GoldWarm.copy(alpha = 0.72f), RoundedCornerShape(18.dp))
+            .background(panelColors.fill)
+            .border(1.2.dp, panelColors.border, RoundedCornerShape(18.dp))
             .padding(horizontal = 13.dp, vertical = 10.dp),
     ) {
         // Header Row: Left "YOUR BID" (gold uppercase) + Right status pill
@@ -1876,7 +1925,7 @@ private fun BiddingPanel(
         ) {
             Text(
                 text = "YOUR BID",
-                color = DakColors.GoldBright,
+                color = panelColors.accent,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Black,
                 letterSpacing = 1.4.sp,
@@ -1887,21 +1936,18 @@ private fun BiddingPanel(
                 modifier = Modifier
                     .widthIn(max = 176.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(
-                        if (isAutoSevenMandatory) Color(0xFF3F1D0B)
-                        else Color(0xFF0A2A1D)
-                    )
+                    .background(panelColors.fill)
                     .border(
                         width = 1.dp,
-                        color = if (isAutoSevenMandatory) DakColors.GoldBright.copy(alpha = 0.85f)
-                        else DakColors.GoldWarm.copy(alpha = 0.45f),
+                        color = if (isAutoSevenMandatory) panelColors.accent.copy(alpha = 0.85f)
+                        else panelColors.border,
                         shape = RoundedCornerShape(50),
                     )
                     .padding(horizontal = 9.dp, vertical = 3.dp),
             ) {
                 Text(
                     text = statusText,
-                    color = if (isAutoSevenMandatory) DakColors.GoldBright else DakColors.GoldSoft,
+                    color = if (isAutoSevenMandatory) panelColors.accent else panelColors.muted,
                     style = DakTabularStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -1936,24 +1982,18 @@ private fun BiddingPanel(
                                 Modifier.shadow(
                                     elevation = 10.dp,
                                     shape = RoundedCornerShape(18.dp),
-                                    ambientColor = DakColors.GoldBright,
-                                    spotColor = DakColors.GoldBright,
+                                    ambientColor = panelColors.accent,
+                                    spotColor = panelColors.accent,
                                 )
                             } else {
                                 Modifier
                             }
                         )
                         .clip(RoundedCornerShape(18.dp))
-                        .background(
-                            if (isRecommended) {
-                                Brush.verticalGradient(listOf(Color(0xFF194B33), Color(0xFF0E2E20)))
-                            } else {
-                                Brush.verticalGradient(listOf(Color(0xFF0E2E20), Color(0xFF082016)))
-                            }
-                        )
+                        .background(panelColors.fill)
                         .border(
                             width = if (isRecommended) 1.5.dp else 1.dp,
-                            color = if (isRecommended) DakColors.GoldBright else DakColors.GoldWarm,
+                            color = if (isRecommended) panelColors.accent else panelColors.border,
                             shape = RoundedCornerShape(18.dp),
                         )
                         .clickable(
@@ -1965,7 +2005,7 @@ private fun BiddingPanel(
                 ) {
                     Text(
                         text = value.toString(),
-                        color = if (isRecommended) DakColors.GoldSoft else Color.White,
+                        color = if (isRecommended) panelColors.accent else panelColors.ink,
                         style = DakTabularStyle,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,

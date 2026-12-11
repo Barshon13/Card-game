@@ -63,6 +63,11 @@ object DakColors {
  * the warmed hand-picked values; the five premium themes keep their spec colours.
  */
 fun tableThemeFeltColors(theme: TableTheme): List<Color> = when (theme) {
+    TableTheme.LIQUID_GLASS -> listOf(Color(0xFF17603F), Color(0xFF12573B), Color(0xFF0B3A26), Color(0xFF06231A))
+    TableTheme.CASINO_ROYALE -> listOf(Color(0xFF5C1220), Color(0xFF430B16), Color(0xFF2A060D), Color(0xFF1A0409))
+    TableTheme.MINIMAL_LIGHT -> listOf(Color(0xFFEDF3E6), Color(0xFFE4EED8), Color(0xFFDFEAD2), Color(0xFFD2E0BE))
+    TableTheme.NEON_NIGHT -> listOf(Color(0xFF101C52), Color(0xFF0B1440), Color(0xFF070D2E), Color(0xFF04071F))
+    TableTheme.HERITAGE -> listOf(Color(0xFF256B43), Color(0xFF1C5636), Color(0xFF123A24), Color(0xFF0A2417))
     TableTheme.EMERALD -> listOf(DakColors.FeltCenter, DakColors.FeltMid, DakColors.FeltEdge, Color(0xFF082E1E))
     TableTheme.ROYAL_BLUE -> listOf(Color(0xFF274690), Color(0xFF1B3168), Color(0xFF101E42), Color(0xFF0A1328))
     TableTheme.CLASSIC_MAROON -> listOf(Color(0xFF8E2422), Color(0xFF6E1B1C), Color(0xFF3D0E0E), Color(0xFF2E0707))
@@ -76,6 +81,11 @@ fun tableThemeFeltColors(theme: TableTheme): List<Color> = when (theme) {
 
 /** Metallic / wood rail gradient for the sculpted table rail, per theme. */
 fun tableThemeRailColors(theme: TableTheme): List<Color> = when (theme) {
+    TableTheme.LIQUID_GLASS -> listOf(Color(0xFF7A4020), Color(0xFF542A15), Color(0xFF2C1508))
+    TableTheme.CASINO_ROYALE -> listOf(Color(0xFF191920), Color(0xFF101014), Color(0xFF060607))
+    TableTheme.MINIMAL_LIGHT -> listOf(Color(0xFFC9BFA6), Color(0xFFB7A888), Color(0xFFA99B7C))
+    TableTheme.NEON_NIGHT -> listOf(Color(0xFF0A1030), Color(0xFF070C26), Color(0xFF04061A))
+    TableTheme.HERITAGE -> listOf(Color(0xFF6B0F1A), Color(0xFF560C15), Color(0xFF3E0810))
     TableTheme.EMERALD,
     TableTheme.ROYAL_BLUE,
     TableTheme.CLASSIC_MAROON -> listOf(DakColors.MahoganyMid, DakColors.MahoganyOuter, DakColors.MahoganyDark)
@@ -89,6 +99,11 @@ fun tableThemeRailColors(theme: TableTheme): List<Color> = when (theme) {
 
 /** Gold / metallic trim + HUD accent colour for the theme. */
 fun tableThemeTrimColor(theme: TableTheme): Color = when (theme) {
+    TableTheme.LIQUID_GLASS -> DakColors.GoldBright
+    TableTheme.CASINO_ROYALE -> Color(0xFFC9A227)
+    TableTheme.MINIMAL_LIGHT -> Color(0xFF1C6E48)
+    TableTheme.NEON_NIGHT -> Color(0xFF22D3EE)
+    TableTheme.HERITAGE -> Color(0xFFD9A441)
     TableTheme.GOLDEN_VIP -> DakColors.GoldBright
     TableTheme.ROYAL_CRIMSON_VELVET -> DakColors.GoldBright
     TableTheme.MIDNIGHT_SAPPHIRE_VIP -> Color(0xFFC0C0C8)
@@ -96,6 +111,68 @@ fun tableThemeTrimColor(theme: TableTheme): Color = when (theme) {
     TableTheme.IMPERIAL_AMETHYST -> Color(0xFFE0A899)
     TableTheme.EMERALD_GRANDMASTER -> Color(0xFFB08D3C)
     else -> DakColors.GoldWarm
+}
+
+/**
+ * Floating-panel colours per theme (v21): HUD pills, seat name pills, bid
+ * panel, trump chip, home mode/daily cards. [fill] is the panel surface,
+ * [border] its hairline, [ink] primary text/icons on it, [muted] secondary
+ * text, [accent] the single emphasis colour (selected chip, active turn).
+ * Liquid Glass uses a translucent white fill + bright hairline so the felt
+ * grain shows through — the frosted-glass approximation without backdrop
+ * blur. The nine pre-v21 themes keep the exact dark-panel look they had.
+ */
+data class ThemePanelColors(
+    val fill: Color,
+    val border: Color,
+    val ink: Color,
+    val muted: Color,
+    val accent: Color,
+)
+
+fun tableThemePanelColors(theme: TableTheme): ThemePanelColors = when (theme) {
+    TableTheme.LIQUID_GLASS -> ThemePanelColors(
+        fill = Color.White.copy(alpha = 0.16f),
+        border = Color.White.copy(alpha = 0.38f),
+        ink = Color.White,
+        muted = Color.White.copy(alpha = 0.72f),
+        accent = DakColors.GoldBright,
+    )
+    TableTheme.CASINO_ROYALE -> ThemePanelColors(
+        fill = Color.Black.copy(alpha = 0.62f),
+        border = Color(0xFFC9A227).copy(alpha = 0.55f),
+        ink = Color(0xFFF5EEDD),
+        muted = Color(0xFFF5EEDD).copy(alpha = 0.62f),
+        accent = Color(0xFFC9A227),
+    )
+    TableTheme.MINIMAL_LIGHT -> ThemePanelColors(
+        fill = Color.White,
+        border = Color(0xFFE2DCCB),
+        ink = Color(0xFF1C1E24),
+        muted = Color(0xFF6E7468),
+        accent = Color(0xFF1C6E48),
+    )
+    TableTheme.NEON_NIGHT -> ThemePanelColors(
+        fill = Color(0xFF0A1030).copy(alpha = 0.66f),
+        border = Color(0xFF22D3EE).copy(alpha = 0.50f),
+        ink = Color(0xFFEAF7FF),
+        muted = Color(0xFFEAF7FF).copy(alpha = 0.62f),
+        accent = Color(0xFF22D3EE),
+    )
+    TableTheme.HERITAGE -> ThemePanelColors(
+        fill = Color(0xFFFAF5E9).copy(alpha = 0.95f),
+        border = Color(0xFFD9A441).copy(alpha = 0.65f),
+        ink = Color(0xFF2A1E0E),
+        muted = Color(0xFF6B5A38),
+        accent = Color(0xFFD9A441),
+    )
+    else -> ThemePanelColors(
+        fill = DakColors.PanelDarkAlpha,
+        border = DakColors.GoldWarm.copy(alpha = 0.65f),
+        ink = Color.White,
+        muted = Color.White.copy(alpha = 0.72f),
+        accent = DakColors.GoldBright,
+    )
 }
 
 /**

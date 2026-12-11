@@ -410,6 +410,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         // never throws after the DakPreferences guards, but a failure here
         // must never take down the app — the game runs on safe defaults).
         viewModelScope.launch {
+            // v21 one-time default-theme migration (EMERALD -> LIQUID_GLASS).
+            runCatching { prefsRepo.migrateDefaultThemeOnce() }
             localPlayerId = prefsRepo.getOrCreatePlayerId()
             prefsRepo.prefsFlow
                 .catch { e -> Log.w("DakVM", "prefs flow failed, keeping defaults: ${e.message}") }

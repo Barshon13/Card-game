@@ -1059,7 +1059,7 @@ fun SettingsModal(
     matchTargetScore: Int,
     teamXName: String,
     teamYName: String,
-    selectedTableTheme: TableTheme = TableTheme.EMERALD,
+    selectedTableTheme: TableTheme = TableTheme.LIQUID_GLASS,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     themeAdViews: Map<TableTheme, List<Long>> = emptyMap(),
     selectedBackgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE,
@@ -1790,6 +1790,11 @@ fun TableThemeModal(
 }
 
 private fun tableThemeAestheticNote(theme: TableTheme): String = when (theme) {
+    TableTheme.LIQUID_GLASS -> "Frosted glass panels floating over deep emerald felt"
+    TableTheme.CASINO_ROYALE -> "Burgundy velvet and champagne gold in a near-black VIP lounge"
+    TableTheme.MINIMAL_LIGHT -> "Bright paper and pale sage — calm, clear, daytime friendly"
+    TableTheme.NEON_NIGHT -> "Deep navy felt with cyan and magenta neon glow"
+    TableTheme.HERITAGE -> "Deep green and maroon with brass alpana trim"
     TableTheme.EMERALD -> "Signature emerald tournament felt with warm gold pinstripe"
     TableTheme.ROYAL_BLUE -> "Deep sapphire casino felt with high-contrast gold stitching"
     TableTheme.CLASSIC_MAROON -> "Velvet crimson club felt with classic mahogany & gold trim"
