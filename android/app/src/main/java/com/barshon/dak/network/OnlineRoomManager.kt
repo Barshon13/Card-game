@@ -8,6 +8,7 @@ import com.barshon.dak.engine.PendingSeatSwapRequest
 import com.barshon.dak.engine.PrivateFormat
 import com.barshon.dak.engine.SeatId
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
@@ -64,6 +65,7 @@ class OnlineRoomManager(
     companion object {
         private const val DATABASE_URL = "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
         private const val CONNECTION_TIMEOUT_MS = 10_000L
+        private const val AUTH_TIMEOUT_MS = 5_000L
         private const val ROOM_EXPIRY_MS = 2 * 60 * 60 * 1000L
     }
 
@@ -161,6 +163,36 @@ class OnlineRoomManager(
 
     fun currentServerTimeMs(): Long = System.currentTimeMillis() + serverTimeOffsetMs
 
+    /**
+     * Silently ensures an anonymous Firebase Auth session before online room
+     * operations, so Realtime Database rules can require authentication later.
+     * Never blocks play: proceeds immediately when already signed in, and on
+     * BOTH success and failure (or after [AUTH_TIMEOUT_MS]) otherwise — while
+     * rules are not yet deployed, auth must not break online rooms. No UI and
+     * no uid/token logging; the continuation runs exactly once.
+     */
+    private fun ensureAnonymousSignIn(continuation: () -> Unit) {
+        val proceeded = AtomicBoolean(false)
+        fun proceedOnce() {
+            if (proceeded.compareAndSet(false, true)) {
+                continuation()
+            }
+        }
+        runCatching {
+            if (FirebaseApp.getApps(context).isEmpty()) {
+                proceedOnce()
+                return
+            }
+            val auth = FirebaseAuth.getInstance()
+            if (auth.currentUser != null) {
+                proceedOnce()
+                return
+            }
+            mainHandler.postDelayed({ proceedOnce() }, AUTH_TIMEOUT_MS)
+            auth.signInAnonymously().addOnCompleteListener { proceedOnce() }
+        }.onFailure { proceedOnce() }
+    }
+
     private fun getOrCreatePlayerToken(): String? {
         return runCatching {
             val preferences = context.getSharedPreferences("dak_device_identity_prefs", Context.MODE_PRIVATE)
@@ -178,6 +210,20 @@ class OnlineRoomManager(
     }
 
     fun createRoom(
+        hostId: String,
+        hostName: String,
+        avatarBase64: String? = null,
+        format: PrivateFormat,
+        teamXName: String,
+        teamYName: String,
+        onCreated: (String) -> Unit,
+    ) {
+        ensureAnonymousSignIn {
+            createRoomInternal(hostId, hostName, avatarBase64, format, teamXName, teamYName, onCreated)
+        }
+    }
+
+    private fun createRoomInternal(
         hostId: String,
         hostName: String,
         avatarBase64: String? = null,
@@ -318,6 +364,18 @@ class OnlineRoomManager(
     }
 
     fun joinRoom(
+        code: String,
+        playerId: String,
+        playerName: String,
+        avatarBase64: String? = null,
+        onJoined: (assignedSeat: SeatId, hostSeat: SeatId, hostId: String) -> Unit,
+    ) {
+        ensureAnonymousSignIn {
+            joinRoomInternal(code, playerId, playerName, avatarBase64, onJoined)
+        }
+    }
+
+    private fun joinRoomInternal(
         code: String,
         playerId: String,
         playerName: String,
@@ -533,6 +591,24 @@ class OnlineRoomManager(
             hostSeat: SeatId?,
         ) -> Unit,
     ) {
+        ensureAnonymousSignIn {
+            checkRoomActiveInternal(code, playerId, onResult)
+        }
+    }
+
+    private fun checkRoomActiveInternal(
+        code: String,
+        playerId: String,
+        onResult: (
+            isActive: Boolean,
+            status: String,
+            isDismissed: Boolean,
+            dismissReason: String?,
+            seat: SeatId?,
+            hostId: String?,
+            hostSeat: SeatId?,
+        ) -> Unit,
+    ) {
         val cleanCode = code.trim()
         if (cleanCode.length != 4) {
             onResult(false, "", false, null, null, null, null)
@@ -615,6 +691,18 @@ class OnlineRoomManager(
      * Respects `hostId` on the server so a migrating host is never overwritten!
      */
     fun rejoinRoom(
+        code: String,
+        playerId: String,
+        playerName: String,
+        avatarBase64: String? = null,
+        onRejoined: (RejoinRoomPayload) -> Unit,
+    ) {
+        ensureAnonymousSignIn {
+            rejoinRoomInternal(code, playerId, playerName, avatarBase64, onRejoined)
+        }
+    }
+
+    private fun rejoinRoomInternal(
         code: String,
         playerId: String,
         playerName: String,
@@ -1074,6 +1162,18 @@ class OnlineRoomManager(
      * Atomic Firebase transaction claiming Host role if the current `hostId` is still `expectedOldHostId`.
      */
     fun tryMigrateHost(
+        code: String,
+        expectedOldHostId: String,
+        newHostId: String,
+        newHostSeat: SeatId,
+        onResult: (success: Boolean, authorityHiddenTrumpCode: String?, moves: List<Pair<Long, String>>) -> Unit,
+    ) {
+        ensureAnonymousSignIn {
+            tryMigrateHostInternal(code, expectedOldHostId, newHostId, newHostSeat, onResult)
+        }
+    }
+
+    private fun tryMigrateHostInternal(
         code: String,
         expectedOldHostId: String,
         newHostId: String,
