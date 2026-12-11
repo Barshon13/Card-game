@@ -68,7 +68,7 @@ object AdManager {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
         if (!RemoteAdsManager.configLoaded.value ||
-            !cfg.admobEnabled || !ConsentManager.canRequestAds(appContext)
+            (!cfg.enabled || !cfg.admobEnabled) || !ConsentManager.canRequestAds(appContext)
         ) {
             return
         }
@@ -126,7 +126,7 @@ object AdManager {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
         if (!RemoteAdsManager.configLoaded.value ||
-            !cfg.admobEnabled || !cfg.showInterstitialAfterMatch || adUnitId.isBlank()
+            (!cfg.enabled || !cfg.admobEnabled) || !cfg.showInterstitialAfterMatch || adUnitId.isBlank()
         ) {
             return
         }
@@ -188,12 +188,12 @@ object AdManager {
         val ad = interstitialAd
         if (activity == null || activity.isFinishing || activity.isDestroyed ||
             !RemoteAdsManager.configLoaded.value ||
-            !cfg.admobEnabled || !cfg.showInterstitialAfterMatch ||
+            (!cfg.enabled || !cfg.admobEnabled) || !cfg.showInterstitialAfterMatch ||
             !ConsentManager.canRequestAds(activity) ||
             !isInterstitialCooldownElapsed(cfg.interstitialCooldownSec) ||
             ad == null
         ) {
-            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
+            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.enabled && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
                 preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
             }
             onContinue()
@@ -246,7 +246,7 @@ object AdManager {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
         if (!RemoteAdsManager.configLoaded.value ||
-            !cfg.admobEnabled || !cfg.rewardedThemeEnabled || adUnitId.isBlank()
+            (!cfg.enabled || !cfg.admobEnabled) || !cfg.rewardedThemeEnabled || adUnitId.isBlank()
         ) {
             return
         }
@@ -311,10 +311,10 @@ object AdManager {
         val ad = rewardedAd
         if (activity == null || activity.isFinishing || activity.isDestroyed ||
             !RemoteAdsManager.configLoaded.value ||
-            !cfg.admobEnabled || !cfg.rewardedThemeEnabled ||
+            (!cfg.enabled || !cfg.admobEnabled) || !cfg.rewardedThemeEnabled ||
             !ConsentManager.canRequestAds(activity) || ad == null
         ) {
-            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
+            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.enabled && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
                 preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
             }
             onUnavailable()
