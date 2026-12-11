@@ -91,6 +91,8 @@ import com.barshon.dak.ui.components.drawSuitPath
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
 import com.barshon.dak.ui.theme.LocalDakStrings
+import com.barshon.dak.ui.theme.ThemePanelColors
+import com.barshon.dak.ui.theme.tableThemePanelColors
 import com.barshon.dak.ui.theme.dakPressScale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -110,7 +112,7 @@ fun HomeScreen(
     localAvatarBase64: String? = null,
     savedScore: Int,
     matchTargetScore: Int = 50,
-    activeTableTheme: TableTheme = TableTheme.EMERALD,
+    activeTableTheme: TableTheme = TableTheme.LIQUID_GLASS,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     dailyChallenge: DailyChallengeState = DailyChallengeState(),
     remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
@@ -128,6 +130,13 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     val strings = LocalDakStrings.current
+    // v21: home panels follow the active table theme's panel colours.
+    val panelColors = tableThemePanelColors(activeTableTheme)
+    val isDesignTheme = activeTableTheme == TableTheme.LIQUID_GLASS ||
+        activeTableTheme == TableTheme.CASINO_ROYALE ||
+        activeTableTheme == TableTheme.MINIMAL_LIGHT ||
+        activeTableTheme == TableTheme.NEON_NIGHT ||
+        activeTableTheme == TableTheme.HERITAGE
     var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -277,8 +286,8 @@ fun HomeScreen(
                     modifier = Modifier
                         .dakPressScale(profileInteraction, pressedScale = 0.96f)
                         .clip(RoundedCornerShape(50))
-                        .background(DakColors.PanelDarkAlpha)
-                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.65f), RoundedCornerShape(50))
+                        .background(panelColors.fill)
+                        .border(1.dp, panelColors.border, RoundedCornerShape(50))
                         .clickable(
                             interactionSource = profileInteraction,
                             indication = null,
@@ -295,7 +304,7 @@ fun HomeScreen(
                     Column {
                         Text(
                             text = playerName,
-                            color = Color(0xFFFFF6DC),
+                            color = panelColors.ink,
                             fontFamily = FontFamily.SansSerif,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -306,7 +315,7 @@ fun HomeScreen(
                         )
                         Text(
                             text = "${strings.scorePrefix}: $savedScore",
-                            color = DakColors.GoldSoft,
+                            color = panelColors.muted,
                             style = DakTabularStyle,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -326,8 +335,8 @@ fun HomeScreen(
                         .height(36.dp)
                         .shadow(6.dp, RoundedCornerShape(50))
                         .clip(RoundedCornerShape(50))
-                        .background(DakColors.PanelDarkAlpha)
-                        .border(1.dp, DakColors.GoldBright.copy(alpha = 0.72f), RoundedCornerShape(50))
+                        .background(panelColors.fill)
+                        .border(1.dp, panelColors.border, RoundedCornerShape(50))
                         .clickable(
                             interactionSource = targetInteraction,
                             indication = null,
@@ -338,12 +347,12 @@ fun HomeScreen(
                     Icon(
                         imageVector = Icons.Rounded.Flag,
                         contentDescription = strings.matchTargetScore,
-                        tint = DakColors.GoldBright,
+                        tint = panelColors.accent,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
                         text = "${strings.targetShortLabel}: ${matchTargetScore.coerceIn(15, 500)}",
-                        color = DakColors.GoldSoft,
+                        color = panelColors.ink,
                         style = DakTabularStyle,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Black,
@@ -369,8 +378,8 @@ fun HomeScreen(
                         .height(36.dp)
                         .shadow(6.dp, RoundedCornerShape(50))
                         .clip(RoundedCornerShape(50))
-                        .background(DakColors.PanelDarkAlpha)
-                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.72f), RoundedCornerShape(50))
+                        .background(panelColors.fill)
+                        .border(1.dp, panelColors.border, RoundedCornerShape(50))
                         .clickable(
                             interactionSource = guideInteraction,
                             indication = null,
@@ -381,12 +390,12 @@ fun HomeScreen(
                     Icon(
                         imageVector = Icons.Rounded.MenuBook,
                         contentDescription = strings.howToPlayBtn,
-                        tint = DakColors.GoldBright,
+                        tint = panelColors.accent,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
                         text = strings.howToPlayBtn,
-                        color = Color(0xFFFFF6DC),
+                        color = panelColors.ink,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -396,16 +405,19 @@ fun HomeScreen(
                     icon = Icons.Rounded.EmojiEvents,
                     contentDescription = strings.leaderboardTitle,
                     onClick = onOpenLeaderboard,
+                    panelColors = panelColors,
                 )
                 HudCircleButton(
                     icon = Icons.Rounded.Info,
                     contentDescription = strings.rules,
                     onClick = onOpenRules,
+                    panelColors = panelColors,
                 )
                 HudCircleButton(
                     icon = Icons.Rounded.Settings,
                     contentDescription = strings.settings,
                     onClick = onOpenSettings,
+                    panelColors = panelColors,
                 )
             }
 
@@ -533,17 +545,28 @@ fun HomeScreen(
                             icon = Icons.Rounded.Groups,
                             cardWidth = cardWidth,
                             cardHeight = cardHeight,
-                            accentBrush = Brush.verticalGradient(
-                                listOf(Color(0xFF27468C), Color(0xFF0D1C46))
-                            ),
-                            sheenBrush = Brush.linearGradient(
-                                listOf(
-                                    Color(0xFFA9C6EA).copy(alpha = 0.85f),
-                                    Color(0xFF4A7DD4).copy(alpha = 0.45f),
-                                    Color(0xFFA9C6EA).copy(alpha = 0.75f),
+                            accentBrush = if (isDesignTheme) {
+                                Brush.verticalGradient(listOf(panelColors.fill, panelColors.fill))
+                            } else {
+                                Brush.verticalGradient(
+                                    listOf(Color(0xFF27468C), Color(0xFF0D1C46))
                                 )
-                            ),
-                            iconRingColor = Color(0xFFA9C6EA),
+                            },
+                            sheenBrush = if (isDesignTheme) {
+                                Brush.linearGradient(
+                                    listOf(panelColors.border, panelColors.border)
+                                )
+                            } else {
+                                Brush.linearGradient(
+                                    listOf(
+                                        Color(0xFFA9C6EA).copy(alpha = 0.85f),
+                                        Color(0xFF4A7DD4).copy(alpha = 0.45f),
+                                        Color(0xFFA9C6EA).copy(alpha = 0.75f),
+                                    )
+                                )
+                            },
+                            iconRingColor = if (isDesignTheme) panelColors.border else Color(0xFFA9C6EA),
+                            panelColors = panelColors,
                             onClick = onSelectPrivate,
                         )
                     }
@@ -563,17 +586,28 @@ fun HomeScreen(
                             icon = Icons.Rounded.SmartToy,
                             cardWidth = cardWidth,
                             cardHeight = cardHeight,
-                            accentBrush = Brush.verticalGradient(
-                                listOf(Color(0xFF1C6E48), Color(0xFF0A3524))
-                            ),
-                            sheenBrush = Brush.linearGradient(
-                                listOf(
-                                    DakColors.GoldSoft.copy(alpha = 0.90f),
-                                    DakColors.GoldWarm.copy(alpha = 0.48f),
-                                    DakColors.GoldBright.copy(alpha = 0.85f),
+                            accentBrush = if (isDesignTheme) {
+                                Brush.verticalGradient(listOf(panelColors.fill, panelColors.fill))
+                            } else {
+                                Brush.verticalGradient(
+                                    listOf(Color(0xFF1C6E48), Color(0xFF0A3524))
                                 )
-                            ),
-                            iconRingColor = DakColors.GoldBright,
+                            },
+                            sheenBrush = if (isDesignTheme) {
+                                Brush.linearGradient(
+                                    listOf(panelColors.border, panelColors.border)
+                                )
+                            } else {
+                                Brush.linearGradient(
+                                    listOf(
+                                        DakColors.GoldSoft.copy(alpha = 0.90f),
+                                        DakColors.GoldWarm.copy(alpha = 0.48f),
+                                        DakColors.GoldBright.copy(alpha = 0.85f),
+                                    )
+                                )
+                            },
+                            iconRingColor = if (isDesignTheme) panelColors.border else DakColors.GoldBright,
+                            panelColors = panelColors,
                             onClick = onSelectOffline,
                         )
                     }
@@ -600,6 +634,7 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(if (showHomeAd || isCompactHeight) 7.dp else 10.dp))
 
                 DailyChallengeHomeCard(
+                    panelColors = panelColors,
                     dailyChallenge = dailyChallenge,
                     maxWidthDp = (cardWidth * 2f + themeCardWidth + 28.dp),
                     onClick = onOpenDailyChallenge,
@@ -631,6 +666,7 @@ fun HudCircleButton(
     icon: ImageVector,
     contentDescription: String,
     onClick: () -> Unit,
+    panelColors: ThemePanelColors = tableThemePanelColors(TableTheme.LIQUID_GLASS),
     modifier: Modifier = Modifier,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -641,8 +677,8 @@ fun HudCircleButton(
             .size(36.dp)
             .shadow(6.dp, CircleShape)
             .clip(CircleShape)
-            .background(DakColors.PanelDarkAlpha)
-            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.72f), CircleShape)
+            .background(panelColors.fill)
+            .border(1.dp, panelColors.border, CircleShape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -652,7 +688,7 @@ fun HudCircleButton(
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = DakColors.GoldSoft,
+            tint = panelColors.ink,
             modifier = Modifier.size(19.dp),
         )
     }
@@ -668,6 +704,7 @@ private fun ModeSelectCard(
     accentBrush: Brush,
     sheenBrush: Brush,
     iconRingColor: Color,
+    panelColors: ThemePanelColors,
     onClick: () -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -698,20 +735,20 @@ private fun ModeSelectCard(
                 modifier = Modifier
                     .size(if (compactCard) 36.dp else 44.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
+                    .background(panelColors.muted.copy(alpha = 0.18f))
                     .border(1.dp, iconRingColor.copy(alpha = 0.65f), CircleShape),
             ) {
                 Icon(
                     imageVector = icon,
                     contentDescription = title,
-                    tint = Color.White,
+                    tint = panelColors.ink,
                     modifier = Modifier.size(if (compactCard) 20.dp else 24.dp),
                 )
             }
             Spacer(modifier = Modifier.height(if (compactCard) 5.dp else 8.dp))
             Text(
                 text = title,
-                color = Color.White,
+                color = panelColors.ink,
                 fontFamily = FontFamily.SansSerif,
                 fontSize = if (compactCard) 14.5.sp else 16.sp,
                 fontWeight = FontWeight.Bold,
@@ -721,7 +758,7 @@ private fun ModeSelectCard(
             )
             Text(
                 text = subtitle,
-                color = Color.White.copy(alpha = 0.80f),
+                color = panelColors.muted,
                 fontFamily = FontFamily.SansSerif,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -844,6 +881,7 @@ private fun TableThemeQuickCard(
 
 @Composable
 private fun DailyChallengeHomeCard(
+    panelColors: ThemePanelColors,
     dailyChallenge: DailyChallengeState,
     maxWidthDp: Dp,
     onClick: () -> Unit,
@@ -874,19 +912,13 @@ private fun DailyChallengeHomeCard(
             .widthIn(min = 300.dp, max = maxWidthDp.coerceAtLeast(320.dp))
             .shadow(8.dp, RoundedCornerShape(14.dp))
             .clip(RoundedCornerShape(14.dp))
-            .background(
-                if (dailyChallenge.isCompleted) {
-                    Brush.horizontalGradient(listOf(Color(0xE0063A24), Color(0xE00B4A2E)))
-                } else {
-                    Brush.horizontalGradient(listOf(Color(0xDD061E13), Color(0xDD112E1F)))
-                }
-            )
+            .background(panelColors.fill)
             .border(
                 width = 1.dp,
                 color = if (dailyChallenge.isCompleted) {
                     DakColors.PositiveGreen.copy(alpha = 0.80f)
                 } else {
-                    DakColors.GoldWarm.copy(alpha = 0.65f)
+                    panelColors.border
                 },
                 shape = RoundedCornerShape(14.dp),
             )
@@ -906,12 +938,12 @@ private fun DailyChallengeHomeCard(
                     if (dailyChallenge.isCompleted) {
                         DakColors.PositiveGreen.copy(alpha = 0.22f)
                     } else {
-                        DakColors.GoldBright.copy(alpha = 0.16f)
+                        panelColors.accent.copy(alpha = 0.16f)
                     }
                 )
                 .border(
                     width = 1.dp,
-                    color = if (dailyChallenge.isCompleted) DakColors.PositiveGreen else DakColors.GoldBright,
+                    color = if (dailyChallenge.isCompleted) DakColors.PositiveGreen else panelColors.accent,
                     shape = CircleShape,
                 ),
         ) {
@@ -933,7 +965,7 @@ private fun DailyChallengeHomeCard(
             ) {
                 Text(
                     text = strings.dailyChallengeLabel,
-                    color = if (dailyChallenge.isCompleted) Color(0xFF86EFAC) else DakColors.GoldBright,
+                    color = if (dailyChallenge.isCompleted) Color(0xFF86EFAC) else panelColors.accent,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Black,
                     letterSpacing = 0.8.sp,
@@ -1010,14 +1042,14 @@ private fun DailyChallengeHomeCard(
                         .fillMaxWidth()
                         .height(5.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(Color.White.copy(alpha = 0.16f)),
+                        .background(panelColors.muted.copy(alpha = 0.25f)),
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(progressFraction.coerceAtLeast(0.06f))
                             .height(5.dp)
                             .clip(RoundedCornerShape(50))
-                            .background(DakColors.GoldBright),
+                            .background(panelColors.accent),
                     )
                 }
             }

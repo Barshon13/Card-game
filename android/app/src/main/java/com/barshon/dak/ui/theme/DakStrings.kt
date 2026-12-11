@@ -114,6 +114,11 @@ data class DakStrings(
     fun tableThemeName(theme: TableTheme): String = when (language) {
         AppLanguage.ENGLISH -> theme.displayName
         AppLanguage.BENGALI -> when (theme) {
+            TableTheme.LIQUID_GLASS -> "লিকুইড গ্লাস"
+            TableTheme.CASINO_ROYALE -> "ক্যাসিনো রয়্যাল"
+            TableTheme.MINIMAL_LIGHT -> "মিনিমাল লাইট"
+            TableTheme.NEON_NIGHT -> "নিয়ন নাইট"
+            TableTheme.HERITAGE -> "ঐতিহ্য"
             TableTheme.EMERALD -> "ক্লাসিক এমেরাল্ড"
             TableTheme.ROYAL_BLUE -> "রয়্যাল ব্লু"
             TableTheme.CLASSIC_MAROON -> "ক্লাসিক মেরুন"

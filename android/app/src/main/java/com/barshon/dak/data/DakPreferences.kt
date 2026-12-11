@@ -69,7 +69,7 @@ data class DakUserPrefs(
     val partnerMatchCounts: Map<String, Int> = emptyMap(),
     val dailyChallenge: DailyChallengeState = DailyChallengeState(),
     val leaderboardEntries: List<LeaderboardEntry> = emptyList(),
-    val selectedTableTheme: TableTheme = TableTheme.EMERALD,
+    val selectedTableTheme: TableTheme = TableTheme.LIQUID_GLASS,
     /** Premium theme unlocks are timed: theme -> expiry epoch ms (1 hour per Rewarded Ad). */
     val unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     val selectedBackgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE,
@@ -137,6 +137,7 @@ class DakPreferencesRepository(private val context: Context) {
         val DAILY_CHALLENGE_LAST_COMPLETED_DAY = stringPreferencesKey("daily_challenge_last_completed_day")
         val DAILY_CHALLENGE_TOTAL_COMPLETED = intPreferencesKey("daily_challenge_total_completed")
         val SELECTED_TABLE_THEME = stringPreferencesKey("selected_table_theme")
+        val V21_THEME_MIGRATED = booleanPreferencesKey("v21_theme_migrated")
         val TIMED_THEME_UNLOCKS_JSON = stringPreferencesKey("timed_theme_unlocks_json")
         val THEME_AD_VIEWS_JSON = stringPreferencesKey("theme_ad_views_json")
         val SELECTED_BACKGROUND_SONG = stringPreferencesKey("selected_background_song")
@@ -183,9 +184,18 @@ class DakPreferencesRepository(private val context: Context) {
         }
         val savedOffline = p[Keys.SAVED_OFFLINE_MATCH_JSON].orEmpty()
 
-        val savedTheme = p[Keys.SELECTED_TABLE_THEME]
+        // v21: Liquid Glass is the new default look. Until the one-time
+        // migration flag is written, an absent/EMERALD stored theme (the old
+        // default) reads as LIQUID_GLASS; a deliberately picked theme —
+        // premium or EMERALD after migration — is always kept.
+        val storedTheme = p[Keys.SELECTED_TABLE_THEME]
             ?.let { runCatching { TableTheme.valueOf(it) }.getOrNull() }
-            ?: TableTheme.EMERALD
+        val savedTheme = when {
+            storedTheme == null -> TableTheme.LIQUID_GLASS
+            storedTheme == TableTheme.EMERALD && p[Keys.V21_THEME_MIGRATED] != true ->
+                TableTheme.LIQUID_GLASS
+            else -> storedTheme
+        }
         val savedAudioTheme = p[Keys.AUDIO_THEME]
             ?.let { runCatching { AudioTheme.valueOf(it) }.getOrNull() }
             ?: AudioTheme.CLASSIC_CASINO
@@ -601,6 +611,25 @@ class DakPreferencesRepository(private val context: Context) {
     suspend fun saveSelectedTableTheme(theme: TableTheme) {
         context.dakDataStore.edit { prefs ->
             prefs[Keys.SELECTED_TABLE_THEME] = theme.name
+            // An explicit pick ends the v21 default migration for good.
+            prefs[Keys.V21_THEME_MIGRATED] = true
+        }
+    }
+
+    /**
+     * One-time v21 migration: installs still on the old EMERALD default move
+     * to LIQUID_GLASS; anyone who picked a theme keeps it. Writes the flag
+     * either way so a later explicit EMERALD pick sticks.
+     */
+    suspend fun migrateDefaultThemeOnce() {
+        context.dakDataStore.edit { prefs ->
+            if (prefs[Keys.V21_THEME_MIGRATED] != true) {
+                val stored = prefs[Keys.SELECTED_TABLE_THEME]
+                if (stored == null || stored == TableTheme.EMERALD.name) {
+                    prefs[Keys.SELECTED_TABLE_THEME] = TableTheme.LIQUID_GLASS.name
+                }
+                prefs[Keys.V21_THEME_MIGRATED] = true
+            }
         }
     }
 
@@ -618,6 +647,7 @@ class DakPreferencesRepository(private val context: Context) {
             currentMap.forEach { (t, exp) -> obj.put(t.name, exp) }
             prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = obj.toString()
             prefs[Keys.SELECTED_TABLE_THEME] = theme.name
+            prefs[Keys.V21_THEME_MIGRATED] = true
             val views = parseAdViewsJson<TableTheme>(prefs[Keys.THEME_AD_VIEWS_JSON]).toMutableMap()
             views[theme] = recordTimedUnlockAdView(views[theme], now)
             prefs[Keys.THEME_AD_VIEWS_JSON] = encodeAdViewsJson(views)

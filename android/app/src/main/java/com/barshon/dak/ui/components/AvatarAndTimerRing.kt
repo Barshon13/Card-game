@@ -57,12 +57,15 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.barshon.dak.data.AvatarStorage
+import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.ActiveTurnTimer
 import com.barshon.dak.engine.BidActionType
 import com.barshon.dak.engine.BidEntry
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.SeatReaction
 import com.barshon.dak.ui.theme.DakColors
+import com.barshon.dak.ui.theme.ThemePanelColors
+import com.barshon.dak.ui.theme.tableThemePanelColors
 import com.barshon.dak.ui.theme.DakTabularStyle
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -381,9 +384,10 @@ fun OpponentSeatBadge(
     showPlusOneBadge: Boolean = false,
     isTopSeat: Boolean = seat == SeatId.NORTH,
     isLeftSeat: Boolean = seat == SeatId.WEST,
+    panelColors: ThemePanelColors = tableThemePanelColors(TableTheme.LIQUID_GLASS),
     modifier: Modifier = Modifier,
 ) {
-    val borderColor = if (isActiveTurn) DakColors.GoldBright else DakColors.GoldWarm.copy(alpha = 0.48f)
+    val borderColor = if (isActiveTurn) panelColors.accent else panelColors.border
 
     if (isTopSeat) {
         Column(
@@ -401,7 +405,7 @@ fun OpponentSeatBadge(
                     modifier = Modifier
                         .shadow(if (isActiveTurn) 10.dp else 5.dp, RoundedCornerShape(50))
                         .clip(RoundedCornerShape(50))
-                        .background(DakColors.PanelDarkAlpha)
+                        .background(panelColors.fill)
                         .border(1.dp, borderColor, RoundedCornerShape(50))
                         .padding(start = 2.dp, end = 9.dp, top = 2.dp, bottom = 2.dp),
                 ) {
@@ -418,7 +422,7 @@ fun OpponentSeatBadge(
                     )
                     Text(
                         text = playerName,
-                        color = Color(0xFFFFF6DC),
+                        color = panelColors.ink,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -461,7 +465,7 @@ fun OpponentSeatBadge(
                     modifier = Modifier
                         .shadow(if (isActiveTurn) 10.dp else 5.dp, RoundedCornerShape(14.dp))
                         .clip(RoundedCornerShape(14.dp))
-                        .background(DakColors.PanelDarkAlpha)
+                        .background(panelColors.fill)
                         .border(1.dp, borderColor, RoundedCornerShape(14.dp))
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                 ) {
@@ -478,7 +482,7 @@ fun OpponentSeatBadge(
                     )
                     Text(
                         text = playerName,
-                        color = Color(0xFFF5F2E9),
+                        color = panelColors.ink,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,

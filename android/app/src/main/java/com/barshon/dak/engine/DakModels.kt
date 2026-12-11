@@ -156,6 +156,13 @@ enum class TableTheme(
     val displayName: String,
     val isPremium: Boolean,
 ) {
+    // v21 design set: Liquid Glass is the free default look; the other four
+    // designs are premium (1-hour Rewarded Ad unlock, same as every premium).
+    LIQUID_GLASS("Liquid Glass", false),
+    CASINO_ROYALE("Casino Royale", true),
+    MINIMAL_LIGHT("Minimal Light", true),
+    NEON_NIGHT("Neon Night", true),
+    HERITAGE("Heritage", true),
     EMERALD("Classic Emerald", false),
     ROYAL_BLUE("Royal Blue", true),
     CLASSIC_MAROON("Classic Maroon", true),
@@ -531,7 +538,7 @@ data class DakUiState(
     val peerPingMs: Map<SeatId, Int> = emptyMap(),
     val remoteHumanSeats: Set<SeatId> = emptySet(),
     val screenshotAlert: ScreenshotAlert? = null,
-    val selectedTableTheme: TableTheme = TableTheme.EMERALD,
+    val selectedTableTheme: TableTheme = TableTheme.LIQUID_GLASS,
     /** Premium theme unlocks are timed: theme -> expiry epoch ms (1 hour per Rewarded Ad). */
     val unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     /** Premium song unlocks are timed: song -> expiry epoch ms (1 hour per Rewarded Ad). */
@@ -562,7 +569,7 @@ data class DakUiState(
         canWatchAd(songAdViews[song] ?: emptyList(), nowEpochMs)
 
     val activeTableTheme: TableTheme
-        get() = if (isThemeUnlocked(selectedTableTheme)) selectedTableTheme else TableTheme.EMERALD
+        get() = if (isThemeUnlocked(selectedTableTheme)) selectedTableTheme else TableTheme.LIQUID_GLASS
 
     val isOnlinePrivacyProtected: Boolean
         get() = matchMode == MatchMode.PRIVATE &&
