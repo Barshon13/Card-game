@@ -21,16 +21,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.coroutines.resume
 
 @Immutable
 data class UpdateConfig(
-    val admobEnabled: Boolean = true,
-    val bannerEnabled: Boolean = true,
+    val admobEnabled: Boolean = false,
+    val bannerEnabled: Boolean = false,
     val interstitialCooldownSec: Int = RemoteAdConfig.DEFAULT_INTERSTITIAL_COOLDOWN_SEC,
-    val rewardedThemeEnabled: Boolean = true,
+    val rewardedThemeEnabled: Boolean = false,
     val minRequiredVersionCode: Int = BuildConfig.VERSION_CODE,
     val latestVersionCode: Int = BuildConfig.VERSION_CODE,
     val updateTitle: String = RemoteAdConfig.DEFAULT_UPDATE_TITLE,
@@ -59,12 +57,8 @@ data class UpdateConfig(
 object UpdateManager {
 
     private const val PACKAGE_ID = "com.barshon.dak"
-    private const val REMOTE_ADS_URL =
-        "https://raw.githubusercontent.com/Barshon13/Card-game/main/remote-ads.json"
     private const val MARKET_URI = "market://details?id=$PACKAGE_ID"
     private const val WEB_PLAY_STORE_URI = "https://play.google.com/store/apps/details?id=$PACKAGE_ID"
-    private const val CONNECT_TIMEOUT_MS = 5_000
-    private const val READ_TIMEOUT_MS = 5_000
     private const val REQUEST_CODE_IMMEDIATE_UPDATE = 4101
     private const val REQUEST_CODE_FLEXIBLE_UPDATE = 4102
 
@@ -94,10 +88,13 @@ object UpdateManager {
     }
 
     /**
-     * Fetches remote version & AdMob configuration from `remote-ads.json` first,
-     * falling back to Firebase Remote Config if GitHub JSON is unreachable or fails.
+     * Fetches remote version & AdMob configuration. Delegates to
+     * [RemoteAdsManager.fetchConfig], the single-flight fetch shared with
+     * the sponsor-ad load, so `remote-ads.json` is downloaded once instead
+     * of twice racing each other. Fail-closed: until that config resolves
+     * (cache or fetch) and explicitly enables ads, nothing initializes.
      */
-    suspend fun fetchUpdateConfig(context: Context? = null): UpdateConfig = withContext(Dispatchers.IO) {
+    suspend fun fetchUpdateConfig(context: Context? = null): UpdateConfig {
         if (context != null) {
             runCatching {
                 if (FirebaseApp.getApps(context).isEmpty()) {
@@ -105,48 +102,16 @@ object UpdateManager {
                 }
             }
         }
-
-        val jsonFetchResult = runCatching {
-            val cacheBustedUrl = "$REMOTE_ADS_URL?t=${System.currentTimeMillis()}"
-            val conn = (URL(cacheBustedUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                useCaches = false
-                setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
-                setRequestProperty("Pragma", "no-cache")
-                setRequestProperty("Accept", "application/json")
-            }
-            try {
-                if (conn.responseCode !in 200..299) {
-                    error("HTTP ${conn.responseCode}")
-                }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                RemoteAdsManager.parseJson(body)
-            } finally {
-                conn.disconnect()
-            }
-        }
-
-        val resolvedAdConfig = jsonFetchResult.getOrNull()
-            ?: fetchFirebaseRemoteConfigFallback(RemoteAdsManager.config.value)
-
-        RemoteAdsManager.updateConfigInternal(resolvedAdConfig)
-        val updateCfg = UpdateConfig(
-            admobEnabled = resolvedAdConfig.admobEnabled,
-            bannerEnabled = resolvedAdConfig.bannerEnabled,
-            interstitialCooldownSec = resolvedAdConfig.interstitialCooldownSec,
-            rewardedThemeEnabled = resolvedAdConfig.rewardedThemeEnabled,
-            minRequiredVersionCode = resolvedAdConfig.minRequiredVersionCode,
-            latestVersionCode = resolvedAdConfig.latestVersionCode,
-            updateTitle = resolvedAdConfig.updateTitle,
-            updateMessage = resolvedAdConfig.updateMessage,
-        )
-        _config.value = updateCfg
-        if (context != null && resolvedAdConfig.admobEnabled && ConsentManager.canRequestAds(context)) {
+        val resolvedAdConfig = RemoteAdsManager.fetchConfig(context)
+        // fetchConfig already synced _config via syncFromRemoteAdConfig.
+        if (context != null &&
+            RemoteAdsManager.configLoaded.value &&
+            resolvedAdConfig.admobEnabled &&
+            ConsentManager.canRequestAds(context)
+        ) {
             AdManager.initializeIfAllowed(context)
         }
-        updateCfg
+        return _config.value
     }
 
     /**
@@ -238,14 +203,18 @@ object UpdateManager {
                 )
                     ?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }
                     ?.toInt()
-                    ?: seed.minRequiredVersionCode.coerceAtLeast(1)
+                    ?: seed.minRequiredVersionCode
 
-                val latestRaw = maxOf(
-                    minReqRaw,
-                    readRemoteLong(rc, "latestVersionCode", "latest_version_code")
-                        ?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }
-                        ?.toInt()
-                        ?: seed.latestVersionCode.coerceAtLeast(1),
+                val latestRaw = readRemoteLong(rc, "latestVersionCode", "latest_version_code")
+                    ?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }
+                    ?.toInt()
+                    ?: seed.latestVersionCode
+
+                // Same anti-brick sanity bound as the JSON path (P0-5).
+                val (minReq, latest) = RemoteAdConfig.sanitizeVersionCodes(
+                    minRequiredRaw = minReqRaw,
+                    latestRaw = latestRaw,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
                 )
 
                 val titleRaw = rc.getString("updateTitle").trim().ifBlank {
@@ -261,8 +230,8 @@ object UpdateManager {
                     bannerEnabled = bannerEnabled,
                     interstitialCooldownSec = cooldownSec,
                     rewardedThemeEnabled = rewardedThemeEnabled,
-                    minRequiredVersionCode = minReqRaw,
-                    latestVersionCode = latestRaw,
+                    minRequiredVersionCode = minReq,
+                    latestVersionCode = latest,
                     updateTitle = titleRaw,
                     updateMessage = msgRaw,
                 )

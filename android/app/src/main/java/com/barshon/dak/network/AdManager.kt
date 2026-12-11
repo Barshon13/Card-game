@@ -23,7 +23,9 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Upgraded AdMob & Unity Mediation Manager (`AdManager`):
- * - Initializes `MobileAds` ONLY when `ConsentManager.canRequestAds(context)` and `admobEnabled` are true.
+ * - Initializes `MobileAds` ONLY when the remote config has loaded
+ *   (`RemoteAdsManager.configLoaded`, cache or fetch — P0-5 fail-closed),
+ *   `ConsentManager.canRequestAds(context)` and `admobEnabled` are all true.
  * - Adaptive Banner helper (`getAdaptiveBannerAdSize`) used ONLY at the bottom of Home Screen and Multiplayer Lobby
  *   (strictly hidden on `GameTableScreen`).
  * - Preloaded Interstitial ONLY at `MATCH_OVER` ("Play Again" / "Home") respecting the 180s (`interstitialCooldownSec`) cooldown.
@@ -65,7 +67,9 @@ object AdManager {
     fun initializeIfAllowed(context: Context) {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
-        if (!cfg.admobEnabled || !ConsentManager.canRequestAds(appContext)) {
+        if (!RemoteAdsManager.configLoaded.value ||
+            !cfg.admobEnabled || !ConsentManager.canRequestAds(appContext)
+        ) {
             return
         }
         if (isInitialized) {
@@ -121,7 +125,9 @@ object AdManager {
     ) {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
-        if (!cfg.admobEnabled || !cfg.showInterstitialAfterMatch || adUnitId.isBlank()) {
+        if (!RemoteAdsManager.configLoaded.value ||
+            !cfg.admobEnabled || !cfg.showInterstitialAfterMatch || adUnitId.isBlank()
+        ) {
             return
         }
         if (!ConsentManager.canRequestAds(appContext)) {
@@ -181,12 +187,13 @@ object AdManager {
         val cfg = RemoteAdsManager.config.value
         val ad = interstitialAd
         if (activity == null || activity.isFinishing || activity.isDestroyed ||
+            !RemoteAdsManager.configLoaded.value ||
             !cfg.admobEnabled || !cfg.showInterstitialAfterMatch ||
             !ConsentManager.canRequestAds(activity) ||
             !isInterstitialCooldownElapsed(cfg.interstitialCooldownSec) ||
             ad == null
         ) {
-            if (activity != null && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
+            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
                 preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
             }
             onContinue()
@@ -238,7 +245,9 @@ object AdManager {
     ) {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
-        if (!cfg.admobEnabled || !cfg.rewardedThemeEnabled || adUnitId.isBlank()) {
+        if (!RemoteAdsManager.configLoaded.value ||
+            !cfg.admobEnabled || !cfg.rewardedThemeEnabled || adUnitId.isBlank()
+        ) {
             return
         }
         if (!ConsentManager.canRequestAds(appContext)) {
@@ -301,10 +310,11 @@ object AdManager {
         val cfg = RemoteAdsManager.config.value
         val ad = rewardedAd
         if (activity == null || activity.isFinishing || activity.isDestroyed ||
+            !RemoteAdsManager.configLoaded.value ||
             !cfg.admobEnabled || !cfg.rewardedThemeEnabled ||
             !ConsentManager.canRequestAds(activity) || ad == null
         ) {
-            if (activity != null && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
+            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
                 preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
             }
             onUnavailable()

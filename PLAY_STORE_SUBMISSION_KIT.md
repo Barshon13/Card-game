@@ -8,8 +8,8 @@ This document contains a complete, verified Google Play Console submission kit f
 
 * **App Name:** DAK: 2v2 Card Game (29 characters — within the 30-character limit)
 * **Package Name (`applicationId`):** `com.barshon.dak`
-* **Version Code:** `18`
-* **Version Name:** `1.0.0`
+* **Version Code:** `25` (current in repo; `26` is planned for the next Play upload — bump before uploading and update this line)
+* **Version Name:** `1.1.4`
 * **App Type:** Game
 * **Category:** Card
 * **Google Play Tags (Up to 5):**
@@ -19,7 +19,7 @@ This document contains a complete, verified Google Play Console submission kit f
   4. Strategy
   5. Casual
 * **Developer Name:** BARSHON HOSSAIN
-* **Support Email:** `mailp6962@gmail.com`
+* **Support Email:** `mdhassanht3217@gmail.com`
 * **Target SDK:** 36 (Android 16 / UpsideDownCake / VanillaIceCream compatible)
 * **Min SDK:** 26 (Android 8.0 Oreo)
 
@@ -36,7 +36,7 @@ This document contains a complete, verified Google Play Console submission kit f
 Experience the ultimate authentic 2v2 trick-taking card game with DAK! Whether you want to play offline against Grandmaster AI or host an online match with friends, DAK delivers high-performance 60fps gameplay with luxury casino graphics and deep tactical depth.
 
 KEY FEATURES:
-♠ OFFLINE GRANDMASTER AI: Play anytime without internet against an expert 2v2 partnership AI featuring exact expected-trick bidding (7–13), advanced card-counting, and smart hidden trump selection.
+♠ OFFLINE GRANDMASTER AI: Play anytime without internet against an expert 2v2 partnership AI featuring exact expected-trick bidding (minimum bid 7; humans may bid up to 13, bots are capped at 10), advanced card-counting, and smart hidden trump selection.
 ♣ ONLINE 4-PLAYER ROOMS: Create or join private 4-digit rooms powered by low-latency Firebase Realtime Database. Enjoy seamless seat swapping, 1-tap team shuffling, and 45s automatic host/client reconnection!
 ♦ OFFLINE BLUETOOTH / NEARBY: Connect instantly with nearby friends using Google Nearby Connections (P2P Star) for zero-lag local 2v2 multiplayer without cellular data.
 ♥ FAIR TRUMP DISTRIBUTION: After trump selection, a symmetric guard checks the remaining 32 cards to keep the bidder's full hand at 3–6 trumps and prevent any non-bidding player from receiving 6 or more trumps.
@@ -50,9 +50,10 @@ Download DAK today and master the ultimate 2v2 card game!
 
 ### Release Notes (Closed Testing / Production)
 `<en-US>`
-- Initial Google Play production release (v1.0.0, Code 18).
-- Features Offline Solo vs AI, Online 4-Player Rooms, Offline Bluetooth Nearby multiplayer, Grandmaster AI, Fair-Deal validator, and 60fps polished Jetpack Compose UI.
+- DAK 2v2 Card Game (v1.1.4, Code 25; next upload will be Code 26).
+- Features Offline Solo vs AI, Online 4-Player Rooms, Offline Bluetooth Nearby multiplayer, stronger bot AI, Fair-Deal validator, and polished Jetpack Compose UI.
 `</en-US>`
+*(Draft — confirm wording/version at upload time.)*
 
 ---
 
@@ -62,15 +63,16 @@ Download DAK today and master the ultimate 2v2 card game!
 The privacy policy is hosted on Google Sites (the same URL linked from inside the app):
 `https://sites.google.com/view/dak-2v2cardgame/home`
 In Play Console, paste this URL into the **Privacy policy** section. Do NOT use the GitHub Pages URL — the Play Console URL must match the in-app link.
-Note: `PRIVACY_POLICY.md` in this repo is a mirror of the Google Sites page — keep its content in sync with that page.
+Note: `PRIVACY_POLICY.md` in this repo is a mirror of the Google Sites page — keep its content in sync with that page. The repo copy was updated 2026-12-11 (effective December 11, 2026; contact `mdhassanht3217@gmail.com`); pasting/publishing it on Google Sites is a manual step — **unverified** whether the live page already matches.
 
 ### B. App Access
 * **Selection:** "All functionality is available without restrictions" (No login credentials or subscriptions required).
+* Online play uses a silent Firebase **anonymous guest sign-in** (random guest UID, no account/email/password, no login screen). The "no account/sign-in required" declaration remains true for users; the guest UID still counts as a **User ID** in Data safety (below).
 
 ### C. Ads Declaration
 * **Selection:** "Yes, my app contains ads."
 * **Ad Networks:** Google AdMob (`play-services-ads:23.6.0`).
-* **Important Note:** `remote-ads.json` in the repository root has been configured with `"admobEnabled": false` and `"enabled": false` so test ads or live ads are disabled until you are ready to enable them for monetization.
+* **Important Note:** `remote-ads.json` in the repository root has `"admobEnabled": false` and `"enabled": false`, so ads are disabled until monetization is deliberately enabled. Since the P0-5 fix the app is fail-closed: compiled defaults are all-off with blank unit IDs, the last-known-good config is cached, and MobileAds/banner/preload wait for a loaded config that explicitly enables ads. Before ever flipping ads on: set real AdMob App ID in the manifest + real unit IDs in `remote-ads.json` (all of `admobEnabled`, `bannerEnabled`, `showBannerOnHome`, `showInterstitialAfterMatch`, `rewardedThemeEnabled` as intended — missing fields now mean OFF), publish the UMP consent message for the real app, and verify app-ads.txt. *(Console-side items unverified from repo.)*
 
 ### D. Content Rating (IARC) Questionnaire
 * **App Category:** Game -> Card Game
@@ -89,15 +91,25 @@ Note: `PRIVACY_POLICY.md` in this repo is a mirror of the Google Sites page — 
 
 ---
 
-## 4. Exact Data Safety Section Answers (Audited Against Codebase)
+## 4. Exact Data Safety Section Answers (Audited Against Codebase, 2026-12-11)
+
+Declare **collected** for the rows below. "Shared" = transferred to a third party / other users as Play defines it; Firebase/AdMob processing as service providers should be answered per Play's current guidance at submission time — **verify in Play Console, as the form wording changes**.
 
 | Data Type | Collected? | Shared? | Encrypted in Transit? | Ephemeral? | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Name** (Nickname) | Yes | Yes (in-room) | Yes (HTTPS/WSS) | Yes | App functionality (Multiplayer 2v2 display) |
-| **Photos / Avatars** | Yes | Yes (in-room) | Yes (HTTPS/WSS) | Yes | App functionality (Player profile customization) |
-| **App Interactions** | Yes | No | N/A | No | App functionality (local match stats) |
-| **Crash Logs & Diagnostics** | No | No | N/A | N/A | Not collected |
-| **Device or Other IDs** | Yes | Yes (AdMob) | Yes | No | Advertising & Marketing (Google AdMob SDK) |
+| **Name** (nickname) | Yes | Yes (other players in room) | Yes (HTTPS/WSS) | Yes (room-scoped) | App functionality (multiplayer display) |
+| **Photos / Avatars** (optional custom avatar) | Yes, only if user picks one | Yes (other players in room) | Yes (HTTPS/WSS online; direct Bluetooth locally) | Yes (room-scoped; local copy until app data cleared) | App functionality (player profile) |
+| **Messages** (preset quick-chat in room) | Yes | Yes (other players in room) | Yes (HTTPS/WSS) | Yes (room-scoped) | App functionality (in-match communication) |
+| **User IDs** (Firebase anonymous guest UID; random local player ID / seat-reclaim token sent to room) | Yes | Yes (Firebase; room participants see player ID/token in room data) | Yes (HTTPS/WSS) | Guest UID persists per Firebase retention; room data ephemeral | App functionality, security / fraud prevention |
+| **App Activity / App Interactions** (Firebase Analytics: app open, match started/completed) | Yes | Yes (Google Firebase Analytics) | Yes | No (per Firebase retention) | Analytics |
+| **Device or Other IDs** (Analytics device identifiers; AdMob Advertising ID when ads enabled; FCM notification token) | Yes | Yes (Google Firebase / AdMob) | Yes | No (per provider retention; FCM token rotates) | Analytics, advertising & marketing, app functionality (notifications) |
+| **Crash Logs & Diagnostics** | Not declared as a separate crash reporter in code; Firebase Analytics may collect diagnostics/app-activity signals — answer per Play's definitions at submission (**unverified** against live console form) | — | — | — | — |
+
+Notes:
+- **No account creation / no sign-in required** for the user (anonymous guest UID only) — App Access answer above stands.
+- **Deletion:** local data is deleted by clearing app data/uninstalling; room data expires with the room; guest UID/analytics records are random/unlinkable and retained per Google Firebase policy, so individual deletion of those is not possible — the privacy policy says this honestly and gives `mdhassanht3217@gmail.com` for requests about identifiable records (e.g. a specific room).
+- App Check / Play Integrity processes app/device integrity signals for abuse prevention (declare under Device or Other IDs / security purposes if the form asks).
+- Bluetooth/Nearby is used only for local multiplayer discovery/connection; no location history is collected by the app for this. *(Manifest location permissions exist for Nearby on older Android — review the sensitive-permission declaration separately; not changed in this kit.)*
 
 ---
 
@@ -116,8 +128,10 @@ The repository includes all required Google Play graphic assets in the `store-as
 
 ### B. Pre-Launch Verification Checklist
 - [x] App namespace and applicationId set to `com.barshon.dak`.
-- [x] `versionCode` bumped to `18` (`versionName = "1.0.0"`).
+- [ ] `versionCode` is `25` (`versionName = "1.1.4"`) in repo; bump to `26` for the next Play upload (final batch) and update this kit.
 - [x] `remote-ads.json` verified with `"admobEnabled": false` to prevent serving test/live ads during Play Console review.
 - [x] Android Manifest configured with `android:appCategory="game"` and `android:isGame="true"`.
-- [x] Privacy Policy created (`PRIVACY_POLICY.md`).
+- [x] Privacy Policy updated in repo (`PRIVACY_POLICY.md`, effective December 11, 2026).
+- [ ] Publish the updated privacy policy on Google Sites (same URL) and confirm the live page matches the repo copy.
+- [ ] Update Play Console Data safety form to section 4 above (app activity, device IDs, user IDs/guest UID, photos/avatar, messages/quick-chat, FCM token).
 - [x] Ready to build signed release AAB (`./gradlew bundleRelease`) and upload to Google Play Closed Testing!

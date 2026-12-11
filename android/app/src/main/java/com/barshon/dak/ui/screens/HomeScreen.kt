@@ -81,7 +81,9 @@ import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.Suit
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.minutesLeft
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.barshon.dak.network.DakMessagingService
+import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.ui.components.AdMobBannerBar
 import com.barshon.dak.ui.components.AvatarPortrait
@@ -162,7 +164,9 @@ fun HomeScreen(
     }
 
     val profileInteraction = remember { MutableInteractionSource() }
-    val showAdMobBanner = remoteAd.admobEnabled &&
+    val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
+    val showAdMobBanner = remoteConfigLoaded &&
+        remoteAd.admobEnabled &&
         remoteAd.bannerEnabled &&
         remoteAd.showBannerOnHome &&
         remoteAd.bannerAdUnitId.isNotBlank()

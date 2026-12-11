@@ -143,6 +143,7 @@ import com.barshon.dak.engine.minutesLeft
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.NearbyBluetoothManager
+import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.network.UpdateManager
 import com.barshon.dak.ui.theme.DakColors
@@ -1065,7 +1066,7 @@ fun SettingsModal(
     selectedBackgroundSong: BackgroundSong = BackgroundSong.CLASSIC_LOUNGE,
     timedSongUnlocks: Map<BackgroundSong, Long> = emptyMap(),
     songAdViews: Map<BackgroundSong, List<Long>> = emptyMap(),
-    rewardedThemeEnabled: Boolean = true,
+    rewardedThemeEnabled: Boolean = false,
     onSelectLanguage: (AppLanguage) -> Unit = {},
     onMusicSettingsChange: (Boolean, Float) -> Unit = { _, _ -> },
     onSelectAudioTheme: (AudioTheme) -> Unit = {},
@@ -1411,7 +1412,8 @@ fun SettingsModal(
                                 songActive -> "Playing"
                                 songUnlocked -> "Tap to Play • ${songMinutesLeft}m left"
                                 songLimitReached -> strings.adLimitRetryMinutes(songRetryMinutes)
-                                else -> "🎬 Watch Ad"
+                                rewardedThemeEnabled -> "🎬 Watch Ad"
+                                else -> "Locked"
                             },
                             color = if (songUnlocked) DakColors.GoldSoft else DakColors.GoldBright,
                             fontSize = 9.sp,
@@ -1586,7 +1588,7 @@ fun TableThemeModal(
     selectedTableTheme: TableTheme,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     themeAdViews: Map<TableTheme, List<Long>> = emptyMap(),
-    rewardedThemeEnabled: Boolean = true,
+    rewardedThemeEnabled: Boolean = false,
     onSelectTableTheme: (TableTheme) -> Unit,
     onUnlockTableTheme: (TableTheme) -> Unit,
     onDismiss: () -> Unit,
@@ -1633,7 +1635,11 @@ fun TableThemeModal(
                         fontWeight = FontWeight.Black,
                     )
                     Text(
-                        text = "Tap any theme to preview — premium themes unlock for 1 hour with one ad (max 2 ads per hour)",
+                        text = if (rewardedThemeEnabled) {
+                            "Tap any theme to preview — premium themes unlock for 1 hour with one ad (max 2 ads per hour)"
+                        } else {
+                            "Tap any theme to preview — ad unlock is currently unavailable"
+                        },
                         color = Color(0xFFA8CCB9),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2242,6 +2248,7 @@ fun PrivateLobbyModal(
 ) {
     val context = LocalContext.current
     val strings = LocalDakStrings.current
+    val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
     var copiedFeedback by remember(room.roomCode) { mutableStateOf(false) }
     var pendingNearbyAction by remember { mutableStateOf<String?>(null) }
 
@@ -3158,7 +3165,7 @@ fun PrivateLobbyModal(
                 }
             }
 
-            if (!isMatchStarted && remoteAd.admobEnabled && remoteAd.bannerEnabled && remoteAd.bannerAdUnitId.isNotBlank()) {
+            if (!isMatchStarted && remoteConfigLoaded && remoteAd.admobEnabled && remoteAd.bannerEnabled && remoteAd.bannerAdUnitId.isNotBlank()) {
                 AdMobBannerBar(
                     adUnitId = remoteAd.bannerAdUnitId,
                     maxWidthDp = 420,
