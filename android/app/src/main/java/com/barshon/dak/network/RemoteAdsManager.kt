@@ -11,33 +11,45 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+/**
+ * Remote ads / update configuration.
+ *
+ * FAIL-CLOSED (P0-5): every ads flag defaults to `false` and every ad unit ID
+ * defaults to blank. Ads can only turn on when a fetched (or last-known-good
+ * cached) config explicitly sets the flags AND supplies unit IDs. A missing
+ * JSON field, a malformed payload, or a failed fetch must never enable ads —
+ * in particular the compiled defaults must never fall back to Google test
+ * unit IDs.
+ */
 @Immutable
 data class RemoteAdConfig(
-    val enabled: Boolean = true,
-    val admobEnabled: Boolean = true,
-    val bannerEnabled: Boolean = true,
-    val showBannerOnHome: Boolean = true,
-    val showInterstitialAfterMatch: Boolean = true,
+    val enabled: Boolean = false,
+    val admobEnabled: Boolean = false,
+    val bannerEnabled: Boolean = false,
+    val showBannerOnHome: Boolean = false,
+    val showInterstitialAfterMatch: Boolean = false,
     val interstitialCooldownSec: Int = DEFAULT_INTERSTITIAL_COOLDOWN_SEC,
-    val rewardedThemeEnabled: Boolean = true,
-    val bannerAdUnitId: String = DEFAULT_TEST_BANNER_ID,
-    val interstitialAdUnitId: String = DEFAULT_TEST_INTERSTITIAL_ID,
-    val rewardedAdUnitId: String = DEFAULT_TEST_REWARDED_ID,
+    val rewardedThemeEnabled: Boolean = false,
+    val bannerAdUnitId: String = "",
+    val interstitialAdUnitId: String = "",
+    val rewardedAdUnitId: String = "",
     val minRequiredVersionCode: Int = BuildConfig.VERSION_CODE,
     val latestVersionCode: Int = BuildConfig.VERSION_CODE,
     val updateTitle: String = DEFAULT_UPDATE_TITLE,
     val updateMessage: String = DEFAULT_UPDATE_MESSAGE,
-    val title: String = "DAK 2v2 Card Game",
-    val subtitle: String = "Play Solo, Online Room & Offline Bluetooth",
+    val title: String = "",
+    val subtitle: String = "",
     val imageUrl: String = "",
     val clickUrl: String = "",
-    val showOnHome: Boolean = true,
-    val showAfterMatch: Boolean = true,
+    val showOnHome: Boolean = false,
+    val showAfterMatch: Boolean = false,
 ) {
     val isDisplayable: Boolean
         get() = enabled && !admobEnabled && (title.isNotBlank() || subtitle.isNotBlank() || imageUrl.isNotBlank())
@@ -45,14 +57,77 @@ data class RemoteAdConfig(
     val hasValidClickUrl: Boolean
         get() = isSafeHttpUrl(clickUrl)
 
+    /** Serializes back to the `remote-ads.json` shape for last-known-good caching. */
+    fun toJsonString(): String = JSONObject()
+        .put("enabled", enabled)
+        .put("admobEnabled", admobEnabled)
+        .put("bannerEnabled", bannerEnabled)
+        .put("showBannerOnHome", showBannerOnHome)
+        .put("showInterstitialAfterMatch", showInterstitialAfterMatch)
+        .put("interstitialCooldownSec", interstitialCooldownSec)
+        .put("rewardedThemeEnabled", rewardedThemeEnabled)
+        .put("bannerAdUnitId", bannerAdUnitId)
+        .put("interstitialAdUnitId", interstitialAdUnitId)
+        .put("rewardedAdUnitId", rewardedAdUnitId)
+        .put("minRequiredVersionCode", minRequiredVersionCode)
+        .put("latestVersionCode", latestVersionCode)
+        .put("updateTitle", updateTitle)
+        .put("updateMessage", updateMessage)
+        .put("title", title)
+        .put("subtitle", subtitle)
+        .put("imageUrl", imageUrl)
+        .put("clickUrl", clickUrl)
+        .put("showOnHome", showOnHome)
+        .put("showAfterMatch", showAfterMatch)
+        .toString()
+
     companion object {
-        const val DEFAULT_TEST_BANNER_ID = "ca-app-pub-3940256099942544/6300978111"
-        const val DEFAULT_TEST_INTERSTITIAL_ID = "ca-app-pub-3940256099942544/1033173712"
-        const val DEFAULT_TEST_REWARDED_ID = "ca-app-pub-3940256099942544/5224354917"
         const val DEFAULT_INTERSTITIAL_COOLDOWN_SEC = 180
         const val DEFAULT_UPDATE_TITLE = "Update Available"
         const val DEFAULT_UPDATE_MESSAGE =
             "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements."
+
+        /**
+         * Sanity bound for remote version codes. A value more than this many
+         * releases ahead of the installed build (or of the latest known
+         * release) is treated as a typo/absurd and ignored, so one bad edit
+         * of the unsigned remote JSON cannot brick every install with a
+         * permanent force-update prompt (e.g. 210 instead of 21).
+         */
+        const val MAX_VERSION_CODE_AHEAD = 50
+
+        /**
+         * Sanitizes `(minRequiredVersionCode, latestVersionCode)` from an
+         * untrusted remote payload against the installed [currentVersionCode].
+         *
+         * Rules:
+         * - `latest` is accepted only if it is in `1..current + 50`;
+         *   otherwise it is ignored and treated as `current` (no soft prompt).
+         * - `minRequired` is accepted only if it is in
+         *   `1..min(latest + 50, current + 50)`; otherwise it is ignored and
+         *   treated as `min(latest, current)` (no force update for this
+         *   install — failing open on updates is safer than bricking).
+         * - `latest` is then raised to at least `minRequired`.
+         */
+        fun sanitizeVersionCodes(
+            minRequiredRaw: Int,
+            latestRaw: Int,
+            currentVersionCode: Int,
+        ): Pair<Int, Int> {
+            val current = currentVersionCode.coerceAtLeast(1)
+            val latest = if (latestRaw in 1..(current + MAX_VERSION_CODE_AHEAD)) {
+                latestRaw
+            } else {
+                current
+            }
+            val minCeiling = minOf(latest + MAX_VERSION_CODE_AHEAD, current + MAX_VERSION_CODE_AHEAD)
+            val minRequired = if (minRequiredRaw in 1..minCeiling) {
+                minRequiredRaw
+            } else {
+                minOf(latest, current)
+            }
+            return minRequired to maxOf(latest, minRequired)
+        }
 
         fun isSafeHttpUrl(raw: String?): Boolean {
             val trimmed = raw?.trim().orEmpty()
@@ -69,6 +144,19 @@ typealias RemoteSponsorAd = RemoteAdConfig
 /**
  * Reactive remote ads & AdMob config fetcher backed by GitHub `remote-ads.json`
  * with Firebase Remote Config fallback via `UpdateManager`.
+ *
+ * Fail-closed contract (P0-5):
+ * - Until [configLoaded] is true (a last-known-good cached config was read,
+ *   or a fetch attempt resolved), no MobileAds init, preload, or banner may
+ *   run — callers must gate on [configLoaded] in addition to the flags.
+ * - The last successfully fetched config is persisted and re-applied on the
+ *   next cold start via [initialize], so an explicit "ads off" (or "ads on")
+ *   survives offline launches. With no cache, the compiled defaults are
+ *   all-off.
+ * - A failed or malformed fetch keeps the cached/default config; it never
+ *   synthesizes an all-on config.
+ * - [fetchConfig] is single-flight: concurrent callers (ViewModel sponsor
+ *   load, MainActivity update check) share one network fetch.
  */
 object RemoteAdsManager {
 
@@ -77,42 +165,137 @@ object RemoteAdsManager {
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 5_000
     private const val MAX_IMAGE_BYTES = 1_500_000
+    private const val PREFS_NAME = "dak_remote_ads"
+    private const val PREF_KEY_LAST_KNOWN_GOOD = "last_known_good_config_json"
+
+    /** A successful fetch is reused for this long instead of re-fetching. */
+    private const val FETCH_REUSE_WINDOW_MS = 5 * 60 * 1000L
 
     private val _config = MutableStateFlow(RemoteAdConfig())
     val config: StateFlow<RemoteAdConfig> = _config.asStateFlow()
 
-    suspend fun fetchSponsorAd(): RemoteAdConfig = withContext(Dispatchers.IO) {
-        val fetchedResult = runCatching {
-            val conn = (URL(REMOTE_ADS_URL).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                useCaches = false
-                setRequestProperty("Cache-Control", "no-cache")
-                setRequestProperty("Accept", "application/json")
-            }
-            try {
-                if (conn.responseCode !in 200..299) {
-                    error("HTTP ${conn.responseCode}")
-                }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                parseJson(body)
-            } finally {
-                conn.disconnect()
-            }
-        }
+    private val _configLoaded = MutableStateFlow(false)
 
-        val resolved = fetchedResult.getOrNull() ?: run {
-            UpdateManager.fetchFirebaseRemoteConfigFallback(_config.value)
-        }
+    /**
+     * True once a config source has resolved: last-known-good cache read at
+     * startup, or a fetch attempt finished (success, or failure falling back
+     * to cache/defaults). Ads additionally require the config flags
+     * themselves to be explicitly true, so a failed first fetch with no
+     * cache still leaves ads off.
+     */
+    val configLoaded: StateFlow<Boolean> = _configLoaded.asStateFlow()
 
-        _config.value = resolved
-        UpdateManager.syncFromRemoteAdConfig(resolved)
-        resolved
+    private val fetchMutex = Mutex()
+
+    @Volatile
+    private var lastSuccessfulFetchElapsedMs: Long = 0L
+
+    @Volatile
+    private var cacheLoadAttempted: Boolean = false
+
+    /**
+     * Applies the persisted last-known-good config, if any. Call once early
+     * in startup (before consent/ads init). With no cache this is a no-op
+     * and the all-off defaults stay in effect until the first fetch resolves.
+     */
+    fun initialize(context: Context) {
+        if (cacheLoadAttempted) return
+        cacheLoadAttempted = true
+        val cachedJson = runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(PREF_KEY_LAST_KNOWN_GOOD, null)
+        }.getOrNull() ?: return
+        val cached = runCatching { parseJson(cachedJson) }.getOrNull() ?: return
+        applyConfig(cached)
     }
 
+    private fun applyConfig(resolved: RemoteAdConfig) {
+        _config.value = resolved
+        _configLoaded.value = true
+        UpdateManager.syncFromRemoteAdConfig(resolved)
+    }
+
+    private fun persistLastKnownGood(context: Context?, resolved: RemoteAdConfig) {
+        if (context == null) return
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_KEY_LAST_KNOWN_GOOD, resolved.toJsonString())
+                .apply()
+        }
+    }
+
+    /**
+     * Single-flight config fetch shared by the sponsor-ad load and the
+     * update check (previously the same JSON was fetched twice and raced).
+     *
+     * On GitHub fetch failure/malformed JSON, falls back to Firebase Remote
+     * Config seeded with the current (cached or all-off default) config; if
+     * that also yields nothing explicit, the current config is kept as-is.
+     */
+    suspend fun fetchConfig(context: Context? = null): RemoteAdConfig {
+        if (context != null) initialize(context)
+        return fetchMutex.withLock {
+            val now = System.currentTimeMillis()
+            if (_configLoaded.value &&
+                lastSuccessfulFetchElapsedMs > 0L &&
+                now - lastSuccessfulFetchElapsedMs < FETCH_REUSE_WINDOW_MS
+            ) {
+                return@withLock _config.value
+            }
+            withContext(Dispatchers.IO) {
+                val fetched = runCatching {
+                    val conn = (URL(REMOTE_ADS_URL).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = CONNECT_TIMEOUT_MS
+                        readTimeout = READ_TIMEOUT_MS
+                        useCaches = false
+                        setRequestProperty("Cache-Control", "no-cache")
+                        setRequestProperty("Accept", "application/json")
+                    }
+                    try {
+                        if (conn.responseCode !in 200..299) {
+                            error("HTTP ${conn.responseCode}")
+                        }
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        // Throws on malformed JSON: treated as fetch failure,
+                        // keeping the last-known-good / all-off config.
+                        parseJson(body)
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrNull()
+
+                if (fetched != null) {
+                    lastSuccessfulFetchElapsedMs = System.currentTimeMillis()
+                    applyConfig(fetched)
+                    persistLastKnownGood(context, fetched)
+                    fetched
+                } else {
+                    val fallback = runCatching {
+                        UpdateManager.fetchFirebaseRemoteConfigFallback(_config.value)
+                    }.getOrDefault(_config.value)
+                    // The fallback is seeded with the current config, so with
+                    // no explicit Remote Config values this simply re-applies
+                    // the cached/default (ads-off) config and marks it loaded.
+                    val changed = fallback != _config.value
+                    applyConfig(fallback)
+                    if (changed) {
+                        persistLastKnownGood(context, fallback)
+                    }
+                    fallback
+                }
+            }
+        }
+    }
+
+    /** Backwards-compatible name for the sponsor-ad load path. */
+    suspend fun fetchSponsorAd(context: Context? = null): RemoteAdConfig = fetchConfig(context)
+
     internal fun updateConfigInternal(updated: RemoteAdConfig) {
-        _config.value = updated
+        applyConfig(updated)
     }
 
     suspend fun fetchAdImageBitmap(imageUrl: String): Bitmap? = withContext(Dispatchers.IO) {
@@ -158,39 +341,32 @@ object RemoteAdsManager {
         }
     }
 
+    /**
+     * Parses `remote-ads.json`. Fail-closed: every missing ads flag is
+     * `false` and every missing/blank ad unit ID stays blank (no test-ID
+     * fallback), so `{}` or a partial payload means "ads off", never "all
+     * ads on". Throws on malformed JSON; callers keep the previous config.
+     */
     internal fun parseJson(raw: String): RemoteAdConfig {
         val obj = JSONObject(raw)
-        val bannerId = obj.optString("bannerAdUnitId", RemoteAdConfig.DEFAULT_TEST_BANNER_ID)
-            .trim()
-            .ifBlank { RemoteAdConfig.DEFAULT_TEST_BANNER_ID }
-        val interstitialId = obj.optString("interstitialAdUnitId", RemoteAdConfig.DEFAULT_TEST_INTERSTITIAL_ID)
-            .trim()
-            .ifBlank { RemoteAdConfig.DEFAULT_TEST_INTERSTITIAL_ID }
-        val rewardedId = obj.optString("rewardedAdUnitId", RemoteAdConfig.DEFAULT_TEST_REWARDED_ID)
-            .trim()
-            .ifBlank { RemoteAdConfig.DEFAULT_TEST_REWARDED_ID }
+        val bannerId = obj.optString("bannerAdUnitId", "").trim()
+        val interstitialId = obj.optString("interstitialAdUnitId", "").trim()
+        val rewardedId = obj.optString("rewardedAdUnitId", "").trim()
 
-        val bannerEnabled = if (obj.has("bannerEnabled")) {
-            obj.optBoolean("bannerEnabled", true)
-        } else {
-            obj.optBoolean("showBannerOnHome", true)
-        }
-        val showBannerOnHome = if (obj.has("showBannerOnHome")) {
-            obj.optBoolean("showBannerOnHome", bannerEnabled)
-        } else {
-            bannerEnabled
-        }
+        val bannerEnabled = obj.optBoolean("bannerEnabled", false)
+        val showBannerOnHome = obj.optBoolean("showBannerOnHome", false)
         val cooldownSec = readLong(
             obj,
             "interstitialCooldownSec",
             RemoteAdConfig.DEFAULT_INTERSTITIAL_COOLDOWN_SEC.toLong(),
         ).coerceIn(15L, 600L).toInt()
-        val rewardedThemeEnabled = obj.optBoolean("rewardedThemeEnabled", true)
+        val rewardedThemeEnabled = obj.optBoolean("rewardedThemeEnabled", false)
 
-        val minReq = readVersionCode(obj, "minRequiredVersionCode", BuildConfig.VERSION_CODE)
-            .coerceAtLeast(1)
-        val latest = readVersionCode(obj, "latestVersionCode", BuildConfig.VERSION_CODE)
-            .coerceAtLeast(minReq)
+        val (minReq, latest) = RemoteAdConfig.sanitizeVersionCodes(
+            minRequiredRaw = readVersionCode(obj, "minRequiredVersionCode", BuildConfig.VERSION_CODE),
+            latestRaw = readVersionCode(obj, "latestVersionCode", BuildConfig.VERSION_CODE),
+            currentVersionCode = BuildConfig.VERSION_CODE,
+        )
         val updateTitle = obj.optString("updateTitle", RemoteAdConfig.DEFAULT_UPDATE_TITLE)
             .trim()
             .ifBlank { RemoteAdConfig.DEFAULT_UPDATE_TITLE }
@@ -201,11 +377,11 @@ object RemoteAdsManager {
             .take(240)
 
         return RemoteAdConfig(
-            enabled = obj.optBoolean("enabled", true),
-            admobEnabled = obj.optBoolean("admobEnabled", true),
+            enabled = obj.optBoolean("enabled", false),
+            admobEnabled = obj.optBoolean("admobEnabled", false),
             bannerEnabled = bannerEnabled,
             showBannerOnHome = showBannerOnHome,
-            showInterstitialAfterMatch = obj.optBoolean("showInterstitialAfterMatch", true),
+            showInterstitialAfterMatch = obj.optBoolean("showInterstitialAfterMatch", false),
             interstitialCooldownSec = cooldownSec,
             rewardedThemeEnabled = rewardedThemeEnabled,
             bannerAdUnitId = bannerId,
@@ -215,12 +391,12 @@ object RemoteAdsManager {
             latestVersionCode = latest,
             updateTitle = updateTitle,
             updateMessage = updateMessage,
-            title = obj.optString("title", "Sponsored").trim().take(60),
-            subtitle = obj.optString("subtitle", "Tap to learn more").trim().take(90),
+            title = obj.optString("title", "").trim().take(60),
+            subtitle = obj.optString("subtitle", "").trim().take(90),
             imageUrl = obj.optString("imageUrl", "").trim(),
             clickUrl = obj.optString("clickUrl", "").trim(),
-            showOnHome = obj.optBoolean("showOnHome", true),
-            showAfterMatch = obj.optBoolean("showAfterMatch", true),
+            showOnHome = obj.optBoolean("showOnHome", false),
+            showAfterMatch = obj.optBoolean("showAfterMatch", false),
         )
     }
 

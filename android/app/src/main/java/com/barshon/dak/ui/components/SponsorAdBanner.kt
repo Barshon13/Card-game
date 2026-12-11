@@ -68,7 +68,8 @@ fun AdMobBannerBar(
     val context = LocalContext.current
     val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
     val remoteCfg by RemoteAdsManager.config.collectAsStateWithLifecycle()
-    if (adUnitId.isBlank() || !remoteCfg.admobEnabled || !remoteCfg.bannerEnabled || !canRequestAds) {
+    val configLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
+    if (!configLoaded || adUnitId.isBlank() || !remoteCfg.admobEnabled || !remoteCfg.bannerEnabled || !canRequestAds) {
         return
     }
 

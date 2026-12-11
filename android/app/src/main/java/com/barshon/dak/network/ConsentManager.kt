@@ -50,7 +50,12 @@ object ConsentManager {
         val appContext = context.applicationContext
         val canRequest = canRequestAds(appContext)
         isPrivacyOptionsRequired(appContext)
-        if (canRequest && RemoteAdsManager.config.value.admobEnabled) {
+        // P0-5: cached consent alone must not start MobileAds before the
+        // remote config (cache or fetch) has resolved and enabled ads.
+        if (canRequest &&
+            RemoteAdsManager.configLoaded.value &&
+            RemoteAdsManager.config.value.admobEnabled
+        ) {
             AdManager.initializeIfAllowed(appContext)
         }
     }

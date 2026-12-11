@@ -85,6 +85,9 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    // Real org.json for JVM unit tests (the Android stub throws); used by
+    // RemoteAdsManagerTest to verify fail-closed config parsing (P0-5).
+    testImplementation("org.json:json:20240303")
 
     val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
     implementation(composeBom)

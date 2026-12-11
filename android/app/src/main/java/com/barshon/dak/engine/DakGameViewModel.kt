@@ -377,7 +377,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         // Remote Sponsor Ad loader (fails silently offline)
         viewModelScope.launch {
             runCatching {
-                val ad = RemoteAdsManager.fetchSponsorAd()
+                val ad = RemoteAdsManager.fetchSponsorAd(getApplication<Application>())
                 _remoteSponsorAd.value = ad
                 if (ad.isDisplayable && ad.imageUrl.isNotBlank()) {
                     _remoteSponsorAdBitmap.value = RemoteAdsManager.fetchAdImageBitmap(ad.imageUrl)

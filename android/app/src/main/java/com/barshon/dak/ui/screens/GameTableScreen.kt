@@ -147,7 +147,7 @@ fun GameTableScreen(
     onCardSwipePlay: (Card) -> Unit,
     onShowTrump: () -> Unit,
     onSendQuickChat: (String) -> Unit,
-    rewardedUndoEnabled: Boolean = true,
+    rewardedUndoEnabled: Boolean = false,
     onRewardedOfflineUndo: () -> Unit = {},
 ) {
     val context = LocalContext.current

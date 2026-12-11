@@ -105,6 +105,12 @@ class MainActivity : ComponentActivity() {
                 .installAppCheckProviderFactory(AppCheckProvider.factory())
         }.onFailure { Log.w("DakMain", "App Check install failed: ${it.message}") }
 
+        // P0-5 fail-closed ads: apply the last-known-good remote config
+        // (if any) before anything can initialize MobileAds. With no cache
+        // the compiled defaults are all-off until the first fetch resolves.
+        runCatching { RemoteAdsManager.initialize(this) }
+            .onFailure { Log.w("DakMain", "remote ads cache load failed: ${it.message}") }
+
         // ViewModel creation is intentionally NOT swallowed: if it throws, the
         // crash handler above shows the diagnostic screen with the exact trace.
         gameViewModel = ViewModelProvider(this)[DakGameViewModel::class.java]
@@ -302,6 +308,12 @@ fun DakGameRoot(
     val updateConfig by UpdateManager.config.collectAsStateWithLifecycle()
     val softUpdateDismissed by UpdateManager.softUpdateDismissed.collectAsStateWithLifecycle()
     val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
+    val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
+    // Rewarded unlocks are only offered when a loaded config explicitly
+    // enables AdMob + rewarded; otherwise the UI shows them as unavailable
+    // instead of promising a "Watch Ad" that can never load (P0-5).
+    val rewardedAdsEnabled = remoteConfigLoaded &&
+        remoteAd.admobEnabled && remoteAd.rewardedThemeEnabled
 
     // Remote config fetch must never crash or black-screen first launch: the
     // fetch itself is guarded internally, and this outer guard is belt & braces.
@@ -312,6 +324,7 @@ fun DakGameRoot(
 
     LaunchedEffect(
         canRequestAds,
+        remoteConfigLoaded,
         remoteAd.admobEnabled,
         remoteAd.showInterstitialAfterMatch,
         remoteAd.interstitialAdUnitId,
@@ -319,7 +332,7 @@ fun DakGameRoot(
         remoteAd.rewardedAdUnitId,
     ) {
         runCatching {
-            if (canRequestAds && remoteAd.admobEnabled) {
+            if (canRequestAds && remoteConfigLoaded && remoteAd.admobEnabled) {
                 AdManager.initializeIfAllowed(context)
                 if (remoteAd.showInterstitialAfterMatch) {
                     AdManager.preloadInterstitial(context, remoteAd.interstitialAdUnitId)
@@ -531,7 +544,7 @@ fun DakGameRoot(
                         onCardSwipePlay = onCardSwipePlayCb,
                         onShowTrump = onShowTrumpCb,
                         onSendQuickChat = onSendQuickChatCb,
-                        rewardedUndoEnabled = remoteAd.rewardedThemeEnabled,
+                        rewardedUndoEnabled = rewardedAdsEnabled,
                         onRewardedOfflineUndo = onRewardedOfflineUndoCb,
                     )
                 }
@@ -558,7 +571,7 @@ fun DakGameRoot(
                     selectedBackgroundSong = state.selectedBackgroundSong,
                     timedSongUnlocks = state.timedSongUnlocks,
                     songAdViews = state.songAdViews,
-                    rewardedThemeEnabled = remoteAd.rewardedThemeEnabled,
+                    rewardedThemeEnabled = rewardedAdsEnabled,
                     onSelectLanguage = { lang -> viewModel.updateAppLanguage(lang) },
                     onMusicSettingsChange = { enabled, vol -> viewModel.updateMusicSettings(enabled, vol) },
                     onSelectAudioTheme = { theme -> viewModel.updateAudioTheme(theme) },
@@ -586,7 +599,7 @@ fun DakGameRoot(
                     selectedTableTheme = state.activeTableTheme,
                     unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
                     themeAdViews = state.themeAdViews,
-                    rewardedThemeEnabled = remoteAd.rewardedThemeEnabled,
+                    rewardedThemeEnabled = rewardedAdsEnabled,
                     onSelectTableTheme = { theme -> viewModel.selectTableTheme(theme) },
                     onUnlockTableTheme = { theme -> viewModel.unlockTableThemeForOneHour(theme) },
                     onDismiss = { tableThemesOpen = false },
