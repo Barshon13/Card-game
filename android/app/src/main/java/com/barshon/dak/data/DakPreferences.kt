@@ -27,6 +27,7 @@ import com.barshon.dak.engine.TIMED_UNLOCK_DURATION_MS
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.engine.recordTimedUnlockAdView
+import com.barshon.dak.network.OnlineProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -195,7 +196,7 @@ class DakPreferencesRepository(private val context: Context) {
         val activePlayerId = p[Keys.ACTIVE_PLAYER_ID].orEmpty().trim()
         val activeSeat = p[Keys.ACTIVE_SEAT]?.let { runCatching { SeatId.valueOf(it) }.getOrNull() } ?: SeatId.SOUTH
         val activeIsHost = p[Keys.ACTIVE_IS_HOST] ?: false
-        val session = syncSession ?: if (activeCode.length == 4 && activePlayerId.isNotBlank()) {
+        val session = syncSession ?: if (OnlineProtocol.isValidRoomCode(activeCode) && activePlayerId.isNotBlank()) {
             SavedOnlineSession(
                 roomCode = activeCode,
                 playerId = activePlayerId,
@@ -303,9 +304,9 @@ class DakPreferencesRepository(private val context: Context) {
         teamId: TeamId,
         isHost: Boolean,
     ) {
-        val cleanCode = roomCode.trim()
+        val cleanCode = OnlineProtocol.normalizeRoomCode(roomCode)
         val cleanId = playerId.trim()
-        if (cleanCode.length != 4 || cleanId.isBlank()) return
+        if (!OnlineProtocol.isValidRoomCode(cleanCode) || cleanId.isBlank()) return
         runCatching {
             syncSessionPrefs.edit()
                 .putString(SyncKeys.ACTIVE_ROOM_CODE, cleanCode)
@@ -319,9 +320,11 @@ class DakPreferencesRepository(private val context: Context) {
 
     fun getActiveOnlineSessionSync(): SavedOnlineSession? {
         return runCatching {
-            val code = syncSessionPrefs.getString(SyncKeys.ACTIVE_ROOM_CODE, "")?.trim().orEmpty()
+            val code = OnlineProtocol.normalizeRoomCode(
+                syncSessionPrefs.getString(SyncKeys.ACTIVE_ROOM_CODE, "").orEmpty(),
+            )
             val playerId = syncSessionPrefs.getString(SyncKeys.MY_PLAYER_ID, "")?.trim().orEmpty()
-            if (code.length != 4 || playerId.isBlank()) return@runCatching null
+            if (!OnlineProtocol.isValidRoomCode(code) || playerId.isBlank()) return@runCatching null
             val seat = syncSessionPrefs.getString(SyncKeys.MY_SEAT, SeatId.SOUTH.name)
                 ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
                 ?: SeatId.SOUTH
