@@ -77,12 +77,25 @@ object ConsentManager {
                 activity,
                 params,
                 {
-                    UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { formError ->
-                        if (formError != null) {
-                            Log.w(TAG, "UMP consent form warning: ${formError.errorCode} - ${formError.message}")
-                        }
+                    // The activity may have finished while UMP was updating;
+                    // never ask the SDK to show a form on a dead activity.
+                    if (activity.isFinishing || activity.isDestroyed) {
                         refreshStates(appContext)
                         onConsentGathered(_canRequestAdsState.value)
+                    } else {
+                        runCatching {
+                            UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { formError ->
+                                if (formError != null) {
+                                    Log.w(TAG, "UMP consent form warning: ${formError.errorCode} - ${formError.message}")
+                                }
+                                refreshStates(appContext)
+                                onConsentGathered(_canRequestAdsState.value)
+                            }
+                        }.onFailure { err ->
+                            Log.w(TAG, "UMP consent form failed: ${err.message}")
+                            refreshStates(appContext)
+                            onConsentGathered(_canRequestAdsState.value)
+                        }
                     }
                 },
                 { requestError ->
