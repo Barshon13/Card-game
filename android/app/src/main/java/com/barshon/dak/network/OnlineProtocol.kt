@@ -121,4 +121,106 @@ object OnlineProtocol {
         if (uid == hostId) return true
         return uid in seatedUids && !hostOnline
     }
+
+    // ---- Online resilience (batch 1) pure helpers ----
+
+    /** Presence heartbeat cadence / staleness. Mirrored in database.rules.json. */
+    const val HEARTBEAT_INTERVAL_MS = 15_000L
+    const val HEARTBEAT_STALE_MS = 45_000L
+    const val ROOM_EXPIRY_MS = 2 * 60 * 60 * 1000L
+    const val MAX_PACKET_BYTES = 4_096
+    const val MAX_QUICK_CHAT_CHARS = 200
+    const val MAX_NAME_CHARS = 64
+    const val MAX_AVATAR_CHARS = 32_768
+    const val MAX_MOVE_SEQ = 1_000_000L
+
+    enum class RoomCheckOutcome { ACTIVE, INACTIVE, UNKNOWN }
+
+    /**
+     * A transient auth/network failure is UNKNOWN, never INACTIVE: the
+     * caller must keep the saved session and retry instead of wiping it.
+     * Only a definitive server answer (room gone/dismissed/not seated)
+     * may clear the session.
+     */
+    fun roomCheckOutcome(authOk: Boolean, definitiveAnswer: Boolean, active: Boolean): RoomCheckOutcome =
+        when {
+            !authOk || !definitiveAnswer -> RoomCheckOutcome.UNKNOWN
+            active -> RoomCheckOutcome.ACTIVE
+            else -> RoomCheckOutcome.INACTIVE
+        }
+
+    /** Host is gone/stalled: offline flag, or heartbeat older than [HEARTBEAT_STALE_MS]. */
+    fun isHostStale(online: Boolean?, lastSeenAtMs: Long?, nowMs: Long): Boolean {
+        if (online == false) return true
+        val seen = lastSeenAtMs ?: return false
+        return seen > 0L && nowMs - seen > HEARTBEAT_STALE_MS
+    }
+
+    /** Exponential backoff for migration retries: 5s,10s,20s,40s,60s cap. */
+    fun migrationBackoffMs(attempt: Int): Long {
+        if (attempt <= 0) return 0L
+        val shift = (attempt - 1).coerceAtMost(4)
+        return (5_000L shl shift).coerceAtMost(60_000L)
+    }
+
+    /**
+     * Never broadcast a guest-view (empty) hand over a real private hand.
+     * During a round, a seat expected to hold cards whose authoritative
+     * hand is empty means escrow/state is missing: preserve, don't write.
+     */
+    fun shouldWritePrivateHand(cardsInHand: Int, expectedMinCards: Int): Boolean =
+        cardsInHand > 0 || expectedMinCards <= 0
+
+    /** Absurd / replayed sequence guard for the public move stream. */
+    fun isPlausibleMoveSeq(seq: Long, lastAppliedSeq: Long): Boolean =
+        seq in 1..MAX_MOVE_SEQ && seq > lastAppliedSeq &&
+            (lastAppliedSeq <= 0L || seq - lastAppliedSeq <= 10_000L)
+
+    fun sanitizeDisplayName(raw: String?, fallback: String): String =
+        raw?.trim()?.take(MAX_NAME_CHARS)?.takeIf { it.isNotBlank() } ?: fallback
+
+    fun sanitizeAvatar(raw: String?): String? =
+        raw?.takeIf { it.isNotBlank() && it.length <= MAX_AVATAR_CHARS }
+
+    fun isPacketSizeOk(payload: String): Boolean =
+        payload.isNotBlank() && payload.length <= MAX_PACKET_BYTES
+
+    /** Rate gate: true when [nowMs] is at least [minIntervalMs] after [lastMs]. */
+    fun rateGateOk(lastMs: Long, nowMs: Long, minIntervalMs: Long): Boolean =
+        lastMs <= 0L || nowMs - lastMs >= minIntervalMs
+
+    /** Extended expiry on activity, using server time (clock-skew safe). */
+    fun extendedExpiryMs(serverNowMs: Long, currentExpiryMs: Long?): Long =
+        maxOf(currentExpiryMs ?: 0L, serverNowMs + ROOM_EXPIRY_MS)
+
+    fun isRoomExpired(expiresAtMs: Long?, createdAtMs: Long?, serverNowMs: Long): Boolean {
+        val expiry = expiresAtMs ?: createdAtMs?.plus(ROOM_EXPIRY_MS) ?: return false
+        return expiry <= serverNowMs
+    }
+
+    /**
+     * Ghost seats: seat claims with no matching player row, or (lobby only)
+     * a player offline with a stale heartbeat. Mid-match seats are never
+     * ghosts here — a disconnected player may still rejoin.
+     */
+    fun ghostSeats(
+        seats: Map<SeatId, String>,
+        playerUids: Set<String>,
+        onlineByUid: Map<String, Boolean>,
+        lastSeenByUid: Map<String, Long?>,
+        nowMs: Long,
+        lobby: Boolean,
+    ): Set<SeatId> = seats.entries.filter { (_, uid) ->
+        when {
+            uid.startsWith("bot_") -> false
+            uid !in playerUids -> true
+            lobby && isHostStale(onlineByUid[uid], lastSeenByUid[uid], nowMs) -> true
+            else -> false
+        }
+    }.map { it.key }.toSet()
+
+    /** Next seats to try after a lost seat race, in join-preference order. */
+    fun seatRetryOrder(occupiedSeats: Set<SeatId>): List<SeatId> =
+        listOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST, SeatId.SOUTH)
+            .filter { it !in occupiedSeats }
 }

@@ -224,4 +224,115 @@ class OnlineProtocolTest {
         assertNull(DakSyncCodec.decodeHostEscrow("{\"v\":2}", DakUiState()))
         assertNull(DakSyncCodec.decodeHostEscrow("not json", DakUiState()))
     }
+
+    @Test
+    fun transientAuthFailureKeepsSavedSession() {
+        // UNKNOWN must never clear the saved session.
+        assertEquals(
+            OnlineProtocol.RoomCheckOutcome.UNKNOWN,
+            OnlineProtocol.roomCheckOutcome(authOk = false, definitiveAnswer = false, active = false),
+        )
+        assertEquals(
+            OnlineProtocol.RoomCheckOutcome.UNKNOWN,
+            OnlineProtocol.roomCheckOutcome(authOk = true, definitiveAnswer = false, active = false),
+        )
+        assertEquals(
+            OnlineProtocol.RoomCheckOutcome.INACTIVE,
+            OnlineProtocol.roomCheckOutcome(authOk = true, definitiveAnswer = true, active = false),
+        )
+        assertEquals(
+            OnlineProtocol.RoomCheckOutcome.ACTIVE,
+            OnlineProtocol.roomCheckOutcome(authOk = true, definitiveAnswer = true, active = true),
+        )
+    }
+
+    @Test
+    fun staleHeartbeatCountsAsHostGone() {
+        val now = 1_000_000L
+        assertTrue(OnlineProtocol.isHostStale(online = false, lastSeenAtMs = now, nowMs = now))
+        assertFalse(OnlineProtocol.isHostStale(online = true, lastSeenAtMs = now - 10_000L, nowMs = now))
+        assertTrue(
+            OnlineProtocol.isHostStale(
+                online = true,
+                lastSeenAtMs = now - OnlineProtocol.HEARTBEAT_STALE_MS - 1L,
+                nowMs = now,
+            ),
+        )
+        // Legacy host without heartbeat: online flag alone decides.
+        assertFalse(OnlineProtocol.isHostStale(online = true, lastSeenAtMs = null, nowMs = now))
+    }
+
+    @Test
+    fun migrationBackoffGrowsAndCaps() {
+        assertEquals(0L, OnlineProtocol.migrationBackoffMs(0))
+        assertEquals(5_000L, OnlineProtocol.migrationBackoffMs(1))
+        assertEquals(10_000L, OnlineProtocol.migrationBackoffMs(2))
+        assertEquals(20_000L, OnlineProtocol.migrationBackoffMs(3))
+        assertEquals(60_000L, OnlineProtocol.migrationBackoffMs(10))
+    }
+
+    @Test
+    fun emptyGuestHandNeverOverwritesRealHand() {
+        assertFalse(OnlineProtocol.shouldWritePrivateHand(cardsInHand = 0, expectedMinCards = 5))
+        assertTrue(OnlineProtocol.shouldWritePrivateHand(cardsInHand = 5, expectedMinCards = 5))
+        assertTrue(OnlineProtocol.shouldWritePrivateHand(cardsInHand = 0, expectedMinCards = 0))
+    }
+
+    @Test
+    fun absurdMoveSeqRejected() {
+        assertTrue(OnlineProtocol.isPlausibleMoveSeq(11L, lastAppliedSeq = 10L))
+        assertFalse(OnlineProtocol.isPlausibleMoveSeq(10L, lastAppliedSeq = 10L))
+        assertFalse(OnlineProtocol.isPlausibleMoveSeq(0L, lastAppliedSeq = 0L))
+        assertFalse(OnlineProtocol.isPlausibleMoveSeq(Long.MAX_VALUE, lastAppliedSeq = 10L))
+        assertFalse(OnlineProtocol.isPlausibleMoveSeq(1_000_000L, lastAppliedSeq = 10L))
+    }
+
+    @Test
+    fun ghostSeatsDetectedInLobbyOnly() {
+        val now = 1_000_000L
+        val seats = mapOf(
+            SeatId.SOUTH to "host-uid",
+            SeatId.WEST to "ghost-uid",
+            SeatId.NORTH to "bot_north",
+            SeatId.EAST to "stale-uid",
+        )
+        val players = setOf("host-uid", "bot_north", "stale-uid")
+        val online = mapOf("host-uid" to true, "stale-uid" to false)
+        val seen = mapOf("host-uid" to now, "stale-uid" to now - 120_000L)
+        assertEquals(
+            setOf(SeatId.WEST, SeatId.EAST),
+            OnlineProtocol.ghostSeats(seats, players, online, seen, now, lobby = true),
+        )
+        // Mid-match: only the claim with no player row is a ghost.
+        assertEquals(
+            setOf(SeatId.WEST),
+            OnlineProtocol.ghostSeats(seats, players, online, seen, now, lobby = false),
+        )
+    }
+
+    @Test
+    fun seatRetryAndExpiryExtension() {
+        assertEquals(
+            listOf(SeatId.NORTH, SeatId.EAST),
+            OnlineProtocol.seatRetryOrder(setOf(SeatId.SOUTH, SeatId.WEST)),
+        )
+        val now = 5_000_000L
+        assertEquals(
+            now + OnlineProtocol.ROOM_EXPIRY_MS,
+            OnlineProtocol.extendedExpiryMs(now, currentExpiryMs = now - 1L),
+        )
+        assertTrue(OnlineProtocol.isRoomExpired(now - 1L, null, now))
+        assertFalse(OnlineProtocol.isRoomExpired(now + 1L, null, now))
+    }
+
+    @Test
+    fun spamCapsAndSanitizers() {
+        assertFalse(OnlineProtocol.isPacketSizeOk("x".repeat(OnlineProtocol.MAX_PACKET_BYTES + 1)))
+        assertTrue(OnlineProtocol.isPacketSizeOk("{}"))
+        assertEquals(64, OnlineProtocol.sanitizeDisplayName("x".repeat(100), "P").length)
+        assertEquals("P", OnlineProtocol.sanitizeDisplayName("  ", "P"))
+        assertNull(OnlineProtocol.sanitizeAvatar("x".repeat(OnlineProtocol.MAX_AVATAR_CHARS + 1)))
+        assertFalse(OnlineProtocol.rateGateOk(lastMs = 100L, nowMs = 500L, minIntervalMs = 1_000L))
+        assertTrue(OnlineProtocol.rateGateOk(lastMs = 100L, nowMs = 1_100L, minIntervalMs = 1_000L))
+    }
 }
