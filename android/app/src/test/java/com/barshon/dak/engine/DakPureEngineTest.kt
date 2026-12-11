@@ -19,6 +19,49 @@ class DakPureEngineTest {
             EngineAction.StartRound(seed = 1234L, dealerSeat = dealer, targetScore = target),
         )
 
+    private fun startWithSeed(seed: Long, dealer: Int = 0): PureGameState =
+        success(
+            PureGameState(),
+            EngineAction.StartRound(seed = seed, dealerSeat = dealer, targetScore = 50),
+        )
+
+    /** Drives a round through bidding (first bidder 7, rest pass) and trump selection. */
+    private fun dealFullHands(seed: Long, dealer: Int): Triple<PureGameState, Int, Suit> {
+        var state = startWithSeed(seed, dealer)
+        val bidder = (dealer + 1) and 3
+        state = success(state, EngineAction.PlaceBid(bidder, 7))
+        state = success(state, EngineAction.PassBid((bidder + 1) and 3))
+        state = success(state, EngineAction.PassBid((bidder + 2) and 3))
+        state = success(state, EngineAction.PassBid((bidder + 3) and 3))
+        val chosen = state.hands[bidder]!!.first()
+        state = success(state, EngineAction.SelectTrump(bidder, chosen.suit, chosen.id))
+        return Triple(state, bidder, chosen.suit)
+    }
+
+    /** Final 13-card hands: the bidder's 12 dealt cards + the hidden trump card. */
+    private fun fullThirteenHands(state: PureGameState, bidder: Int): Map<Int, List<Card>> =
+        (0..3).associateWith { seat ->
+            val base = state.hands[seat].orEmpty()
+            if (seat == bidder) base + state.hiddenTrumpCard!! else base
+        }
+
+    private fun hcp(hand: List<Card>): Int =
+        hand.sumOf { card ->
+            when (card.rank) {
+                14 -> 4
+                13 -> 3
+                12 -> 2
+                11 -> 1
+                else -> 0
+            }
+        }
+
+    private fun botBid(
+        hand: List<Card>,
+        highestBid: Int?,
+        mustAutoSeven: Boolean = false,
+    ) = DakBotAi.computeBidDecision(hand, highestBid, mustAutoSeven)
+
     private fun playedTrick() = listOf(
         PlayedCard(0, card("s-2", Suit.SPADES, 2)),
         PlayedCard(1, card("s-3", Suit.SPADES, 3)),
@@ -327,5 +370,236 @@ class DakPureEngineTest {
         actions.forEach { reduced = success(reduced, it) }
         assertEquals(reduced, replayed.newState)
         assertNotNull(replayed.domainEvents)
+    }
+
+    // ---- TASK 2c: two-stage fair deal ----
+
+    @Test
+    fun firstFiveDealGivesEverySeatAnHonorAndNeverThreeAces() {
+        for (seed in 1L..40L) {
+            val state = startWithSeed(seed, (seed % 4).toInt())
+            for (seat in 0..3) {
+                val hand = state.hands[seat].orEmpty()
+                assertEquals(5, hand.size)
+                assertTrue(
+                    "seed $seed seat $seat has no honor/point card in first 5",
+                    hand.any { it.rank >= 10 },
+                )
+                assertTrue(
+                    "seed $seed seat $seat has 3+ Aces in first 5",
+                    hand.count { it.rank == 14 } < 3,
+                )
+            }
+            assertEquals(32, state.deckQueue.size)
+        }
+    }
+
+    @Test
+    fun fairFirstFiveDealFindsAValidDealAcrossSeeds() {
+        for (seed in 1L..40L) {
+            val deal = DeckEngine.dealFairFirstFiveHands(seed, (seed % 4).toInt())
+            assertTrue("seed $seed should find a valid first-five deal", deal.isValid)
+            assertEquals(32, deal.remaining32.size)
+            assertEquals(52, deal.wave1Hands.values.sumOf { it.size } + deal.remaining32.size)
+        }
+    }
+
+    @Test
+    fun thirteenCardHandsAlwaysContainATrumpWithBalancedTeamsAndEnoughHcp() {
+        for (seed in 1L..12L) {
+            val dealer = (seed % 4).toInt()
+            val (state, bidder, trump) = dealFullHands(seed, dealer)
+            val fullHands = fullThirteenHands(state, bidder)
+            for (seat in 0..3) {
+                val hand = fullHands[seat].orEmpty()
+                assertEquals("seed $seed seat $seat should hold 13 cards", 13, hand.size)
+                assertTrue(
+                    "seed $seed seat $seat has no trump in 13 cards",
+                    hand.any { it.suit == trump },
+                )
+                assertTrue(
+                    "seed $seed seat $seat HCP ${hcp(hand)} < 5",
+                    hcp(hand) >= 5,
+                )
+            }
+            assertTrue(
+                "seed $seed full hands fail Stage-2 fairness (team trumps / HCP)",
+                DeckEngine.validateFullHandsAfterDeal(fullHands, trump, bidder),
+            )
+        }
+    }
+
+    @Test
+    fun neitherTeamHoldsMoreThanEightTrumpsAndDefendingTeamHoldsAtLeastFive() {
+        for (seed in 1L..12L) {
+            val dealer = (seed % 4).toInt()
+            val (state, bidder, trump) = dealFullHands(seed, dealer)
+            val fullHands = fullThirteenHands(state, bidder)
+            val callingTeam = PureGameState.teamOfSeat(bidder)
+            for (team in 0..1) {
+                val teamTrumps = (0..3)
+                    .filter { PureGameState.teamOfSeat(it) == team }
+                    .sumOf { seat -> fullHands[seat].orEmpty().count { it.suit == trump } }
+                assertTrue("seed $seed team $team holds $teamTrumps trumps (> 8)", teamTrumps <= 8)
+                if (team != callingTeam) {
+                    assertTrue(
+                        "seed $seed defending team holds $teamTrumps trumps (< 5)",
+                        teamTrumps >= 5,
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- TASK 2a: dynamic minAllowedBid + Auto-7 dealer rule ----
+
+    @Test
+    fun minAllowedBidAscendsStrictlyAfterEachBid() {
+        assertEquals(7, DakPureEngine.minAllowedBid(null))
+        assertEquals(8, DakPureEngine.minAllowedBid(7))
+        assertEquals(13, DakPureEngine.minAllowedBid(12))
+
+        val first = start()
+        val afterBid = success(first, EngineAction.PlaceBid(1, 7))
+        assertFalse(DakPureEngine.getLegalMoves(afterBid, 2).contains(EngineAction.PlaceBid(2, 7)))
+        assertTrue(DakPureEngine.getLegalMoves(afterBid, 2).contains(EngineAction.PlaceBid(2, 8)))
+        assertTrue(DakPureEngine.reduce(afterBid, EngineAction.PlaceBid(2, 7)) is EngineResult.Rejected)
+
+        val afterSecond = success(afterBid, EngineAction.PlaceBid(2, 8))
+        assertFalse(DakPureEngine.getLegalMoves(afterSecond, 3).contains(EngineAction.PlaceBid(3, 8)))
+        assertTrue(DakPureEngine.getLegalMoves(afterSecond, 3).contains(EngineAction.PlaceBid(3, 9)))
+        assertTrue(DakPureEngine.reduce(afterSecond, EngineAction.PlaceBid(3, 8)) is EngineResult.Rejected)
+    }
+
+    @Test
+    fun forcedDealerCannotBidBelowSevenAndPassConvertsToSeven() {
+        var state = start()
+        state = success(state, EngineAction.PassBid(1))
+        state = success(state, EngineAction.PassBid(2))
+        state = success(state, EngineAction.PassBid(3))
+        assertTrue(DakPureEngine.isDealerForcedSeven(state, 0))
+        assertTrue(DakPureEngine.reduce(state, EngineAction.PlaceBid(0, 6)) is EngineResult.Rejected)
+        // A forced dealer's Pass is auto-converted to the forced 7 bid.
+        assertTrue(DakPureEngine.reduce(state, EngineAction.PassBid(0)) is EngineResult.Success)
+        val forced = success(state, EngineAction.PlaceBid(0, 7))
+        assertEquals(PureGamePhase.SELECT_TRUMP, forced.phase)
+        assertEquals(7, forced.highestBid)
+        assertEquals(0, forced.highestBidderSeat)
+        assertTrue(forced.bidsBySeat[0]?.isForcedSeven == true)
+    }
+
+    // ---- TASK 2b: bot 5-card bidding ----
+
+    @Test
+    fun botMustBidSevenWithThreeCardSuitAndAce() {
+        val hand = listOf(
+            card("spades-14", Suit.SPADES, 14),
+            card("spades-13", Suit.SPADES, 13),
+            card("spades-5", Suit.SPADES, 5),
+            card("hearts-7", Suit.HEARTS, 7),
+            card("clubs-9", Suit.CLUBS, 9),
+        )
+        val decision = botBid(hand, null)
+        assertEquals(BidActionType.BID, decision.action)
+        assertEquals(7, decision.amount)
+    }
+
+    @Test
+    fun botMustBidSevenWithTwoAcesOrKingsOverall() {
+        val hand = listOf(
+            card("spades-14", Suit.SPADES, 14),
+            card("hearts-13", Suit.HEARTS, 13),
+            card("clubs-3", Suit.CLUBS, 3),
+            card("diamonds-7", Suit.DIAMONDS, 7),
+            card("spades-9", Suit.SPADES, 9),
+        )
+        val decision = botBid(hand, null)
+        assertEquals(BidActionType.BID, decision.action)
+        assertEquals(7, decision.amount)
+    }
+
+    @Test
+    fun botPassesWeakHandAtMinSeven() {
+        val hand = listOf(
+            card("spades-2", Suit.SPADES, 2),
+            card("spades-10", Suit.SPADES, 10),
+            card("hearts-4", Suit.HEARTS, 4),
+            card("clubs-6", Suit.CLUBS, 6),
+            card("diamonds-8", Suit.DIAMONDS, 8),
+        )
+        assertEquals(BidActionType.PASS, botBid(hand, null).action)
+    }
+
+    @Test
+    fun botBidsEightWhenVeryStrongAtMinSeven() {
+        val hand = listOf(
+            card("spades-14", Suit.SPADES, 14),
+            card("spades-13", Suit.SPADES, 13),
+            card("spades-12", Suit.SPADES, 12),
+            card("spades-11", Suit.SPADES, 11),
+            card("hearts-14", Suit.HEARTS, 14),
+        )
+        val decision = botBid(hand, null)
+        assertEquals(BidActionType.BID, decision.action)
+        assertEquals(8, decision.amount)
+    }
+
+    @Test
+    fun botDoesNotOutbidAtEightWithoutExceptionalHand() {
+        // Strong on score alone (A-K-Q + length) but no side Ace and no
+        // 3-honor + 2-side-Ace shape: must not chase the bid to 8.
+        val hand = listOf(
+            card("spades-14", Suit.SPADES, 14),
+            card("spades-13", Suit.SPADES, 13),
+            card("spades-12", Suit.SPADES, 12),
+            card("spades-5", Suit.SPADES, 5),
+            card("hearts-7", Suit.HEARTS, 7),
+        )
+        assertEquals(BidActionType.PASS, botBid(hand, 7).action)
+    }
+
+    @Test
+    fun botOutbidsAtEightWithFourCardAceKingSuitAndSideAce() {
+        val hand = listOf(
+            card("spades-14", Suit.SPADES, 14),
+            card("spades-13", Suit.SPADES, 13),
+            card("spades-5", Suit.SPADES, 5),
+            card("spades-7", Suit.SPADES, 7),
+            card("hearts-14", Suit.HEARTS, 14),
+        )
+        val decision = botBid(hand, 7)
+        assertEquals(BidActionType.BID, decision.action)
+        assertEquals(8, decision.amount)
+    }
+
+    @Test
+    fun botOutbidsAtEightWithThreeHonorsAndTwoSideAces() {
+        val hand = listOf(
+            card("spades-14", Suit.SPADES, 14),
+            card("spades-13", Suit.SPADES, 13),
+            card("spades-12", Suit.SPADES, 12),
+            card("hearts-14", Suit.HEARTS, 14),
+            card("diamonds-14", Suit.DIAMONDS, 14),
+        )
+        val decision = botBid(hand, 7)
+        assertEquals(BidActionType.BID, decision.action)
+        assertEquals(8, decision.amount)
+    }
+
+    @Test
+    fun botNeverBidsAboveTen() {
+        val strongest = listOf(
+            card("spades-14", Suit.SPADES, 14),
+            card("spades-13", Suit.SPADES, 13),
+            card("spades-12", Suit.SPADES, 12),
+            card("spades-11", Suit.SPADES, 11),
+            card("hearts-14", Suit.HEARTS, 14),
+        )
+        assertEquals(8, botBid(strongest, null).amount)
+        val atNine = botBid(strongest, 9)
+        assertEquals(BidActionType.BID, atNine.action)
+        assertEquals(10, atNine.amount)
+        assertEquals(BidActionType.PASS, botBid(strongest, 10).action)
+        assertEquals(BidActionType.PASS, botBid(strongest, 12).action)
     }
 }

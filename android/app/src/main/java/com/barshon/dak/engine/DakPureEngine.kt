@@ -65,7 +65,7 @@ object DakPureEngine {
             PureGamePhase.BIDDING -> {
                 if (state.biddingTurnSeat != seat) return emptyList()
                 val isDealerForcedSeven = isDealerForcedSeven(state, seat)
-                val minBid = if (state.highestBid == null) 7 else (state.highestBid + 1)
+                val minBid = minAllowedBid(state.highestBid)
                 val bidActions = if (minBid <= 13) {
                     (minBid..13).map { amt -> EngineAction.PlaceBid(seat = seat, bidAmount = amt) }
                 } else {
@@ -102,6 +102,15 @@ object DakPureEngine {
             PureGamePhase.TRICK_COMPLETE -> listOf(EngineAction.CollectTrick)
         }
     }
+
+    /**
+     * Dynamic minimum legal bid (TASK 2a): 7 while nobody has bid; after
+     * a bid B (7..13) the next bidder may ONLY Pass or bid >= B + 1.
+     * Enforced by [reducePlaceBid] / [getLegalMoves] and mirrored by
+     * the YOUR BID panel, which disables every chip <= the current bid.
+     */
+    fun minAllowedBid(highestBid: Int?): Int =
+        if (highestBid == null) 7 else highestBid + 1
 
     /**
      * True iff `seat` is currently on turn during `BIDDING` as the 4th bidder (Dealer)
@@ -248,15 +257,16 @@ object DakPureEngine {
         if (action.dealerSeat !in 0..3) {
             return EngineResult.Rejected("Invalid dealerSeat: ${action.dealerSeat}")
         }
-        val fullDeck = DeckEngine.createDeterministicUnbiasedDeck(action.seed)
-        val dealOrder = PureGameState.dealOrderFromDealer(action.dealerSeat)
-        val wave1Hands = LinkedHashMap<Int, List<Card>>(4)
-        var cursor = 0
-        for (seat in dealOrder) {
-            wave1Hands[seat] = fullDeck.subList(cursor, cursor + 5).toList()
-            cursor += 5
-        }
-        val remaining32 = fullDeck.subList(cursor, 52).toList()
+        // TASK 2c Stage 1 — fair first-five deal: every seat gets >= 1
+        // honor/point card and nobody gets 3+ Aces in the first 5 (up to
+        // 30 deterministic reshuffles derived from the round seed, so
+        // replays reconstruct the exact same hands).
+        val fairFirstFive = DeckEngine.dealFairFirstFiveHands(
+            seed = action.seed,
+            dealerSeat = action.dealerSeat,
+        )
+        val wave1Hands = fairFirstFive.wave1Hands
+        val remaining32 = fairFirstFive.remaining32
         val firstBidder = PureGameState.nextCounterClockwiseSeat(action.dealerSeat)
 
         val baseScores = action.initialTeamScores
@@ -329,7 +339,7 @@ object DakPureEngine {
         if (state.biddingTurnSeat != expectedSeat || action.seat != expectedSeat) {
             return EngineResult.Rejected("Out of turn bid by seat ${action.seat}; expected $expectedSeat")
         }
-        val currentMinBid = if (state.highestBid == null) 7 else (state.highestBid + 1)
+        val currentMinBid = minAllowedBid(state.highestBid)
         if (action.bidAmount !in currentMinBid..13) {
             return EngineResult.Rejected("Bid amount ${action.bidAmount} must be in $currentMinBid..13")
         }

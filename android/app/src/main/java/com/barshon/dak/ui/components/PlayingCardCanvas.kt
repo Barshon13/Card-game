@@ -145,6 +145,8 @@ fun PlayingCardCanvas(
     blueLocked: Boolean = false,
     highlightGold: Boolean = false,
     dimmed: Boolean = false,
+    /** A legal, tappable card: crisp gold hairline border (TASK 1c). */
+    playable: Boolean = false,
     compact: Boolean = false,
     width: Dp = 54.dp,
     height: Dp = 76.dp,
@@ -179,16 +181,16 @@ fun PlayingCardCanvas(
             CardBackCanvas(blueLocked = blueLocked, highlightGold = highlightGold)
         } else {
             val resolvedCard = card!!
+            // TASK 1c: an unplayable card keeps its full ivory stock and
+            // full-strength rank/suit ink — it is dimmed ONLY by the subtle
+            // light-cool overlay below, never by a heavy grey wash, so the
+            // rank and suit stay legible.
             val baseSuitColor = if (resolvedCard.suit.isRed) DakColors.SuitRed else DakColors.SuitBlack
-            val suitColor = if (dimmed) {
-                if (resolvedCard.suit.isRed) Color(0xFF7D343A) else Color(0xFF2D3640)
-            } else {
-                baseSuitColor
-            }
-            val cardBgColor = if (dimmed) Color(0xFFB6C0C8) else DakColors.CardIvory
+            val suitColor = baseSuitColor
+            val cardBgColor = DakColors.CardIvory
             val borderColor = when {
                 highlightGold -> DakColors.GoldBright
-                dimmed -> Color(0xFF5D6A75)
+                playable -> DakColors.GoldWarm
                 else -> Color(0xFFB7A67F)
             }
             val showBottomRightIndex = width >= 38.dp
@@ -204,8 +206,9 @@ fun PlayingCardCanvas(
                 )
 
                 // Soft diagonal linen sheen (light falls from the top-left, like
-                // a real card under a lamp) instead of a perfect vertical gloss
-                if (!dimmed) {
+                // a real card under a lamp) instead of a perfect vertical gloss.
+                // Same sheen on dimmed cards — the overlay below does the dimming.
+                run {
                     drawRoundRect(
                         brush = Brush.linearGradient(
                             colors = listOf(
@@ -233,9 +236,9 @@ fun PlayingCardCanvas(
                     resolvedCard.rank == 14 -> {
                         val isAceSpades = resolvedCard.suit == Suit.SPADES
                         val ringColor = if (isAceSpades) {
-                            DakColors.GoldWarm.copy(alpha = if (dimmed) 0.36f else 0.78f)
+                            DakColors.GoldWarm.copy(alpha = 0.78f)
                         } else {
-                            suitColor.copy(alpha = if (dimmed) 0.14f else 0.24f)
+                            suitColor.copy(alpha = 0.24f)
                         }
                         drawCircle(
                             color = ringColor,
@@ -261,43 +264,48 @@ fun PlayingCardCanvas(
                         val frameH = size.height * 0.48f
                         val topLeft = Offset(center.x - frameW / 2f, center.y - frameH / 2f)
                         drawRoundRect(
-                            color = if (dimmed) Color(0xFFA7B1B9) else Color(0xFFF6F0DF),
+                            color = Color(0xFFF6F0DF),
                             topLeft = topLeft,
                             size = Size(frameW, frameH),
                             cornerRadius = CornerRadius(4f, 4f),
                         )
                         drawRoundRect(
-                            color = if (dimmed) Color(0xFF7D745C) else DakColors.GoldWarm,
+                            color = DakColors.GoldWarm,
                             topLeft = topLeft,
                             size = Size(frameW, frameH),
                             cornerRadius = CornerRadius(4f, 4f),
                             style = Stroke(width = size.width * 0.020f),
                         )
-                        val emblemGold = if (dimmed) Color(0xFF7D745C) else DakColors.GoldWarm
+                        val emblemGold = DakColors.GoldWarm
+                        // TASK 1c: emblems fill the frame (K 0.72 / Q 0.68 /
+                        // J 0.54 of frameW) and sit high enough that the
+                        // crown / shield / coronet clears the suit pip below
+                        // with room to spare — previously the Jack shield's
+                        // thick outer stroke grazed the pip.
                         when (resolvedCard.rank) {
                             13 -> drawKingCrownEmblem(
-                                center = Offset(center.x, center.y - frameH * 0.18f),
-                                width = frameW * 0.62f,
+                                center = Offset(center.x, center.y - frameH * 0.20f),
+                                width = frameW * 0.72f,
                                 gold = emblemGold,
                                 accent = suitColor,
                             )
                             12 -> drawQueenCoronetEmblem(
-                                center = Offset(center.x, center.y - frameH * 0.18f),
-                                width = frameW * 0.58f,
+                                center = Offset(center.x, center.y - frameH * 0.20f),
+                                width = frameW * 0.68f,
                                 gold = emblemGold,
                                 accent = suitColor,
                             )
                             else -> drawJackShieldEmblem(
-                                center = Offset(center.x, center.y - frameH * 0.17f),
-                                width = frameW * 0.46f,
+                                center = Offset(center.x, center.y - frameH * 0.19f),
+                                width = frameW * 0.54f,
                                 gold = emblemGold,
                                 accent = suitColor,
                             )
                         }
                         drawSuitPathInk(
                             suit = resolvedCard.suit,
-                            center = Offset(center.x, center.y + frameH * 0.21f),
-                            radius = size.width * 0.13f,
+                            center = Offset(center.x, center.y + frameH * 0.22f),
+                            radius = size.width * 0.12f,
                             color = suitColor,
                         )
                     }
@@ -342,11 +350,18 @@ fun PlayingCardCanvas(
                     }
                 }
 
-                // Crisp outer border
+                // Crisp outer border: selected card keeps its thick warm-gold
+                // border; a playable card gets a crisp gold hairline (1.2.dp).
                 drawRoundRect(
                     color = borderColor,
                     cornerRadius = CornerRadius(r, r),
-                    style = Stroke(width = if (highlightGold) size.width * 0.052f else size.width * 0.026f),
+                    style = Stroke(
+                        width = when {
+                            highlightGold -> size.width * 0.052f
+                            playable -> 1.2.dp.toPx()
+                            else -> size.width * 0.026f
+                        },
+                    ),
                 )
             }
 
@@ -377,12 +392,15 @@ fun PlayingCardCanvas(
                 )
             }
 
-            // Internal dark scrim on top of dimmed cards (keeps card 100% opaque to cards behind it)
+            // Subtle light-cool overlay on unplayable cards (TASK 1c): a
+            // 22%-alpha cool wash that keeps the rank/suit legible instead
+            // of a heavy dark-grey scrim. Keeps the card 100% opaque to
+            // cards behind it.
             if (dimmed) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val r = size.width * 0.12f
                     drawRoundRect(
-                        color = Color(0xFF07130E).copy(alpha = 0.24f),
+                        color = Color(0x38101820),
                         cornerRadius = CornerRadius(r, r),
                     )
                 }
@@ -665,10 +683,15 @@ internal fun DrawScope.drawKingCrownEmblem(
         close()
     }
     drawPath(path = path, color = gold)
-    drawRect(
+    // Base band: same width as the crown's bottom edge (±0.85·halfW) so its
+    // sides continue the crown silhouette instead of stepping in, tucked
+    // 0.04·h into the crown so no hairline seam shows, with softly rounded
+    // corners instead of a clipped-looking square box.
+    drawRoundRect(
         color = accent,
-        topLeft = Offset(center.x - halfW * 0.82f, center.y + h * 0.42f),
-        size = Size(width * 0.82f, h * 0.22f),
+        topLeft = Offset(center.x - halfW * 0.85f, center.y + h * 0.38f),
+        size = Size(width * 0.85f, h * 0.24f),
+        cornerRadius = CornerRadius(width * 0.03f, width * 0.03f),
     )
     drawCircle(color = gold, radius = width * 0.065f, center = Offset(center.x, center.y - h * 0.72f))
 }
@@ -702,7 +725,10 @@ private fun DrawScope.drawJackShieldEmblem(
     accent: Color,
 ) {
     val halfW = width / 2f
-    val halfH = width * 0.56f
+    // Slimmer shield (halfH 0.52·w) with a thinner outline stroke (0.08·w):
+    // the old 0.12·w stroke bled 0.06·w outside the shield on every side and
+    // grazed the suit pip below the frame.
+    val halfH = width * 0.52f
     val shield = Path().apply {
         moveTo(center.x - halfW, center.y - halfH)
         lineTo(center.x + halfW, center.y - halfH)
@@ -712,8 +738,8 @@ private fun DrawScope.drawJackShieldEmblem(
         close()
     }
     drawPath(path = shield, color = accent.copy(alpha = 0.18f))
-    drawPath(path = shield, color = gold, style = Stroke(width = width * 0.12f))
-    drawCircle(color = gold, radius = width * 0.14f, center = Offset(center.x, center.y - halfH * 0.16f))
+    drawPath(path = shield, color = gold, style = Stroke(width = width * 0.08f))
+    drawCircle(color = gold, radius = width * 0.13f, center = Offset(center.x, center.y - halfH * 0.16f))
 }
 
 private fun DrawScope.drawSuitPathInk(suit: Suit, center: Offset, radius: Float, color: Color) {

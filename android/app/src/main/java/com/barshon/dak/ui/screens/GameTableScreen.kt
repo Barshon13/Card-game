@@ -216,41 +216,53 @@ fun GameTableScreen(
             val isLargeScreen = maxWidth >= 840.dp && maxHeight >= 520.dp
             val isCompactWidth = maxWidth < 540.dp
             val isTallWindow = maxHeight > maxWidth
-            val tableTopPad = if (isCompactWidth || isTallWindow) 48.dp else 8.dp
+            // Oval table sits BELOW the 48.dp HUD row (TASK 1b): 52.dp top
+            // padding on every form factor (was 48.dp compact / 8.dp
+            // landscape, where the rail cut across the HUD buttons).
+            val tableTopPad = 52.dp
             val tableBottomPad = when {
                 isLargeScreen -> (maxHeight * 0.22f).coerceIn(96.dp, 128.dp)
                 isCompactWidth -> 122.dp
                 else -> (maxHeight * 0.23f).coerceIn(82.dp, 102.dp)
             }
-            val handStartPad = when {
-                isCompactWidth -> 12.dp
-                isLargeScreen -> (maxWidth * 0.14f).coerceIn(120.dp, 180.dp)
-                else -> (maxWidth * 0.165f).coerceIn(106.dp, 136.dp)
-            }
-            val handBottomPad = if (isCompactWidth) 48.dp else 4.dp
+            // TASK 1c: hand container spans from just right of the
+            // bottom-left avatar pill (116.dp) to 12.dp from the right edge;
+            // the fan is centred in that span and the overlap step shrinks
+            // dynamically (see BottomPlayerHand) so all 13 cards fit without
+            // touching the right edge. navigationBarsPadding + 14.dp bottom
+            // keeps the whole card — bottom white border + inverted
+            // bottom-right index — visible with zero clipping.
+            val handBottomPad = 14.dp
             val selectTrumpBottomPad = tableBottomPad + 10.dp
 
-        // Outer Top-Left `<` Back Button
-        HudCircleButton(
-            icon = Icons.Rounded.ChevronLeft,
-            contentDescription = "Home",
-            onClick = onBack,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(start = 12.dp, top = 10.dp)
-                .zIndex(40f),
-        )
-
-        // Single Unified Top-Right HUD Row (Zero overlap on every phone aspect ratio):
-        // [History Icon] [Scoreboard Pill] [Chat Icon (if multiplayer)] [Privacy Shield (if online)] [Info Icon] [Pause Icon (if offline)] [Settings Icon]
+        // Dedicated top HUD row (TASK 1b): ONE 48.dp row holding Back (<) on
+        // the left and History / Score Pill / Info / Pause / Settings on the
+        // right, so no HUD button ever overlaps or gets cut by the table
+        // rail. The oval table below starts at tableTopPad = 52.dp. The
+        // status-bar inset already comes from this container's
+        // safeDrawing padding — an extra statusBarsPadding() here would
+        // double it.
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 10.dp, end = 12.dp)
+                .fillMaxWidth()
+                .height(48.dp)
+                .padding(horizontal = 12.dp, vertical = 4.dp)
                 .zIndex(40f),
         ) {
+            HudCircleButton(
+                icon = Icons.Rounded.ChevronLeft,
+                contentDescription = "Home",
+                onClick = onBack,
+            )
+
+            // Single Unified Top-Right HUD Row (Zero overlap on every phone aspect ratio):
+            // [History Icon] [Scoreboard Pill] [Chat Icon (if multiplayer)] [Privacy Shield (if online)] [Info Icon] [Pause Icon (if offline)] [Settings Icon]
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
             // 1. Last-Trick History Icon
             val hasLastTrick = state.lastCompletedTrick != null
             val historyInteraction = remember { MutableInteractionSource() }
@@ -462,6 +474,7 @@ fun GameTableScreen(
                 contentDescription = "Settings",
                 onClick = onOpenSettings,
             )
+            }
         }
 
         // High-Visibility Floating Anti-Cheat Screenshot Alert Banner (4 seconds)
@@ -475,7 +488,7 @@ fun GameTableScreen(
             exit = fadeOut(tween(220)) + scaleOut(targetScale = 0.94f, animationSpec = tween(220)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 10.dp)
+                .padding(top = 52.dp)
                 .zIndex(70f),
         ) {
             renderedScreenshotAlert?.let { alert ->
@@ -904,7 +917,7 @@ fun GameTableScreen(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(start = handStartPad, end = 16.dp, bottom = handBottomPad + 12.dp)
+                .padding(start = 116.dp, end = 12.dp, bottom = handBottomPad)
                 .zIndex(34f),
         )
         }
@@ -2207,14 +2220,12 @@ private fun FannedHandCardItem(
         label = "card_x",
     )
 
-    // Spring vertical lift: first tap rises -12dp with snappy spring(0.7f, 450f) & golden glow
+    // Spring vertical lift: ONLY the touched/selected card rises, -12.dp
+    // with snappy spring(0.7f, 450f) & golden glow. Every other card —
+    // playable or not — shares the exact same fan baseline (archY), so an
+    // unplayable card is never shifted down and a playable one never lifted.
     val liftDp by animateDpAsState(
-        targetValue = when {
-            isSelected -> (-12).dp
-            isHumanTrickTurn && isLegal -> (archY - 6f).dp
-            isIllegalDimmed -> (archY + 6f).dp
-            else -> archY.dp
-        },
+        targetValue = if (isSelected) (-12).dp else archY.dp,
         animationSpec = spring(
             dampingRatio = 0.7f,
             stiffness = 450f,
@@ -2271,6 +2282,7 @@ private fun FannedHandCardItem(
             card = card,
             highlightGold = isSelected || isHumanHideTrumpTurn,
             dimmed = isIllegalDimmed,
+            playable = isPlayable,
             width = cardWidth,
             height = cardHeight,
             onClick = rememberedTap,

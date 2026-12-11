@@ -70,16 +70,39 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private val nearbyEndpointBySeat = mutableMapOf<SeatId, String>()
     private val remoteHumanSeats = mutableSetOf<SeatId>()
     private val disconnectGraceJobs = mutableMapOf<SeatId, Job>()
+    // Offline debounce for the "Reconnecting..." pill (see handleOnlineLobbySync
+    // and isPeerOfflineDebounced): Firebase presence is edge-triggered — every
+    // socket blip (radio handover, Wi-Fi power-save, brief reconnect) flips
+    // `players/<pid>/online` false→true within milliseconds, and the old code
+    // showed the pill on the FIRST `false` sample, so the host saw it flash
+    // again and again on a healthy connection. A peer only counts as offline
+    // after `false` has persisted for peerOfflineDebounceMs; a genuinely-gone
+    // peer still shows the pill (3s later) and the 45s grace/dismiss still
+    // runs from that moment.
+    private val peerOfflineDebounceMs = 3_000L
+    private val peerOfflineSinceElapsedMs = mutableMapOf<SeatId, Long>()
+    private val peerOfflineDebounceJobs = mutableMapOf<SeatId, Job>()
     private val avatarCache = ConcurrentHashMap<String, String>()
     private val playerIdBySeat = ConcurrentHashMap<SeatId, String>()
     private val lastBroadcastHandSigBySeat = ConcurrentHashMap<SeatId, String>()
 
     private var deckQueue: MutableList<Card> = mutableListOf()
     private var previousRoundHands: Map<SeatId, Set<String>> = emptyMap()
-    private var matchJob: Job? = null
+    /** Background match coroutines (TASK 1a): every one is tracked here so
+     * leaving for Home can cancel it immediately — a bot move, deal wave,
+     * trick sweep or auto-play must never keep running (or playing sounds)
+     * after the match is gone. Home is `phase == GamePhase.TITLE`; there is
+     * no Screen enum / isMatchActive flag in this codebase.
+     * - [dealJob]: deal waves 1-3 + trump-reveal card animation (never
+     *   overlaps a deal, so they share this field).
+     * - [trickResolutionJob]: 900ms + 380ms trick sweep / collect.
+     * - [botTurnJob]: bot thinking + move (was `aiJob`).
+     * - [autoPlayJob]: turn-timeout auto-play (was `turnTimeoutJob`). */
+    private var dealJob: Job? = null
+    private var trickResolutionJob: Job? = null
+    private var botTurnJob: Job? = null
+    private var autoPlayJob: Job? = null
     private var clientAnimJob: Job? = null
-    private var aiJob: Job? = null
-    private var turnTimeoutJob: Job? = null
     private var countdownTickJob: Job? = null
     private var nextRoundCountdownJob: Job? = null
     private var screenshotAlertJob: Job? = null
@@ -581,9 +604,22 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun updatePeerPing(seat: SeatId, rttMs: Int) {
         val clamped = rttMs.coerceIn(1, 2500)
         _uiState.update { curr ->
-            if (curr.peerPingMs[seat] == clamped) curr
-            else curr.copy(peerPingMs = curr.peerPingMs + (seat to clamped))
+            // Exponential moving average: host and guest estimate server time
+            // independently, so a single sample can be off by hundreds of ms
+            // and flip the signal dot red for one packet. Genuine sustained
+            // lag still pushes the average over the 800ms red line within a
+            // few samples.
+            val smoothed = smoothPingMs(curr.peerPingMs[seat], clamped)
+            if (curr.peerPingMs[seat] == smoothed) curr
+            else curr.copy(peerPingMs = curr.peerPingMs + (seat to smoothed))
         }
+    }
+
+    /** EMA (α = 1/4) over ping samples; the first sample is taken as-is. */
+    private fun smoothPingMs(previousMs: Int?, sampleMs: Int): Int {
+        val clamped = sampleMs.coerceIn(1, 2500)
+        if (previousMs == null) return clamped
+        return ((previousMs * 3 + clamped) / 4).coerceIn(1, 2500)
     }
 
     fun onLocalScreenshotAttemptDetected() {
@@ -1641,6 +1677,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         hostWatchdogJob = null
         disconnectGraceJobs.values.forEach { it.cancel() }
         disconnectGraceJobs.clear()
+        peerOfflineDebounceJobs.values.forEach { it.cancel() }
+        peerOfflineDebounceJobs.clear()
+        peerOfflineSinceElapsedMs.clear()
         pendingAckTimeoutJob?.cancel()
         ignoredQuickChatIds.clear()
         onlineRoomManager.disconnect()
@@ -1709,6 +1748,51 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Debounced offline edge for one remote peer. Returns true only when the peer
+     * should be treated as OFFLINE right now. A first `false` presence sample
+     * only starts the clock; the peer stays "online" until `false` has persisted
+     * for [peerOfflineDebounceMs]. A one-shot re-check job guarantees a
+     * genuinely-gone peer is still declared offline even when no further
+     * Firebase event arrives (a real disconnect sends exactly one `false`
+     * event and then goes quiet).
+     */
+    private fun isPeerOfflineDebounced(seat: SeatId, rawOnline: Boolean): Boolean {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (rawOnline) {
+            peerOfflineSinceElapsedMs.remove(seat)
+            peerOfflineDebounceJobs.remove(seat)?.cancel()
+            return false
+        }
+        val since = peerOfflineSinceElapsedMs.getOrPut(seat) { nowElapsed }
+        if ((nowElapsed - since) >= peerOfflineDebounceMs) {
+            peerOfflineDebounceJobs.remove(seat)?.cancel()
+            return true
+        }
+        if (peerOfflineDebounceJobs[seat]?.isActive != true) {
+            peerOfflineDebounceJobs[seat] = viewModelScope.launch {
+                delay(peerOfflineDebounceMs)
+                recheckPeerOfflineAfterDebounce(seat)
+            }
+        }
+        return false
+    }
+
+    private fun recheckPeerOfflineAfterDebounce(seat: SeatId) {
+        val curr = _uiState.value
+        if (curr.phase == GamePhase.TITLE || curr.phase == GamePhase.MATCH_OVER) return
+        if (curr.matchMode != MatchMode.PRIVATE || !curr.privateRoom.isConnected) return
+        if (seat == curr.localSeat || seat in curr.privateRoom.botSeats) return
+        if (seat !in curr.remoteHumanSeats) return
+        // Still offline in the latest raw presence? (peerPresence refreshes on every lobby sync.)
+        if (curr.privateRoom.peerPresence[seat] != false) return
+        if (curr.privateRoom.isHost) {
+            schedulePeerDisconnectGrace(seat, curr.playerNames[seat] ?: "A player")
+        } else {
+            _uiState.update { c -> c.copy(peerOnlineStatus = c.peerOnlineStatus + (seat to false)) }
+        }
+    }
+
     private fun schedulePeerDisconnectGrace(seat: SeatId, peerName: String) {
         val stateNow = _uiState.value
         if (!isActiveMultiplayerHost() || stateNow.phase == GamePhase.TITLE || stateNow.phase == GamePhase.MATCH_OVER) return
@@ -1763,6 +1847,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             hostWatchdogJob = null
             disconnectGraceJobs.values.forEach { it.cancel() }
             disconnectGraceJobs.clear()
+            peerOfflineDebounceJobs.values.forEach { it.cancel() }
+            peerOfflineDebounceJobs.clear()
+            peerOfflineSinceElapsedMs.clear()
             pendingAckTimeoutJob?.cancel()
             onlineRoomManager.disconnect()
             nearbyBluetoothManager.stopAll()
@@ -2081,8 +2168,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
                             GamePhase.DEALING_WAVE_2, GamePhase.DEALING_WAVE_3 -> {
-                                matchJob?.cancel()
-                                matchJob = viewModelScope.launch {
+                                dealJob?.cancel()
+                                dealJob = viewModelScope.launch {
                                     val targetCounts = listOf(9, 13)
                                     val dealOrder = DakRulesAndAi.getOrderStartingRightOf(workingState.dealerSeat)
                                     for (targetCount in targetCounts) {
@@ -2102,6 +2189,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                             }
                                         }
                                     }
+                                    // Left for Home mid-deal: never flip a
+                                    // dead match back into TRICK_PLAY.
+                                    if (!isActive || !isOnGameTable()) return@launch
                                     val bidder = _uiState.value.highestBidder ?: _uiState.value.dealerSeat
                                     _uiState.update {
                                         it.copy(
@@ -2320,9 +2410,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             ?: currState.localSeat
         val amIHost = if (hostId.isNotBlank()) hostId == localPlayerId else currState.privateRoom.isHost
 
+        // Debounce the offline edge for every seat: the pill, the 45s grace and
+        // the host-migration watchdog must react to *sustained* offline
+        // presence, not to a single Firebase blip (see isPeerOfflineDebounced).
+        // privateRoom.peerPresence below keeps the RAW presence (room record);
+        // peerOnlineStatus — the UI source — gets the debounced values.
+        val effectivePresence = presence.mapValues { (seat, online) -> !isPeerOfflineDebounced(seat, online) }
+        // Drop debounce records for seats that left the room.
+        peerOfflineSinceElapsedMs.keys.retainAll(presence.keys)
+
         // Track host liveness for auto-migration watchdog
         if (!amIHost) {
-            val hostOnline = presence[hostSeat] ?: true
+            val hostOnline = effectivePresence[hostSeat] ?: true
             if (hostOnline) {
                 hostOfflineSinceElapsedMs = 0L
                 lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
@@ -2341,7 +2440,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             if (currState.phase != GamePhase.TITLE && currState.phase != GamePhase.MATCH_OVER) {
                 remoteHumanSeats.forEach { seat ->
-                    val online = presence[seat] ?: true
+                    val online = effectivePresence[seat] ?: true
                     if (online) {
                         if (cancelPeerDisconnectGrace(seat)) {
                             anyPeerReconnected = true
@@ -2366,7 +2465,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             val updatedDeadlines = curr.peerDisconnectDeadlinesMs.filterKeys { seat ->
-                presence[seat] == false
+                effectivePresence[seat] == false
             }
             val mergedAvatars = resolveCachedAvatars(
                 seatAvatars = avatars,
@@ -2382,7 +2481,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     TeamId.Y to teamY.ifBlank { "Team Y" },
                 ),
                 seatAvatarBase64 = mergedAvatars,
-                peerOnlineStatus = presence,
+                peerOnlineStatus = effectivePresence,
                 peerDisconnectDeadlinesMs = updatedDeadlines,
                 peerPingMs = updatedPings,
                 remoteHumanSeats = inferredRemoteHumans,
@@ -2655,7 +2754,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     clockOffsetMs = hostClockOffsetMs,
                 )
                 val nextPings = if (measuredHostPing != null && localSeat != hostSeat) {
-                    merged.peerPingMs + (hostSeat to measuredHostPing)
+                    merged.peerPingMs + (hostSeat to smoothPingMs(merged.peerPingMs[hostSeat], measuredHostPing))
                 } else {
                     merged.peerPingMs
                 }
@@ -4894,9 +4993,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (curr.matchMode != MatchMode.OFFLINE || curr.phase == GamePhase.TITLE || curr.phase == GamePhase.ROUND_SUMMARY) return
         val elapsed = if (curr.turnStartTimestamp > 0L) (System.currentTimeMillis() - curr.turnStartTimestamp).coerceAtLeast(0L) else 0L
         pausedTurnRemainingMs = (20_000L - elapsed).coerceIn(1_500L, 20_000L)
-        turnTimeoutJob?.cancel()
+        autoPlayJob?.cancel()
         countdownTickJob?.cancel()
-        aiJob?.cancel()
+        botTurnJob?.cancel()
         _uiState.update {
             it.copy(
                 isPaused = true,
@@ -5189,11 +5288,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     fun returnToHome() {
         sfx.haptic(10)
+        // Single funnel for EVERY Home exit (Pause-modal Home, Back
+        // confirmation dialog, Match Over Home button): stop the offline
+        // loop first so no bot move, deal, trick sweep or turn sound can
+        // fire after the match is gone, then clear transient round state.
         cancelActiveJobs()
+        sfx.stopAllSounds()
         hostWatchdogJob?.cancel()
         hostWatchdogJob = null
         pendingAckTimeoutJob?.cancel()
         optimisticRollbackState = null
+        offlineUndoSnapshot = null
+        deckQueue.clear()
         lastAppliedStateSeq = 0L
         lastAppliedMoveSeq = 0L
         hostMoveSeq.set(0L)
@@ -5210,6 +5316,20 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 localSeat = SeatId.SOUTH,
                 activeTurnSeat = null,
                 currentBidderSeat = null,
+                currentBidderIndex = 0,
+                bids = emptyMap(),
+                highestBid = null,
+                highestBidder = null,
+                hands = SeatId.entries.associateWith { emptyList() },
+                remainingDeckCount = 52,
+                trump = TrumpState(),
+                trickNumber = 0,
+                leadSuit = null,
+                trickResolution = null,
+                lastCompletedTrick = null,
+                roundTricksWon = mapOf(TeamId.X to 0, TeamId.Y to 0),
+                hasUsedOfflineRewardedUndo = false,
+                canOfferOfflineRewardedUndo = false,
                 turnTimer = null,
                 turnStartTimestamp = 0L,
                 turnDeadlineEpochMs = 0L,
@@ -5234,14 +5354,38 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun cancelActiveJobs() {
-        matchJob?.cancel()
+        dealJob?.cancel()
+        dealJob = null
+        trickResolutionJob?.cancel()
+        trickResolutionJob = null
+        botTurnJob?.cancel()
+        botTurnJob = null
+        autoPlayJob?.cancel()
+        autoPlayJob = null
         clientAnimJob?.cancel()
-        aiJob?.cancel()
-        turnTimeoutJob?.cancel()
+        clientAnimJob = null
         countdownTickJob?.cancel()
+        countdownTickJob = null
         nextRoundCountdownJob?.cancel()
+        nextRoundCountdownJob = null
         screenshotAlertJob?.cancel()
+        screenshotAlertJob = null
         pendingAckTimeoutJob?.cancel()
+        pendingAckTimeoutJob = null
+    }
+
+    /** True while the user is still on the game table (Home is phase TITLE). */
+    private fun isOnGameTable(): Boolean = _uiState.value.phase != GamePhase.TITLE
+
+    /**
+     * True while a bot/auto-play coroutine may keep running: on the table
+     * and not paused. Deal / trick-resolution / trump-reveal animations use
+     * [isOnGameTable] only — pausing mid-deal or mid-trick must not strand
+     * the match, because resume only re-arms the turn timer + AI.
+     */
+    private fun isMatchLoopAlive(): Boolean {
+        val snap = _uiState.value
+        return snap.phase != GamePhase.TITLE && !snap.isPaused
     }
 
     private fun startRound(
@@ -5385,8 +5529,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
 
         // Phase 1: Animate dealing 5 cards per player starting to the right of Dealer
-        matchJob = viewModelScope.launch {
+        dealJob = viewModelScope.launch {
+            if (!isActive || !isOnGameTable()) return@launch
             animatePreExtractedWave(wave1Map = wave1Map, dealOrder = biddingOrder, cardsPerPlayer = 5, stepMs = 45L)
+            if (!isActive || !isOnGameTable()) return@launch
             if (mode == MatchMode.PRIVATE && _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM && _uiState.value.privateRoom.isHost) {
                 prefsRepo.saveHostDeckBackupSync(DakSyncCodec.encodeDeckList(deckQueue))
             }
@@ -5432,8 +5578,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             delay((stepMs * 2.5f).toLong().coerceAtLeast(95L))
+            // Left for Home mid-deal: stop dealing into a dead match.
+            if (!isOnGameTable()) return
         }
         delay(220L)
+        if (!isOnGameTable()) return
         _uiState.update { it.copy(dealFlights = emptyList()) }
     }
 
@@ -5462,8 +5611,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             delay((stepMs * 2.5f).toLong().coerceAtLeast(95L))
+            // Left for Home mid-deal: stop dealing into a dead match.
+            if (!isOnGameTable()) return
         }
         delay(220L)
+        if (!isOnGameTable()) return
         _uiState.update { it.copy(dealFlights = emptyList()) }
     }
 
@@ -5563,7 +5715,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         sfx.playBidPop()
         if (seat == curr.localSeat) sfx.haptic(12)
-        turnTimeoutJob?.cancel()
+        autoPlayJob?.cancel()
         countdownTickJob?.cancel()
 
         // Emit compact < 60B EngineAction ("BID" / "PASS") BEFORE local UI timers/delays
@@ -5689,7 +5841,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         sfx.playTrumpHide()
         if (seat == curr.localSeat) sfx.haptic(16)
-        turnTimeoutJob?.cancel()
+        autoPlayJob?.cancel()
         countdownTickJob?.cancel()
 
         // Broadcast compact < 60B TRUMP packet BEFORE local animation delays
@@ -5733,15 +5885,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        matchJob?.cancel()
-        matchJob = viewModelScope.launch {
+        dealJob?.cancel()
+        dealJob = viewModelScope.launch {
+            if (!isActive || !isOnGameTable()) return@launch
             delay(320L)
+            if (!isActive || !isOnGameTable()) return@launch
             _uiState.update { it.copy(phase = GamePhase.DEALING_WAVE_2) }
             dealCardsWave(dealerSeat = _uiState.value.dealerSeat, cardsPerPlayer = 4, stepMs = 45L)
 
             delay(140L)
+            if (!isActive || !isOnGameTable()) return@launch
             _uiState.update { it.copy(phase = GamePhase.DEALING_WAVE_3) }
             dealCardsWave(dealerSeat = _uiState.value.dealerSeat, cardsPerPlayer = 4, stepMs = 45L)
+            if (!isActive || !isOnGameTable()) return@launch
             if (_uiState.value.matchMode == MatchMode.PRIVATE &&
                 _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM &&
                 _uiState.value.privateRoom.isHost
@@ -5830,9 +5986,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         sfx.playTrumpReveal()
         sfx.hapticTurnOrReveal()
-        turnTimeoutJob?.cancel()
+        autoPlayJob?.cancel()
         countdownTickJob?.cancel()
-        aiJob?.cancel()
+        botTurnJob?.cancel()
 
         val trickNo = curr.trickNumber.coerceAtLeast(1)
         _uiState.update { prev ->
@@ -5854,14 +6010,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        matchJob = viewModelScope.launch {
+        // Trump-reveal flip/glide animation — tracked on dealJob (it never
+        // overlaps a deal wave) so leaving for Home cancels it too.
+        dealJob = viewModelScope.launch {
+            if (!isActive || !isOnGameTable()) return@launch
             delay(620L)
+            if (!isActive || !isOnGameTable()) return@launch
             sfx.playCardDeal()
             _uiState.update { prev ->
                 prev.copy(trump = prev.trump.copy(revealStage = RevealStage.GLIDING_BACK))
             }
 
             delay(360L)
+            if (!isActive || !isOnGameTable()) return@launch
             _uiState.update { prev ->
                 val bidderHand = prev.hands[bidderSeat].orEmpty()
                 val alreadyReturned = bidderHand.any { it.id == hiddenCard.id }
@@ -5999,7 +6160,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         sfx.playCardTap()
         if (seat == curr.localSeat) sfx.haptic(12)
-        turnTimeoutJob?.cancel()
+        autoPlayJob?.cancel()
         countdownTickJob?.cancel()
 
         // Emit compact < 60B PLAY EngineAction BEFORE any 900ms / 380ms trick sweep delays
@@ -6079,13 +6240,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
             maybeTriggerBotReaction(winnerSeat)
 
-            matchJob = viewModelScope.launch {
+            trickResolutionJob = viewModelScope.launch {
+                if (!isActive || !isOnGameTable()) return@launch
                 delay(900L)
+                // Left for Home mid-sweep: never play the sweep sound or
+                // collect a trick for a dead match. (Paused is NOT a stop
+                // here — pausing mid-trick must not strand the match.)
+                if (!isActive || !isOnGameTable()) return@launch
                 sfx.playTrickSweep()
                 _uiState.update { prev ->
                     prev.copy(trickResolution = prev.trickResolution?.copy(sweeping = true))
                 }
                 delay(380L)
+                if (!isActive || !isOnGameTable()) return@launch
 
                 val snapshot = _uiState.value
                 val completed = LastCompletedTrick(
@@ -6440,9 +6607,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun activateTurnTimerAndAi(durationMs: Long = 20_000L) {
-        turnTimeoutJob?.cancel()
+        autoPlayJob?.cancel()
         countdownTickJob?.cancel()
-        aiJob?.cancel()
+        botTurnJob?.cancel()
 
         val curr = _uiState.value
         if (curr.isPaused) return
@@ -6472,21 +6639,23 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
 
         countdownTickJob = viewModelScope.launch {
+            if (!isActive || !isMatchLoopAlive()) return@launch
             val preWait = (durationMs - 5_000L).coerceAtLeast(0L)
             if (preWait > 0L) delay(preWait)
             val tickCount = ((durationMs - preWait) / 1_000L).toInt().coerceIn(1, 5)
             for (i in 0 until tickCount) {
                 val snap = _uiState.value
-                if (snap.isPaused || snap.activeTurnSeat != activeSeat || snap.turnTimer?.turnKey != key) break
+                if (!isMatchLoopAlive() || snap.activeTurnSeat != activeSeat || snap.turnTimer?.turnKey != key) break
                 sfx.playCountdownTick()
                 delay(1_000L)
             }
         }
 
-        turnTimeoutJob = viewModelScope.launch {
+        autoPlayJob = viewModelScope.launch {
+            if (!isActive || !isMatchLoopAlive()) return@launch
             delay(durationMs)
             val snap = _uiState.value
-            if (snap.isPaused || snap.activeTurnSeat != activeSeat) return@launch
+            if (!isActive || !isMatchLoopAlive() || snap.activeTurnSeat != activeSeat) return@launch
             val pureSnap = syncPureStateFromUiState(snap, deckQueue)
             _pureState.value = pureSnap
             val memSnap = roundCardMemory.snapshot()
@@ -6499,6 +6668,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     profile = profile,
                 )
             }
+            // Bot thought while the user left for Home / paused: drop the move.
+            if (!isActive || !isMatchLoopAlive()) return@launch
             if (action != null) {
                 dispatchChosenBotAction(activeSeat, action)
             } else {
@@ -6523,16 +6694,23 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
 
         if (isBotControlledSeat(activeSeat)) {
-            aiJob = viewModelScope.launch {
+            botTurnJob = viewModelScope.launch {
+                if (!isActive || !isMatchLoopAlive()) return@launch
                 val thinkMs = when (curr.phase) {
                     GamePhase.BIDDING -> Random.nextLong(580L, 920L)
-                    GamePhase.HIDE_TRUMP -> Random.nextLong(380L, 620L)
+                    // TASK 2a: a bot that wins the bidding picks its
+                    // strongest suit after a fixed 700ms beat, so the
+                    // human sees who won the contract before the trump
+                    // card disappears. (The human winner's trump
+                    // selector shows immediately — it is phase-driven
+                    // via isHumanHideTrumpTurn, with no delay.)
+                    GamePhase.HIDE_TRUMP -> 700L
                     GamePhase.TRICK_PLAY -> Random.nextLong(520L, 860L)
                     else -> 500L
                 }
                 delay(thinkMs)
                 val snap = _uiState.value
-                if (snap.isPaused || snap.activeTurnSeat != activeSeat) return@launch
+                if (!isActive || !isMatchLoopAlive() || snap.activeTurnSeat != activeSeat) return@launch
 
                 val pureSnap = if (
                     (_pureState.value.phase == PureGamePhase.BIDDING && snap.phase == GamePhase.BIDDING && _pureState.value.biddingTurnSeat == activeSeat.seatIndex) ||
@@ -6554,6 +6732,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         profile = profile,
                     )
                 }
+                // Bot thought while the user left for Home / paused: drop the move.
+                if (!isActive || !isMatchLoopAlive()) return@launch
                 dispatchChosenBotAction(activeSeat, chosenAction)
             }
         }

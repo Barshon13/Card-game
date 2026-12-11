@@ -12,6 +12,7 @@ import com.barshon.dak.engine.AudioTheme
 import com.barshon.dak.engine.BackgroundSong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -30,6 +31,13 @@ typealias SoundHapticsManager = DakSoundEngine
 class DakSoundEngine(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    /**
+     * Dedicated scope for short one-shot card/turn effects (taps, deals,
+     * trick sweeps, fanfares). Kept separate from [scope] (background
+     * music) so [stopAllSounds] can cancel pending effects without
+     * touching the music loop.
+     */
+    private val sfxScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile var soundEnabled: Boolean = true
     @Volatile var vibrationEnabled: Boolean = true
     @Volatile var audioTheme: AudioTheme = AudioTheme.CLASSIC_CASINO
@@ -86,6 +94,7 @@ class DakSoundEngine(private val context: Context) {
     }
 
     fun release() {
+        sfxScope.coroutineContext[Job]?.cancelChildren()
         synchronized(musicLock) {
             musicTrack?.let { track ->
                 runCatching { track.stop() }
@@ -301,9 +310,21 @@ class DakSoundEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Cancels any pending one-shot card/turn sound effects (e.g. a delayed
+     * second note of a theme preview, a queued fanfare, or a trick sweep
+     * still waiting out its delay) so nothing from a finished match keeps
+     * playing after returning Home. Background music is app-wide ambience
+     * managed via [updateMusicSettings]/[resumeMusic] and is intentionally
+     * left playing.
+     */
+    fun stopAllSounds() {
+        sfxScope.coroutineContext[Job]?.cancelChildren()
+    }
+
     fun playAudioThemePreview() {
         if (!soundEnabled) return
-        scope.launch {
+        sfxScope.launch {
             playCardDeal()
             delay(120L)
             playTrickWin()
@@ -628,7 +649,7 @@ class DakSoundEngine(private val context: Context) {
         volume: Float,
         addHarmonicFifth: Boolean = false,
     ) {
-        scope.launch {
+        sfxScope.launch {
             try {
                 val sampleRate = 22050
                 val totalMs = notes.sumOf { it.second } - stepOverlapMs * (notes.size - 1).coerceAtLeast(0)
@@ -671,7 +692,7 @@ class DakSoundEngine(private val context: Context) {
         durationMs: Int,
         generator: (sampleRate: Int, sampleCount: Int) -> ShortArray,
     ) {
-        scope.launch {
+        sfxScope.launch {
             try {
                 val sampleRate = 22050
                 val sampleCount = (sampleRate * durationMs) / 1000
@@ -705,8 +726,13 @@ class DakSoundEngine(private val context: Context) {
 
         track.write(pcm, 0, pcm.size)
         track.play()
-        delay(durationMs.toLong() + 50L)
-        runCatching { track.stop() }
-        track.release()
+        try {
+            delay(durationMs.toLong() + 50L)
+        } finally {
+            // A cancelled effect (see stopAllSounds) must still stop and
+            // release its track instead of leaking a playing AudioTrack.
+            runCatching { track.stop() }
+            track.release()
+        }
     }
 }

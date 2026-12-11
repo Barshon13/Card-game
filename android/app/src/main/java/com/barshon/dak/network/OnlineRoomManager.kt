@@ -97,6 +97,12 @@ class OnlineRoomManager(
     private var connectedListener: ValueEventListener? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Lobby-sync work (players extraction + cached dispatch) runs on ONE thread:
+    // Firebase delivers snapshots in order, but bgScope is Dispatchers.Default
+    // (multi-threaded), so a stale snapshot's coroutine could finish AFTER a
+    // fresh one and overwrite fresh presence with stale `online=false` — the
+    // host would see the "Reconnecting..." pill flap with zero socket drops.
+    private val lobbySyncScope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
 
     private var activeRoomRef: DatabaseReference? = null
     private var activePlayerPresenceRef: DatabaseReference? = null
@@ -1483,12 +1489,12 @@ class OnlineRoomManager(
                     .firstOrNull { it.value == newHostId }?.key ?: cachedHostSeat
                 cachedHostSeat = resolvedSeat
                 if (prevHost.isNotBlank() && prevHost != newHostId) {
-                    bgScope.launch {
+                    lobbySyncScope.launch {
                         onHostMigrated(newHostId, resolvedSeat)
                         dispatchCachedLobbySync()
                     }
                 } else {
-                    bgScope.launch { dispatchCachedLobbySync() }
+                    lobbySyncScope.launch { dispatchCachedLobbySync() }
                 }
             }
             override fun onCancelled(error: DatabaseError) {}
@@ -1503,7 +1509,7 @@ class OnlineRoomManager(
                 val sName = snapshot.getValue(String::class.java) ?: return
                 val parsed = runCatching { SeatId.valueOf(sName) }.getOrNull() ?: return
                 cachedHostSeat = parsed
-                bgScope.launch { dispatchCachedLobbySync() }
+                lobbySyncScope.launch { dispatchCachedLobbySync() }
             }
             override fun onCancelled(error: DatabaseError) {}
         }
@@ -1516,7 +1522,7 @@ class OnlineRoomManager(
         val mListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val mode = snapshot.getValue(String::class.java) ?: return
-                bgScope.launch {
+                lobbySyncScope.launch {
                     cachedFormat = if (mode == "4_HUMANS") PrivateFormat.FOUR_FRIENDS else PrivateFormat.TWO_FRIENDS_TWO_BOTS
                     dispatchCachedLobbySync()
                 }
@@ -1531,7 +1537,7 @@ class OnlineRoomManager(
         val txListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val name = snapshot.getValue(String::class.java) ?: return
-                bgScope.launch {
+                lobbySyncScope.launch {
                     cachedTeamXName = name
                     dispatchCachedLobbySync()
                 }
@@ -1546,7 +1552,7 @@ class OnlineRoomManager(
         val tyListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val name = snapshot.getValue(String::class.java) ?: return
-                bgScope.launch {
+                lobbySyncScope.launch {
                     cachedTeamYName = name
                     dispatchCachedLobbySync()
                 }
@@ -1560,7 +1566,7 @@ class OnlineRoomManager(
         playersRef = plRef
         val plListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                bgScope.launch {
+                lobbySyncScope.launch {
                     val extracted = extractPlayersAndPresence(snapshot)
                     cachedPlayers = extracted.players
                     cachedPresence = extracted.presence

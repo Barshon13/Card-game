@@ -399,19 +399,18 @@ object DakBotAi {
      * - Ace = 2.0, King = 1.5, Queen = 1.0, Jack = 0.5
      * - +0.75 for each card beyond 2 in that suit
      * - +1.0 for each off-suit Ace
-     * Fairness fix (v20): the old bands let ordinary good hands bid 11-13
-     * (e.g. score 7.0 with only 3 top honours bid 12). A 13-trick contract
-     * needs ~85% of the tricks, so 11+ now needs a genuinely near-certain
-     * hand, not just a high score. Base bid from score, capped at 10:
-     * - score < 4.5  -> PASS (0)
+     * Fairness fix (v20 / TASK 2b): the old bands let ordinary good hands
+     * bid 11-13 (e.g. score 7.0 with only 3 top honours bid 12). A 13-trick
+     * contract needs ~85% of the tricks, so bot bids are now HARD-CAPPED
+     * at 10 — a bot NEVER bids 11, 12 or 13, however strong its 5 cards
+     * look (the earlier near-certain-hand 11+ escalation is removed).
+     * - score < 4.5  -> PASS (0), unless the TASK 2b mandatory-7 floor
+     *   in [computeBidDecision] fires (>= 3 of a suit with A/K, or 2+
+     *   Aces/Kings overall)
      * - 4.5 .. 4.99  -> up to 7
      * - 5.0 .. 5.49  -> up to 8
      * - 5.5 .. 5.99  -> up to 9
      * - >= 6.0       -> up to 10
-     * Above 10 only with 4+ top honours (J/Q/K/A) in a 4+ card trump suit:
-     * - score >= 6.5  -> up to 11 (e.g. A-K-Q-J in a 4-card suit)
-     * - score >= 7.25 -> up to 12 (e.g. A-K-Q-J in a 5-card suit)
-     * - score >= 7.5 with an off-suit Ace -> up to 13 (near-perfect hand)
      */
     private fun evaluateSuitAsTrump(hand: List<Card>, candidateSuit: Suit): SuitEvaluation {
         val suitCards = hand.filter { it.suit == candidateSuit }
@@ -431,26 +430,15 @@ object DakBotAi {
         val extraLengthBonus = (suitCount - 2).coerceAtLeast(0) * 0.75
         val offSuitAcesBonus = hand.count { it.suit != candidateSuit && it.rank == 14 } * 1.0
         val totalScore = honorScore + extraLengthBonus + offSuitAcesBonus
-        val topHonours = suitCards.count { it.rank >= 11 }
-        val offSuitAceCount = hand.count { it.suit != candidateSuit && it.rank == 14 }
 
-        // Base bid from score, capped at 10 — a normal good hand never bids 11+.
-        val baseBid = when {
+        // Base bid from score, hard-capped at 10 — a bot never bids 11+.
+        val maxSafeBid = when {
             totalScore < 4.5 -> 0
             totalScore < 5.0 -> 7
             totalScore < 5.5 -> 8
             totalScore < 6.0 -> 9
             else -> 10
-        }
-        // 11+ only for a genuinely near-certain hand: 4+ top honours in a
-        // 4+ card trump suit (see doc comment above).
-        val maxSafeBid = when {
-            baseBid == 0 -> 0
-            totalScore >= 7.5 && topHonours >= 4 && suitCount >= 4 && offSuitAceCount >= 1 -> 13
-            totalScore >= 7.25 && topHonours >= 4 && suitCount >= 4 -> 12
-            totalScore >= 6.5 && topHonours >= 4 && suitCount >= 4 -> 11
-            else -> baseBid
-        }.coerceAtMost(13)
+        }.coerceAtMost(10)
 
         return SuitEvaluation(
             suit = candidateSuit,
@@ -487,12 +475,50 @@ object DakBotAi {
     }
 
     /**
-     * Disciplined 5-Card Bot Bid Evaluation (fairness fix, v20):
+     * TASK 2b — mandatory-bid floor: at minAllowedBid 7 the bot must not
+     * passively pass a playable hand. True when the bot holds >= 3 cards
+     * of one suit with an Ace or King, or 2+ Aces/Kings overall.
+     */
+    private fun mustBidSevenFloor(hand: List<Card>): Boolean {
+        if (hand.count { it.rank == 14 || it.rank == 13 } >= 2) return true
+        return Suit.entries.any { suit ->
+            val suitCards = hand.filter { it.suit == suit }
+            suitCards.size >= 3 && suitCards.any { it.rank == 14 || it.rank == 13 }
+        }
+    }
+
+    /**
+     * TASK 2b — exceptionally strong 5-card hand: the only hands allowed
+     * to outbid at minAllowedBid >= 8 (or raise a partner's bid):
+     * 4+ cards of the candidate trump suit with A and K + a side Ace, or
+     * 3+ honors (J/Q/K/A) in one suit + 2 side Aces.
+     */
+    private fun isExceptionallyStrong(hand: List<Card>, bestEval: SuitEvaluation): Boolean {
+        val suitCards = hand.filter { it.suit == bestEval.suit }
+        val sideAces = hand.count { it.suit != bestEval.suit && it.rank == 14 }
+        val fourWithAceKing = suitCards.size >= 4 &&
+            suitCards.any { it.rank == 14 } &&
+            suitCards.any { it.rank == 13 } &&
+            sideAces >= 1
+        val honorsPlusTwoAces = suitCards.count { it.rank >= 11 } >= 3 && sideAces >= 2
+        return fourWithAceKing || honorsPlusTwoAces
+    }
+
+    /** Very strong at min 7: safe bid 8+ or an exceptionally strong hand. */
+    private fun isVeryStrong(hand: List<Card>, bestEval: SuitEvaluation): Boolean =
+        bestEval.maxSafeBid >= 8 || isExceptionallyStrong(hand, bestEval)
+
+    /**
+     * Disciplined 5-Card Bot Bid Evaluation (fairness fix, v20 + TASK 2b):
      * - Evaluates all 4 suits using exact honor + length (>2) + off-suit Ace scoring
-     * - Maps best score to maxSafeBid (0=PASS, 7..10 normally; 11+ only for a
-     *   near-certain hand: 4+ top honours in a 4+ card trump suit)
-     * - Partner-held bid is only raised with maxSafeBid >= 12 — with the
-     *   stricter bands above, 12 now means a genuinely near-certain hand
+     * - Maps best score to maxSafeBid (0=PASS, 7..10; HARD-CAPPED at 10, never 11+)
+     * - At minAllowedBid 7 the mandatory-bid floor applies: >= 3 cards of
+     *   one suit with A/K (or 2+ Aces/Kings overall) MUST bid 7 — 8 when
+     *   very strong — instead of passing every round
+     * - At minAllowedBid >= 8 only an exceptionally strong hand outbids,
+     *   and only at exactly minAllowedBid (never jumping wildly)
+     * - Partner-held bid is only raised by an exceptionally strong hand
+     *   with maxSafeBid 10 — never raise our own partner blindly
      * - Increments strictly by +1 (`currentMinBid = (highestBid ?: 6) + 1`), never jumping wildly
      * - Mandatory Dealer Auto-7 when first 3 players all PASS
      */
@@ -508,22 +534,39 @@ object DakBotAi {
         if (hand.isEmpty()) return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
 
         val bestEval = pickBestCandidateTrumpEval(hand) ?: return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
-        val currentMinBid = if (highestBid == null) 7 else (highestBid + 1)
+        val currentMinBid = DakPureEngine.minAllowedBid(highestBid)
         if (currentMinBid !in 7..13) {
             return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }
 
         // Partner holds the current bid: do not raise our own partner blindly.
-        // Let partner play the contract unless this hand is exceptional.
+        // Let partner play the contract unless this hand is exceptional
+        // (maxSafeBid 10 + exceptionally strong — the old >= 12 gate can
+        // never fire now that bot bids are hard-capped at 10).
         val partnerSeat = mySeat?.nextRightSeat()?.nextRightSeat()
-        if (partnerSeat != null && highestBidderSeat == partnerSeat && bestEval.maxSafeBid < 12) {
+        if (partnerSeat != null && highestBidderSeat == partnerSeat &&
+            !(bestEval.maxSafeBid >= 10 && isExceptionallyStrong(hand, bestEval))
+        ) {
             return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }
 
-        return if (bestEval.maxSafeBid >= currentMinBid) {
-            DakRulesAndAi.AiBidDecision(BidActionType.BID, currentMinBid)
-        } else {
-            DakRulesAndAi.AiBidDecision(BidActionType.PASS)
+        return when {
+            currentMinBid == 7 -> {
+                // Mandatory-bid floor: a playable 5-card hand must bid 7
+                // (8 when very strong) instead of passing every round.
+                if (bestEval.maxSafeBid >= 7 || mustBidSevenFloor(hand)) {
+                    val amount = if (isVeryStrong(hand, bestEval)) 8 else 7
+                    DakRulesAndAi.AiBidDecision(BidActionType.BID, amount)
+                } else {
+                    DakRulesAndAi.AiBidDecision(BidActionType.PASS)
+                }
+            }
+            // minAllowedBid >= 8: only outbid with an exceptionally strong
+            // 5-card hand, and only up to the hard-capped safe bid (<= 10).
+            isExceptionallyStrong(hand, bestEval) && bestEval.maxSafeBid >= currentMinBid -> {
+                DakRulesAndAi.AiBidDecision(BidActionType.BID, currentMinBid)
+            }
+            else -> DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }
     }
 
