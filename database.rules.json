@@ -13,7 +13,7 @@
         },
         ".read": false,
         ".validate": "$code.matches(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/) && newData.hasChildren(['hostId', 'hostSeat', 'mode', 'status', 'protocolVersion', 'appVersionCode', 'teamXName', 'teamYName', 'createdAt', 'expiresAt', 'players', 'seats'])",
-        ".write": "auth != null && ((!newData.exists() && data.exists() && data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now) || (newData.exists() && newData.child('hostId').val() === auth.uid && newData.child('protocolVersion').val() === 2 && (!data.exists() || data.child('status').val() === 'DISMISSED' || (data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now))))",
+        ".write": "auth != null && ((!newData.exists() && data.exists() && ((data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now) || data.child('status').val() === 'DISMISSED')) || (newData.exists() && newData.child('hostId').val() === auth.uid && newData.child('protocolVersion').val() === 2 && (!data.exists() || data.child('status').val() === 'DISMISSED' || (data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now))))",
         "actionRejections": {
           "$uid": {
             "$push": {
@@ -32,7 +32,7 @@
               ".validate": "newData.hasChildren(['type', 'timestamp'])",
               ".write": "auth != null && $uid === auth.uid && (root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid)",
               "timestamp": {
-                ".validate": "newData.isNumber()"
+                ".validate": "newData.isNumber() && newData.val() >= now - 86400000 && newData.val() <= now + 300000"
               },
               "type": {
                 ".validate": "newData.val() === 'SCREENSHOT_ALERT'"
@@ -55,28 +55,34 @@
           ".write": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid)"
         },
         "escrow": {
-          ".read": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || ((root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid) && root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('online').val() === false))",
+          ".read": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || ((root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid) && (root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('online').val() === false || (root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('lastSeenAt').isNumber() && root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('lastSeenAt').val() < now - 45000))))",
           ".validate": "newData.isString() && newData.val().length <= 65536",
           ".write": "auth != null && root.child('rooms').child($code).child('hostId').val() === auth.uid"
         },
         "expiresAt": {
           ".read": "auth != null",
-          ".validate": "newData.isNumber() && newData.val() > 0"
+          ".validate": "newData.isNumber() && newData.val() > 0",
+          ".write": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || (root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid))"
         },
         "gameState": {
           ".read": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid)",
           ".validate": "newData.isString() && newData.val().length <= 32768",
           ".write": "auth != null && root.child('rooms').child($code).child('hostId').val() === auth.uid"
         },
+        "hostEpoch": {
+          ".read": "auth != null",
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1000000",
+          ".write": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || newData.parent().child('hostId').val() === auth.uid || ((root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid) && (root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('online').val() === false || (root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('lastSeenAt').isNumber() && root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('lastSeenAt').val() < now - 45000))))"
+        },
         "hostId": {
           ".read": "auth != null",
           ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 128",
-          ".write": "auth != null && newData.val() === auth.uid && (data.val() === auth.uid || ((root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid) && data.exists() && root.child('rooms').child($code).child('players').child(data.val()).child('online').val() === false))"
+          ".write": "auth != null && newData.val() === auth.uid && (data.val() === auth.uid || ((root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid) && data.exists() && (root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('online').val() === false || (root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('lastSeenAt').isNumber() && root.child('rooms').child($code).child('players').child(root.child('rooms').child($code).child('hostId').val()).child('lastSeenAt').val() < now - 45000))))"
         },
         "hostSeat": {
           ".read": "auth != null",
           ".validate": "newData.isString() && (newData.val() === 'SOUTH' || newData.val() === 'EAST' || newData.val() === 'NORTH' || newData.val() === 'WEST')",
-          ".write": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || newData.parent().child('hostId').val() === auth.uid)"
+          ".write": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || newData.parent().child('hostId').val() === auth.uid || (root.child('rooms').child($code).child('swapRequests').child(auth.uid).exists() && (root.child('rooms').child($code).child('swapRequests').child(auth.uid).child('fromPlayerId').val() === root.child('rooms').child($code).child('hostId').val() || auth.uid === root.child('rooms').child($code).child('hostId').val())))"
         },
         "lastAction": {
           "$uid": {
@@ -94,7 +100,7 @@
         },
         "moves": {
           "$seq": {
-            ".validate": "newData.isString() && newData.val().length <= 4096"
+            ".validate": "$seq.matches(/^[0-9]{10}$/) && newData.isString() && newData.val().length <= 4096"
           },
           ".read": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid)",
           ".write": "auth != null && root.child('rooms').child($code).child('hostId').val() === auth.uid"
@@ -105,7 +111,7 @@
               ".validate": false
             },
             ".validate": "newData.hasChildren(['name', 'seat', 'seatName', 'online', 'isBot']) && newData.child('isBot').isBoolean() && ($uid.beginsWith('bot_') === newData.child('isBot').val()) && newData.parent().parent().child('seats').child(newData.child('seatName').val()).val() === $uid",
-            ".write": "auth != null && ($uid === auth.uid || ($uid.beginsWith('bot_') && root.child('rooms').child($code).child('hostId').val() === auth.uid))",
+            ".write": "auth != null && ($uid === auth.uid || ($uid.beginsWith('bot_') && root.child('rooms').child($code).child('hostId').val() === auth.uid) || (!newData.exists() && root.child('rooms').child($code).child('status').val() === 'LOBBY' && data.child('online').val() === false && data.child('lastSeenAt').isNumber() && data.child('lastSeenAt').val() < now - 45000))",
             "appVersionCode": {
               ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100000",
               ".write": "auth != null && ($uid === auth.uid || ($uid.beginsWith('bot_') && root.child('rooms').child($code).child('hostId').val() === auth.uid))"
@@ -124,6 +130,10 @@
             "joinedAt": {
               ".validate": "newData.isNumber() && newData.val() >= 0",
               ".write": "auth != null && ($uid === auth.uid || ($uid.beginsWith('bot_') && root.child('rooms').child($code).child('hostId').val() === auth.uid))"
+            },
+            "lastSeenAt": {
+              ".validate": "newData.isNumber() && newData.val() >= 0",
+              ".write": "auth != null && ($uid === auth.uid || root.child('rooms').child($code).child('hostId').val() === auth.uid)"
             },
             "name": {
               ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 64",
@@ -170,7 +180,7 @@
               ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 200"
             },
             "ts": {
-              ".validate": "newData.isNumber()"
+              ".validate": "newData.isNumber() && newData.val() >= now - 86400000 && newData.val() <= now + 300000"
             }
           },
           ".read": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid)"
@@ -178,7 +188,7 @@
         "seats": {
           "$seat": {
             ".validate": "($seat === 'SOUTH' || $seat === 'EAST' || $seat === 'NORTH' || $seat === 'WEST') && newData.isString() && newData.val().length >= 1 && newData.val().length <= 128",
-            ".write": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || (!data.exists() && newData.val() === auth.uid && (root.child('rooms').child($code).child('status').val() === 'LOBBY' || root.child('rooms').child($code).child('players').child(auth.uid).exists())) || (data.val() === auth.uid && (!newData.exists() || newData.val() === auth.uid || newData.val().beginsWith('bot_') || root.child('rooms').child($code).child('swapRequests').child(auth.uid).child('fromPlayerId').val() === newData.val())) || (data.exists() && data.val().beginsWith('bot_') && newData.val() === auth.uid && root.child('rooms').child($code).child('status').val() === 'LOBBY') || (newData.val() === auth.uid && root.child('rooms').child($code).child('swapRequests').child(auth.uid).child('fromPlayerId').val() === data.val()))"
+            ".write": "auth != null && (root.child('rooms').child($code).child('hostId').val() === auth.uid || (!data.exists() && newData.val() === auth.uid && (root.child('rooms').child($code).child('status').val() === 'LOBBY' || root.child('rooms').child($code).child('players').child(auth.uid).exists())) || (data.val() === auth.uid && (!newData.exists() || newData.val() === auth.uid || newData.val().beginsWith('bot_') || root.child('rooms').child($code).child('swapRequests').child(auth.uid).child('fromPlayerId').val() === newData.val())) || (data.exists() && data.val().beginsWith('bot_') && newData.val() === auth.uid && root.child('rooms').child($code).child('status').val() === 'LOBBY') || (newData.val() === auth.uid && root.child('rooms').child($code).child('swapRequests').child(auth.uid).child('fromPlayerId').val() === data.val()) || (!newData.exists() && data.exists() && (!root.child('rooms').child($code).child('players').child(data.val()).exists() || (root.child('rooms').child($code).child('status').val() === 'LOBBY' && root.child('rooms').child($code).child('players').child(data.val()).child('online').val() === false && root.child('rooms').child($code).child('players').child(data.val()).child('lastSeenAt').isNumber() && root.child('rooms').child($code).child('players').child(data.val()).child('lastSeenAt').val() < now - 45000))))"
           },
           ".read": "auth != null"
         },
@@ -194,7 +204,7 @@
             },
             ".read": "auth != null && $targetUid === auth.uid",
             ".validate": "newData.hasChildren(['requestId', 'fromPlayerId', 'fromPlayerName', 'fromSeat', 'toSeat'])",
-            ".write": "auth != null && ((!newData.exists() && ($targetUid === auth.uid || root.child('rooms').child($code).child('hostId').val() === auth.uid)) || (newData.exists() && newData.child('fromPlayerId').val() === auth.uid && root.child('rooms').child($code).child('status').val() === 'LOBBY' && (root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid)))",
+            ".write": "auth != null && ((!newData.exists() && ($targetUid === auth.uid || root.child('rooms').child($code).child('hostId').val() === auth.uid || data.child('fromPlayerId').val() === auth.uid)) || (newData.exists() && newData.child('fromPlayerId').val() === auth.uid && root.child('rooms').child($code).child('status').val() === 'LOBBY' && (root.child('rooms').child($code).child('seats/SOUTH').val() === auth.uid || root.child('rooms').child($code).child('seats/EAST').val() === auth.uid || root.child('rooms').child($code).child('seats/NORTH').val() === auth.uid || root.child('rooms').child($code).child('seats/WEST').val() === auth.uid)))",
             "fromPlayerId": {
               ".validate": "newData.isString() && newData.val().length <= 128"
             },
