@@ -4,3 +4,34 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.10" apply false
     id("com.google.gms.google-services") version "4.4.2" apply false
 }
+
+// TEMP diagnostic: surface build failure cause as CI annotations
+// (Actions log download needs auth). Remove once CI is green.
+gradle.buildFinished {
+    val failure = this.failure
+    if (failure != null) {
+        var e: Throwable? = failure
+        while (e != null) {
+            println("::error::BUILDFAIL: ${e.javaClass.simpleName}: ${e.message?.take(500)}")
+            e = e.cause
+        }
+        val testResults = file("app/build/test-results/testDebugUnitTest")
+        testResults.listFiles()?.filter { it.extension == "xml" }?.forEach { xml ->
+            val text = xml.readText()
+            Regex("""<failure message="([^"]*)"""").findAll(text).forEach { m ->
+                println("::error::TESTFAIL ${xml.name}: ${m.groupValues[1].take(500)}")
+            }
+            Regex("""<error message="([^"]*)"""").findAll(text).forEach { m ->
+                println("::error::TESTERR ${xml.name}: ${m.groupValues[1].take(500)}")
+            }
+        }
+        file("app/build/reports").walkTopDown()
+            .filter { it.isFile && it.name.contains("lint") && it.extension == "xml" }
+            .forEach { lint ->
+                Regex("""<issue[^>]*severity="([^"]*)"[^>]*message="([^"]*)"""")
+                    .findAll(lint.readText()).take(20).forEach { m ->
+                        println("::error::LINT ${m.groupValues[1]}: ${m.groupValues[2].take(400)}")
+                    }
+            }
+    }
+}
