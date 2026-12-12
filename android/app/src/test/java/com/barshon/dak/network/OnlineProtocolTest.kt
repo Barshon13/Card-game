@@ -200,7 +200,9 @@ class OnlineProtocolTest {
         val deck = pool.toList()
         val state = DakUiState(
             phase = GamePhase.BIDDING,
-            roundNumber = 2,
+            // Round 1: a real round-2 escrow carries 1 roundHistory entry,
+            // and strict save validation rejects history/round mismatch.
+            roundNumber = 1,
             dealerSeat = SeatId.EAST,
             hands = hands,
             biddingOrder = listOf(SeatId.NORTH, SeatId.WEST, SeatId.SOUTH, SeatId.EAST),

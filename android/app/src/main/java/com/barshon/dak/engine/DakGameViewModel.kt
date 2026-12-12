@@ -571,6 +571,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             // v21 one-time default-theme migration (EMERALD -> LIQUID_GLASS).
             runCatching { prefsRepo.migrateDefaultThemeOnce() }
+            // Bound clock-manipulated unlock expiries/ad views in storage,
+            // so the read-side clamps cannot re-extend them forever.
+            runCatching { prefsRepo.clampPersistTimedUnlocks() }
             localPlayerId = prefsRepo.getOrCreatePlayerId()
             prefsRepo.prefsFlow
                 .catch { e -> Log.w("DakVM", "prefs flow failed, keeping defaults: ${e.message}") }
