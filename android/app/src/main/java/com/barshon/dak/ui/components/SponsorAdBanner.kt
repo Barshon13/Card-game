@@ -69,7 +69,7 @@ fun AdMobBannerBar(
     val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
     val remoteCfg by RemoteAdsManager.config.collectAsStateWithLifecycle()
     val configLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
-    if (!configLoaded || adUnitId.isBlank() || !remoteCfg.admobEnabled || !remoteCfg.bannerEnabled || !canRequestAds) {
+    if (!configLoaded || adUnitId.isBlank() || !remoteCfg.isBannerEnabled || !canRequestAds) {
         return
     }
 
@@ -189,7 +189,7 @@ fun SponsorAdBanner(
                 Text(
                     text = "AD",
                     color = DakColors.GoldSoft,
-                    fontSize = 8.5.sp,
+                    fontSize = 9.5.sp,
                     fontWeight = FontWeight.Black,
                     maxLines = 1,
                 )

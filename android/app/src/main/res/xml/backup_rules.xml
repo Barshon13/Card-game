@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pre-Android-12 equivalent of data_extraction_rules.xml (same decision). -->
+<full-backup-content>
+    <exclude domain="file" path="datastore/dak_prefs.preferences_pb" />
+    <exclude domain="file" path="custom_avatar.jpg" />
+    <exclude domain="file" path="custom_avatar.jpg.tmp" />
+    <exclude domain="file" path="dak_crash_report.txt" />
+    <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
+    <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
+</full-backup-content>

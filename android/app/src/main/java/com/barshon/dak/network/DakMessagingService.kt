@@ -21,6 +21,9 @@ import com.google.firebase.messaging.RemoteMessage
  * Firebase Cloud Messaging service (`DakMessagingService`) for broadcast update announcements:
  * - Automatically subscribes all devices to topic `"all_players"`.
  * - Displays update & announcement notifications and opens Google Play Store (`market://details?id=com.barshon.dak`) when tapped.
+ * - `clickUrl` is allowlisted to Dak's own destinations only
+ *   ([BluetoothProtocol.isAllowedClickUrl]); anything else falls back
+ *   to the Play Store listing, even if the Firebase project is abused.
  */
 class DakMessagingService : FirebaseMessagingService() {
 
@@ -31,6 +34,15 @@ class DakMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
+        // FCM can start the process without MainActivity: App Check is
+        // installed in DakApplication, and re-asserted here defensively.
+        runCatching {
+            if (FirebaseApp.getApps(applicationContext).isEmpty()) {
+                FirebaseApp.initializeApp(applicationContext)
+            }
+            com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+                .installAppCheckProviderFactory(AppCheckProvider.factory())
+        }
         val title = message.notification?.title
             ?: message.data["title"]
             ?: message.data["updateTitle"]
@@ -40,7 +52,7 @@ class DakMessagingService : FirebaseMessagingService() {
             ?: message.data["message"]
             ?: message.data["updateMessage"]
             ?: "Tap to update DAK on Google Play for the latest multiplayer and gameplay improvements."
-        val targetUrl = message.data["clickUrl"]?.takeIf { RemoteAdConfig.isSafeHttpUrl(it) }
+        val targetUrl = message.data["clickUrl"]?.takeIf { BluetoothProtocol.isAllowedClickUrl(it) }
 
         showUpdateNotification(
             context = applicationContext,
@@ -91,7 +103,7 @@ class DakMessagingService : FirebaseMessagingService() {
                     extras.getBoolean("dak_open_play_store", false)
             if (!isFcmNotificationTap) return false
 
-            val customUrl = extras.getString("clickUrl")?.takeIf { RemoteAdConfig.isSafeHttpUrl(it) }
+            val customUrl = extras.getString("clickUrl")?.takeIf { BluetoothProtocol.isAllowedClickUrl(it) }
             intent.removeExtra("google.message_id")
             intent.removeExtra("gcm.notification.body")
             intent.removeExtra("dak_open_play_store")
@@ -100,7 +112,7 @@ class DakMessagingService : FirebaseMessagingService() {
         }
 
         fun buildPlayStoreIntent(context: Context, customUrl: String? = null): Intent {
-            if (!customUrl.isNullOrBlank() && RemoteAdConfig.isSafeHttpUrl(customUrl)) {
+            if (!customUrl.isNullOrBlank() && BluetoothProtocol.isAllowedClickUrl(customUrl)) {
                 return Intent(Intent.ACTION_VIEW, Uri.parse(customUrl.trim())).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }

@@ -9,7 +9,7 @@ This document contains a complete, verified Google Play Console submission kit f
 * **App Name:** DAK: 2v2 Card Game (29 characters — within the 30-character limit)
 * **Package Name (`applicationId`):** `com.barshon.dak`
 * **Version Code:** `25` (current in repo; `26` is planned for the next Play upload — bump before uploading and update this line)
-* **Version Name:** `1.1.6`
+* **Version Name:** `1.1.7`
 * **App Type:** Game
 * **Category:** Card
 * **Google Play Tags (Up to 5):**
@@ -50,7 +50,7 @@ Download DAK today and master the ultimate 2v2 card game!
 
 ### Release Notes (Closed Testing / Production)
 `<en-US>`
-- DAK 2v2 Card Game (v1.1.6, Code 27).
+- DAK 2v2 Card Game (v1.1.7, Code 28).
 - Features Offline Solo vs AI, Online 4-Player Rooms, Offline Bluetooth Nearby multiplayer, stronger bot AI, Fair-Deal validator, and polished Jetpack Compose UI.
 `</en-US>`
 *(Draft — confirm wording/version at upload time.)*
@@ -128,7 +128,7 @@ The repository includes all required Google Play graphic assets in the `store-as
 
 ### B. Pre-Launch Verification Checklist
 - [x] App namespace and applicationId set to `com.barshon.dak`.
-- [ ] `versionCode` is `27` (`versionName = "1.1.6"`) in repo for the next Play upload.
+- [ ] `versionCode` is `28` (`versionName = "1.1.7"`) in repo for the next Play upload.
 - [x] `remote-ads.json` verified with `"admobEnabled": false` to prevent serving test/live ads during Play Console review.
 - [x] Android Manifest configured with `android:appCategory="game"` and `android:isGame="true"`.
 - [x] Privacy Policy updated in repo (`PRIVACY_POLICY.md`, effective December 11, 2026).

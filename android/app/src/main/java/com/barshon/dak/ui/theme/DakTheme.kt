@@ -128,43 +128,54 @@ data class ThemePanelColors(
     val ink: Color,
     val muted: Color,
     val accent: Color,
+    /** Text-safe "completed / positive" colour on [fill] (Daily card etc.). */
+    val positive: Color = DakColors.PositiveGreen,
 )
 
 fun tableThemePanelColors(theme: TableTheme): ThemePanelColors = when (theme) {
+    // Contrast (Batch 4): accent/muted are TEXT colours here, so they are
+    // picked against the panel composited over the brightest felt stop.
+    // Liquid Glass fill white@12% over #17603F ~= #337356: pale-gold accent
+    // #FFE9A8 is 4.69:1 and white@88% muted is 4.78:1 (was ~2.9:1 / ~3.5:1).
     TableTheme.LIQUID_GLASS -> ThemePanelColors(
-        fill = Color.White.copy(alpha = 0.16f),
-        border = Color.White.copy(alpha = 0.38f),
+        fill = Color.White.copy(alpha = 0.12f),
+        border = Color.White.copy(alpha = 0.42f),
         ink = Color.White,
-        muted = Color.White.copy(alpha = 0.72f),
-        accent = DakColors.GoldBright,
+        muted = Color.White.copy(alpha = 0.88f),
+        accent = Color(0xFFFFE9A8),
+        positive = Color(0xFFBBF7D0),
     )
     TableTheme.CASINO_ROYALE -> ThemePanelColors(
         fill = Color.Black.copy(alpha = 0.62f),
         border = Color(0xFFC9A227).copy(alpha = 0.55f),
         ink = Color(0xFFF5EEDD),
-        muted = Color(0xFFF5EEDD).copy(alpha = 0.62f),
+        muted = Color(0xFFF5EEDD).copy(alpha = 0.78f),
         accent = Color(0xFFC9A227),
     )
     TableTheme.MINIMAL_LIGHT -> ThemePanelColors(
         fill = Color.White,
         border = Color(0xFFE2DCCB),
         ink = Color(0xFF1C1E24),
-        muted = Color(0xFF6E7468),
-        accent = Color(0xFF1C6E48),
+        muted = Color(0xFF565E50),
+        accent = Color(0xFF14532D),
+        positive = Color(0xFF166534),
     )
     TableTheme.NEON_NIGHT -> ThemePanelColors(
         fill = Color(0xFF0A1030).copy(alpha = 0.66f),
         border = Color(0xFF22D3EE).copy(alpha = 0.50f),
         ink = Color(0xFFEAF7FF),
-        muted = Color(0xFFEAF7FF).copy(alpha = 0.62f),
+        muted = Color(0xFFEAF7FF).copy(alpha = 0.78f),
         accent = Color(0xFF22D3EE),
     )
+    // Heritage accent is deep brass #8A5A12 (5.06:1 on the ivory panel);
+    // the bright #D9A441 stays only as decorative trim/border (1.93:1 as text).
     TableTheme.HERITAGE -> ThemePanelColors(
         fill = Color(0xFFFAF5E9).copy(alpha = 0.95f),
-        border = Color(0xFFD9A441).copy(alpha = 0.65f),
+        border = Color(0xFF8A5A12).copy(alpha = 0.65f),
         ink = Color(0xFF2A1E0E),
-        muted = Color(0xFF6B5A38),
-        accent = Color(0xFFD9A441),
+        muted = Color(0xFF57462A),
+        accent = Color(0xFF8A5A12),
+        positive = Color(0xFF166534),
     )
     else -> ThemePanelColors(
         fill = DakColors.PanelDarkAlpha,
@@ -204,23 +215,23 @@ val DakTypography = Typography(
     bodyLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 13.sp,
+        fontSize = 14.sp,
     ),
     bodyMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
+        fontSize = 13.sp,
     ),
     labelLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
-        fontSize = 12.sp,
+        fontSize = 13.sp,
         fontFeatureSettings = "tnum",
     ),
     labelSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 10.sp,
+        fontSize = 11.sp,
         fontFeatureSettings = "tnum",
     ),
 )

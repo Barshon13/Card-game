@@ -193,4 +193,143 @@ class RemoteAdsManagerTest {
         assertEquals(25, cfg.latestVersionCode)
         assertTrue(cfg.minRequiredVersionCode <= BuildConfig.VERSION_CODE)
     }
+
+    @Test
+    fun `master enabled false turns every admob placement off`() {
+        val cfg = RemoteAdConfig(
+            enabled = false,
+            admobEnabled = true,
+            bannerEnabled = true,
+            showInterstitialAfterMatch = true,
+            rewardedThemeEnabled = true,
+            bannerAdUnitId = "ca-app-pub-1/2",
+            interstitialAdUnitId = "ca-app-pub-1/3",
+            rewardedAdUnitId = "ca-app-pub-1/4",
+        )
+        assertFalse(cfg.isAdMobEnabled)
+        assertFalse(cfg.isBannerEnabled)
+        assertFalse(cfg.isInterstitialEnabled)
+        assertFalse(cfg.isRewardedEnabled)
+        assertFalse(cfg.anyAdMobPlacementEnabled)
+    }
+
+    @Test
+    fun `blank unit id disables only that placement`() {
+        val cfg = RemoteAdConfig(
+            enabled = true,
+            admobEnabled = true,
+            bannerEnabled = true,
+            rewardedThemeEnabled = true,
+            bannerAdUnitId = "ca-app-pub-1/2",
+            rewardedAdUnitId = "",
+        )
+        assertTrue(cfg.isBannerEnabled)
+        assertFalse(cfg.isRewardedEnabled)
+        assertTrue(cfg.anyAdMobPlacementEnabled)
+    }
+
+    @Test
+    fun `remote config fallback cannot turn ads on over github kill switch`() {
+        val base = RemoteAdConfig() // GitHub ads-off / defaults
+        val candidate = RemoteAdConfig(
+            enabled = true,
+            admobEnabled = true,
+            bannerEnabled = true,
+            showInterstitialAfterMatch = true,
+            rewardedThemeEnabled = true,
+            bannerAdUnitId = "ca-app-pub-9/9",
+            interstitialAdUnitId = "ca-app-pub-9/8",
+            rewardedAdUnitId = "ca-app-pub-9/7",
+            minRequiredVersionCode = 26,
+            latestVersionCode = 27,
+        )
+        val merged = RemoteAdConfig.mergeRemoteConfigFallback(base, candidate)
+        assertFalse(merged.enabled)
+        assertFalse(merged.admobEnabled)
+        assertFalse(merged.anyAdMobPlacementEnabled)
+        assertEquals("", merged.bannerAdUnitId)
+        assertEquals("", merged.rewardedAdUnitId)
+        // Update-version fields may still come from Remote Config.
+        assertEquals(26, merged.minRequiredVersionCode)
+        assertEquals(27, merged.latestVersionCode)
+    }
+
+    @Test
+    fun `remote config fallback can turn ads further off`() {
+        val base = RemoteAdConfig(
+            enabled = true,
+            admobEnabled = true,
+            bannerEnabled = true,
+            bannerAdUnitId = "ca-app-pub-1/2",
+        )
+        val merged = RemoteAdConfig.mergeRemoteConfigFallback(
+            base,
+            RemoteAdConfig(enabled = true, admobEnabled = false),
+        )
+        assertFalse(merged.isAdMobEnabled)
+        assertFalse(merged.isBannerEnabled)
+        // Unit IDs still come from the GitHub-derived base.
+        assertEquals("ca-app-pub-1/2", merged.bannerAdUnitId)
+    }
+
+    @Test
+    fun `cache ttl expires stale ads on and force update`() {
+        val now = 1_700_000_000_000L
+        val cached = RemoteAdConfig(
+            enabled = true,
+            admobEnabled = true,
+            minRequiredVersionCode = 99,
+            latestVersionCode = 99,
+        )
+        val freshAt = now - RemoteAdConfig.CACHE_TTL_MS + 1
+        assertEquals(cached, RemoteAdConfig.effectiveCachedConfig(cached, freshAt, now))
+        val staleAt = now - RemoteAdConfig.CACHE_TTL_MS - 1
+        val expired = RemoteAdConfig.effectiveCachedConfig(cached, staleAt, now)
+        assertFalse(expired.admobEnabled)
+        assertEquals(BuildConfig.VERSION_CODE, expired.minRequiredVersionCode)
+    }
+
+    @Test
+    fun `legacy and future cache timestamps are expired`() {
+        val now = 1_700_000_000_000L
+        assertFalse(RemoteAdConfig.isCacheFresh(0L, now))
+        assertFalse(RemoteAdConfig.isCacheFresh(now + 24 * 60 * 60 * 1000L, now))
+        assertTrue(RemoteAdConfig.isCacheFresh(now - 60_000L, now))
+    }
+
+    @Test
+    fun `interstitial cooldown survives process death via monotonic delta`() {
+        val wall = 1_700_000_000_000L
+        // Shown 60s ago (same boot): 120s of the 180s cooldown remain,
+        // even if the wall clock was wound forward meanwhile.
+        val remaining = interstitialCooldownRemainingMs(
+            lastShownWallMs = wall,
+            lastShownElapsedMs = 500_000L,
+            nowWallMs = wall + 24 * 60 * 60 * 1000L,
+            nowElapsedMs = 560_000L,
+            cooldownSec = 180,
+        )
+        assertEquals(120_000L, remaining)
+    }
+
+    @Test
+    fun `interstitial cooldown wall fallback is clamped`() {
+        val wall = 1_700_000_000_000L
+        // Reboot (elapsed reset) + clock wound back: full cooldown, no more.
+        assertEquals(
+            180_000L,
+            interstitialCooldownRemainingMs(wall, 500_000L, wall - 86_400_000L, 10_000L, 180),
+        )
+        // Reboot + 60s wall elapsed: 120s remain.
+        assertEquals(
+            120_000L,
+            interstitialCooldownRemainingMs(wall, 500_000L, wall + 60_000L, 10_000L, 180),
+        )
+        // Never shown / cooldown over.
+        assertEquals(0L, interstitialCooldownRemainingMs(0L, 0L, wall, 10_000L, 180))
+        assertEquals(
+            0L,
+            interstitialCooldownRemainingMs(wall, 500_000L, wall + 999_000L, 900_000L, 180),
+        )
+    }
 }

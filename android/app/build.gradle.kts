@@ -16,8 +16,8 @@ android {
         applicationId = "com.barshon.dak"
         minSdk = 26
         targetSdk = 36
-        versionCode = 27
-        versionName = "1.1.6"
+        versionCode = 28
+        versionName = "1.1.7"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -93,7 +93,6 @@ dependencies {
     implementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
@@ -125,9 +124,8 @@ dependencies {
     // Google Nearby Connections for 1-Tap Offline Bluetooth / Nearby (P2P_STAR) multiplayer
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
 
-    // Google Mobile Ads SDK, Unity Mediation & Google UMP Consent SDK
+    // Google Mobile Ads SDK & Google UMP Consent SDK (Unity mediation removed v28: unused, audit P1-29)
     implementation("com.google.android.gms:play-services-ads:23.6.0")
-    implementation("com.google.ads.mediation:unity:4.12.5.0")
     implementation("com.google.android.ump:user-messaging-platform:3.1.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")

@@ -75,11 +75,13 @@ object UpdateManager {
     }
 
     internal fun syncFromRemoteAdConfig(adConfig: RemoteAdConfig) {
+        // Derived gates, so the master `enabled=false` switch is honored
+        // by every consumer of this config too.
         _config.value = UpdateConfig(
-            admobEnabled = adConfig.admobEnabled,
-            bannerEnabled = adConfig.bannerEnabled,
+            admobEnabled = adConfig.isAdMobEnabled,
+            bannerEnabled = adConfig.isBannerEnabled,
             interstitialCooldownSec = adConfig.interstitialCooldownSec,
-            rewardedThemeEnabled = adConfig.rewardedThemeEnabled,
+            rewardedThemeEnabled = adConfig.isRewardedEnabled,
             minRequiredVersionCode = adConfig.minRequiredVersionCode,
             latestVersionCode = adConfig.latestVersionCode,
             updateTitle = adConfig.updateTitle,
@@ -106,7 +108,7 @@ object UpdateManager {
         // fetchConfig already synced _config via syncFromRemoteAdConfig.
         if (context != null &&
             RemoteAdsManager.configLoaded.value &&
-            resolvedAdConfig.admobEnabled &&
+            resolvedAdConfig.anyAdMobPlacementEnabled &&
             ConsentManager.canRequestAds(context)
         ) {
             AdManager.initializeIfAllowed(context)
@@ -225,15 +227,23 @@ object UpdateManager {
                     rc.getString("update_message").trim()
                 }.ifBlank { seed.updateMessage }.take(240)
 
-                seed.copy(
-                    admobEnabled = admobEnabled,
-                    bannerEnabled = bannerEnabled,
-                    interstitialCooldownSec = cooldownSec,
-                    rewardedThemeEnabled = rewardedThemeEnabled,
-                    minRequiredVersionCode = minReq,
-                    latestVersionCode = latest,
-                    updateTitle = titleRaw,
-                    updateMessage = msgRaw,
+                // GitHub remote-ads.json is authoritative for ads: Remote
+                // Config can only turn ads further off, never on over the
+                // kill-switch, and unit IDs always come from the base.
+                // Only the (sanity-clamped) update-version fields above may
+                // be supplied by Remote Config. Caller never persists this.
+                RemoteAdConfig.mergeRemoteConfigFallback(
+                    base = base,
+                    candidate = seed.copy(
+                        admobEnabled = admobEnabled,
+                        bannerEnabled = bannerEnabled,
+                        interstitialCooldownSec = cooldownSec,
+                        rewardedThemeEnabled = rewardedThemeEnabled,
+                        minRequiredVersionCode = minReq,
+                        latestVersionCode = latest,
+                        updateTitle = titleRaw,
+                        updateMessage = msgRaw,
+                    ),
                 )
             }.getOrDefault(base)
         }

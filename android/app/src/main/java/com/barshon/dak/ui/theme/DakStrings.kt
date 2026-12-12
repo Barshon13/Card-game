@@ -110,7 +110,269 @@ data class DakStrings(
     val stepGotIt: String,
     val guideSteps: List<Pair<String, String>>,
     val quickChatTitle: String,
+    val yourBid: String,
+    val passLabel: String,
+    val forcedSeven: String,
+    val yourTurn: String,
+    val trumpLabel: String,
+    val showTrumpLabel: String,
+    val peekLabel: String,
+    val hideLabel: String,
+    val selectTrumpLabel: String,
+    val sendingMove: String,
+    val undoLabel: String,
+    val undoLockedLabel: String,
+    val lastTrickLabel: String,
+    val homeLabel: String,
+    val pauseLabel: String,
+    val quickChatLabel: String,
+    val scoreboardLabel: String,
+    val privacyActiveLabel: String,
+    val privacyActiveToast: String,
+    val moveUndoneToast: String,
+    val roundCol: String,
+    val bidCol: String,
+    val totalLabel: String,
+    val noRoundsYet: String,
+    val waitingForHost: String,
+    val teamXName: String,
+    val teamYName: String,
+    val welcomeDak: String,
+    val playerProfile: String,
+    val chooseNamePhoto: String,
+    val careerStats: String,
+    val avgTricksLabel: String,
+    val outOf13Tricks: String,
+    val favoritePartnerLabel: String,
+    val noHistory: String,
+    val noneYet: String,
+    val processingPhoto: String,
+    val customPhotoActive: String,
+    val profilePhoto: String,
+    val tapAvatarGallery: String,
+    val removePhoto: String,
+    val uploadPhoto: String,
+    val displayNameLabel: String,
+    val enterNameHint: String,
+    val nameCharsHint: String,
+    val reservedYouHint: String,
+    val requiredNameHint: String,
+    val enterTable: String,
+    val tableThemesPlain: String,
+    val themeHintAds: String,
+    val themeHintNoAds: String,
+    val defaultThemeLabel: String,
+    val freeThemeLabel: String,
+    val activePlain: String,
+    val previewingPlain: String,
+    val unlockedPlain: String,
+    val expiredPlain: String,
+    val selectedExpiredLabel: String,
+    val previewingTapAd: String,
+    val tapPreviewAd: String,
+    val tapPreviewLocked: String,
+    val watchAdUnlock: String,
+    val extendAdLabel: String,
+    val previewOnlyLocked: String,
+    val adClosedNoUnlock: String,
+    val adClosedNoExtension: String,
+    val adUnavailable: String,
+    val adConsentToast: String,
+    val adNotReadyToast: String,
+    val adLoadFailToast: String,
+    val playingLabel: String,
+    val watchAdPlain: String,
+    val lockedAdsUnavailable: String,
+    val extendHourChip: String,
+    val privacyPolicyLabel: String,
+    val privacyAdSettingsLabel: String,
+    val rulesTitle: String,
+    val victoryLabel: String,
+    val defeatLabel: String,
+    val vsLabel: String,
+    val rematchRequestedWait: String,
+    val tapRequestRematch: String,
+    val backToHomeFull: String,
+    val requestRematch: String,
+    val requestedLabel: String,
+    val updateAvailable: String,
+    val requiredUpdate: String,
+    val mandatoryUpdateMsg: String,
+    val newVersionMsg: String,
+    val laterLabel: String,
+    val updateAppLabel: String,
+    val faceDownCard: String,
+    val playableLabel: String,
+    val notPlayableLabel: String,
+    val selectedLabel: String,
+    val nicknameLabel: String,
+    val badgeLabel: String,
+    val takeYourSeat: String,
+    val currentBidLabel: (Int, String?) -> String,
+    val minBidLabel: (Int) -> String,
+    val bidChipLabel: (Int, Boolean) -> String,
+    val nextRoundIn: (Int) -> String,
+    val targetColon: (Int) -> String,
+    val lifetimePts: (Int) -> String,
+    val scorePts: (Int) -> String,
+    val matchesRounds: (Int, Int) -> String,
+    val wonOf: (Int, Int) -> String,
+    val matchCount: (Int) -> String,
+    val minutesLeftLabel: (Int) -> String,
+    val themeUnlockedToast: (String) -> String,
+    val songUnlockedToast: (String) -> String,
+    val songExtendedToast: (String) -> String,
+    val tapToPlayMinutes: (Int) -> String,
+    val teamWinsLabel: (String) -> String,
+    val roundsCount: (Int) -> String,
+    val playersReadyRematch: (Int) -> String,
+    val screenshotToast: (String) -> String,
+    val applyThemeMinutes: (Int) -> String,
+    val lastTrickNumber: (Int) -> String,
+    val reconnectingLabel: (Int?) -> String,
+    val bidAmountLabel: (Int) -> String,
+    val passPlain: String,
 ) {
+    /** Bengali digits when language is BN; Latin digits otherwise. */
+    fun num(value: Int): String = num(value.toString())
+    fun num(value: Long): String = num(value.toString())
+    fun num(text: String): String =
+        if (language == AppLanguage.BENGALI) bengaliDigits(text) else text
+
+    fun suitName(suit: com.barshon.dak.engine.Suit): String = when (language) {
+        AppLanguage.ENGLISH -> suit.displayName
+        AppLanguage.BENGALI -> when (suit) {
+            com.barshon.dak.engine.Suit.SPADES -> "ইস্কাবন"
+            com.barshon.dak.engine.Suit.HEARTS -> "হরতন"
+            com.barshon.dak.engine.Suit.CLUBS -> "চিড়িতন"
+            com.barshon.dak.engine.Suit.DIAMONDS -> "রুহিতন"
+        }
+    }
+
+    /** TalkBack label for a card, e.g. "Ace of Spades, playable, selected". */
+    fun cardDescription(
+        card: com.barshon.dak.engine.Card,
+        playable: Boolean? = null,
+        selected: Boolean = false,
+    ): String {
+        val rank = when (card.rank) {
+            14 -> if (language == AppLanguage.BENGALI) "টেক্কা" else "Ace"
+            13 -> if (language == AppLanguage.BENGALI) "সাহেব" else "King"
+            12 -> if (language == AppLanguage.BENGALI) "বিবি" else "Queen"
+            11 -> if (language == AppLanguage.BENGALI) "গোলাম" else "Jack"
+            else -> num(card.rank)
+        }
+        val base = if (language == AppLanguage.BENGALI) {
+            "$rank ${suitName(card.suit)}"
+        } else {
+            "$rank of ${suitName(card.suit)}"
+        }
+        return buildString {
+            append(base)
+            if (playable != null) append(", ").append(if (playable) playableLabel else notPlayableLabel)
+            if (selected) append(", ").append(selectedLabel)
+        }
+    }
+
+    fun themeAestheticNote(theme: TableTheme): String = when (language) {
+        AppLanguage.ENGLISH -> when (theme) {
+            TableTheme.LIQUID_GLASS -> "Frosted glass panels floating over deep emerald felt"
+            TableTheme.CASINO_ROYALE -> "Burgundy velvet and champagne gold in a near-black VIP lounge"
+            TableTheme.MINIMAL_LIGHT -> "Bright paper and pale sage — calm, clear, daytime friendly"
+            TableTheme.NEON_NIGHT -> "Deep navy felt with cyan and magenta neon glow"
+            TableTheme.HERITAGE -> "Deep green and maroon with brass alpana trim"
+            TableTheme.EMERALD -> "Signature emerald tournament felt with warm gold pinstripe"
+            TableTheme.ROYAL_BLUE -> "Deep sapphire casino felt with high-contrast gold stitching"
+            TableTheme.CLASSIC_MAROON -> "Velvet crimson club felt with classic mahogany & gold trim"
+            TableTheme.GOLDEN_VIP -> "Imperial amber-gold felt with luminous VIP gold accents"
+            TableTheme.ROYAL_CRIMSON_VELVET -> "Deep ruby-red velvet felt with a brushed 24K gold rail"
+            TableTheme.MIDNIGHT_SAPPHIRE_VIP -> "Rich royal navy felt with platinum-silver & gold rail"
+            TableTheme.OBSIDIAN_GOLD -> "Matte charcoal-black felt with a glowing champagne-gold rail"
+            TableTheme.IMPERIAL_AMETHYST -> "Deep royal purple felt with an elegant rose-gold rail"
+            TableTheme.EMERALD_GRANDMASTER -> "Vibrant tournament emerald with dark mahogany & brass rail"
+        }
+        AppLanguage.BENGALI -> when (theme) {
+            TableTheme.LIQUID_GLASS -> "গভীর এমেরাল্ড ফেল্টের ওপর ভাসমান ফ্রস্টেড গ্লাস প্যানেল"
+            TableTheme.CASINO_ROYALE -> "প্রায়-কালো ভিআইপি লাউঞ্জে বারগান্ডি ভেলভেট ও শ্যাম্পেন সোনা"
+            TableTheme.MINIMAL_LIGHT -> "উজ্জ্বল কাগজ ও হালকা সেজ — শান্ত, পরিষ্কার, দিনের আলোয় ভালো"
+            TableTheme.NEON_NIGHT -> "গভীর নেভি ফেল্টে সায়ান ও ম্যাজেন্টা নিয়ন আলো"
+            TableTheme.HERITAGE -> "গভীর সবুজ ও মেরুনে পিতলের আলপনা ধার"
+            TableTheme.EMERALD -> "উষ্ণ সোনালি ডোরাসহ চিরচেনা এমেরাল্ড টুর্নামেন্ট ফেল্ট"
+            TableTheme.ROYAL_BLUE -> "উচ্চ-কনট্রাস্ট সোনালি সেলাইসহ গভীর স্যাফায়ার ক্যাসিনো ফেল্ট"
+            TableTheme.CLASSIC_MAROON -> "ক্লাসিক মেহগনি ও সোনার ধারসহ ভেলভেট ক্রিমসন ক্লাব ফেল্ট"
+            TableTheme.GOLDEN_VIP -> "ঝলমলে ভিআইপি সোনার ছোঁয়াসহ রাজকীয় অ্যাম্বার-সোনা ফেল্ট"
+            TableTheme.ROYAL_CRIMSON_VELVET -> "ব্রাশড ২৪K সোনার রেলসহ গভীর রুবি-লাল ভেলভেট ফেল্ট"
+            TableTheme.MIDNIGHT_SAPPHIRE_VIP -> "প্ল্যাটিনাম-রুপা ও সোনার রেলসহ সমৃদ্ধ রাজকীয় নেভি ফেল্ট"
+            TableTheme.OBSIDIAN_GOLD -> "জ্বলজ্বলে শ্যাম্পেন-সোনার রেলসহ ম্যাট কাঠকয়লা-কালো ফেল্ট"
+            TableTheme.IMPERIAL_AMETHYST -> "মার্জিত রোজ-গোল্ড রেলসহ গভীর রাজকীয় বেগুনি ফেল্ট"
+            TableTheme.EMERALD_GRANDMASTER -> "গাঢ় মেহগনি ও পিতলের রেলসহ প্রাণবন্ত টুর্নামেন্ট এমেরাল্ড"
+        }
+    }
+
+    val rulesBody: String
+        get() = when (language) {
+            AppLanguage.ENGLISH ->
+                "• 52-card 2v2 partnership game (You + Partner vs Bot 1 + Bot 2).\n" +
+                    "• Deal 5 cards each -> Bidding starts from Dealer's right (7–13 or Pass; Auto-7 if first 3 pass).\n" +
+                    "• Highest bidder hides 1 card face-down as Hidden Trump -> Deal remaining 4 + 4 cards.\n" +
+                    "• Trick 1 starts from the highest bidder's right. Must follow lead suit if held.\n" +
+                    "• Void in lead suit while trump is hidden? Tap Show to flip the exact trump card and return it to the bidder.\n" +
+                    "• Bid-vs-5 Scoring: Calling team targets their Bid; opposing team targets 5 tricks."
+            AppLanguage.BENGALI ->
+                "• ৫২ তাসের ২ বনাম ২ পার্টনারশিপ খেলা (আপনি + পার্টনার বনাম বট ১ + বট ২)।\n" +
+                    "• সবাইকে ৫টি করে তাস -> ডিলারের ডান পাশ থেকে ডাক শুরু (৭–১৩ অথবা পাস; প্রথম ৩ জন পাস করলে অটো-৭)।\n" +
+                    "• সর্বোচ্চ ডাকদাতা ১টি তাস উল্টো করে গোপন তুরুপ রাখেন -> বাকি ৪ + ৪ তাস বাঁটা হয়।\n" +
+                    "• প্রথম হাত শুরু হয় সর্বোচ্চ ডাকদাতার ডান পাশ থেকে। চলমান রঙ হাতে থাকলে সেই রঙেই খেলতে হবে।\n" +
+                    "• তুরুপ লুকানো অবস্থায় চলমান রঙ না থাকলে? 'দেখান' ট্যাপ করে আসল তুরুপ তাসটি উল্টে ডাকদাতাকে ফেরত দিন।\n" +
+                    "• ডাক-বনাম-৫ স্কোরিং: ডাকদাতা দলের লক্ষ্য তাদের ডাক; প্রতিপক্ষ দলের লক্ষ্য ৫ হাত।"
+        }
+
+
+    /**
+     * Localizes known engine/network error toasts. Unknown messages (raw
+     * SDK errors) pass through unchanged rather than being hidden.
+     */
+    fun localizeErrorMessage(message: String): String {
+        if (language != AppLanguage.BENGALI) return message
+        val exact = mapOf(
+            "Disconnected from Nearby Host" to "নিয়ারবাই হোস্ট থেকে সংযোগ ছিন্ন হয়েছে",
+            "Bluetooth & Nearby permissions are required for Offline Nearby play." to
+                "অফলাইন নিয়ারবাই খেলতে ব্লুটুথ ও নিয়ারবাই অনুমতি লাগবে।",
+            "Host didn't respond — your move was not applied. Check connection and try again." to
+                "হোস্ট সাড়া দেয়নি — আপনার চাল প্রয়োগ হয়নি। সংযোগ দেখে আবার চেষ্টা করুন।",
+            "The saved match was damaged and could not be resumed." to
+                "সেভ করা ম্যাচটি নষ্ট হয়ে গেছে, চালু করা যায়নি।",
+            "The saved match was damaged and could not be resumed. Starting a new match." to
+                "সেভ করা ম্যাচটি নষ্ট হয়ে গেছে, চালু করা যায়নি। নতুন ম্যাচ শুরু হচ্ছে।",
+            "Connection lost — your move was not sent. Check internet and try again." to
+                "সংযোগ হারিয়েছে — চাল পাঠানো হয়নি। ইন্টারনেট দেখে আবার চেষ্টা করুন।",
+            "This device is not authorized to reclaim that seat" to
+                "এই ডিভাইসের ওই সিট ফিরে পাওয়ার অনুমতি নেই",
+            "Connection rejected or failed" to "সংযোগ প্রত্যাখ্যাত বা ব্যর্থ হয়েছে",
+            "Seat swap failed — the match has already started." to
+                "সিট বদল ব্যর্থ — ম্যাচ ইতিমধ্যে শুরু হয়ে গেছে।",
+            "Seat swap failed — the request is no longer valid." to
+                "সিট বদল ব্যর্থ — অনুরোধটি আর বৈধ নয়।",
+            "Enter a valid 6-character Room Code" to "সঠিক ৬-অক্ষরের রুম কোড দিন",
+            "Move was too large to send — please try again." to
+                "চালটি পাঠানোর জন্য বেশি বড় — আবার চেষ্টা করুন।",
+            "Online play is unavailable right now (Firebase could not start)." to
+                "অনলাইন খেলা এখন বন্ধ (Firebase শুরু হয়নি)।",
+        )
+        exact[message]?.let { return it }
+        return when {
+            message.startsWith("Could not save the match") ->
+                "এই ডিভাইসে ম্যাচ সেভ করা যায়নি।"
+            message.startsWith("Could not reach Room #") ->
+                "রুমে পৌঁছানো যায়নি। সংযোগ দেখে আবার চেষ্টা করুন।"
+            message.contains("has expired") -> "রুমটির মেয়াদ শেষ হয়ে গেছে"
+            message.contains("is no longer available") -> "রুমটি আর পাওয়া যাচ্ছে না"
+            message.startsWith("Timed out") ->
+                "সময় শেষ — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।"
+            else -> message
+        }
+    }
+
     fun tableThemeName(theme: TableTheme): String = when (language) {
         AppLanguage.ENGLISH -> theme.displayName
         AppLanguage.BENGALI -> when (theme) {
@@ -174,6 +436,13 @@ data class DakStrings(
             AudioTheme.MODERN_MINIMALIST -> "হালকা আধুনিক ক্লিক ও স্বচ্ছ কাঁচের সুর"
         }
     }
+}
+
+private val BENGALI_DIGITS = charArrayOf('০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯')
+
+/** Converts Latin digits in [text] to Bengali digits; other characters pass through. */
+fun bengaliDigits(text: String): String = buildString(text.length) {
+    for (ch in text) append(if (ch in '0'..'9') BENGALI_DIGITS[ch - '0'] else ch)
 }
 
 val EnglishDakStrings = DakStrings(
@@ -277,6 +546,128 @@ val EnglishDakStrings = DakStrings(
         "5. Team Scoring & Victory" to "If the calling team wins at least their bid (7–13), they score +bid points; otherwise they lose points. The defending team scores when holding the callers down and capturing 5+ tricks. First team to reach the match target (30 / 50 / 100) wins!",
     ),
     quickChatTitle = "Quick Chat",
+    yourBid = "YOUR BID",
+    passLabel = "PASS",
+    forcedSeven = "Forced: 7",
+    yourTurn = "YOUR TURN",
+    trumpLabel = "TRUMP",
+    showTrumpLabel = "Show",
+    peekLabel = "Peek",
+    hideLabel = "Hide",
+    selectTrumpLabel = "Select Trump",
+    sendingMove = "Sending move to host…",
+    undoLabel = "UNDO (AD)",
+    undoLockedLabel = "UNDO 🔒",
+    lastTrickLabel = "Last Trick",
+    homeLabel = "Home",
+    pauseLabel = "Pause",
+    quickChatLabel = "Quick Chat",
+    scoreboardLabel = "Scoreboard",
+    privacyActiveLabel = "Online Privacy Active",
+    privacyActiveToast = "Online Privacy Active: Screenshots blocked",
+    moveUndoneToast = "Move undone! Play another card.",
+    roundCol = "Rnd",
+    bidCol = "Bid",
+    totalLabel = "TOTAL",
+    noRoundsYet = "No rounds yet.",
+    waitingForHost = "Waiting for Host...",
+    teamXName = "Team X",
+    teamYName = "Team Y",
+    welcomeDak = "Welcome to DAK!",
+    playerProfile = "Player Profile",
+    chooseNamePhoto = "Choose name & photo",
+    careerStats = "Career Statistics",
+    avgTricksLabel = "Avg Tricks / Rnd",
+    outOf13Tricks = "Out of 13 Tricks",
+    favoritePartnerLabel = "FAVORITE TEAM PARTNER",
+    noHistory = "No history",
+    noneYet = "None yet",
+    processingPhoto = "Processing photo...",
+    customPhotoActive = "Custom Photo Active",
+    profilePhoto = "Profile Photo",
+    tapAvatarGallery = "Tap avatar to pick from Gallery",
+    removePhoto = "Remove Photo",
+    uploadPhoto = "Upload Profile Photo",
+    displayNameLabel = "Display Name",
+    enterNameHint = "Enter your name",
+    nameCharsHint = "Letters (incl. Bengali), numbers, spaces, _ or - only",
+    reservedYouHint = "\"You\" is reserved — pick another name",
+    requiredNameHint = "Required to enter the game",
+    enterTable = "Enter Table",
+    tableThemesPlain = "Table Themes",
+    themeHintAds = "Tap any theme to preview — premium themes unlock for 1 hour with one ad (max 2 ads per hour)",
+    themeHintNoAds = "Tap any theme to preview — ad unlock is currently unavailable",
+    defaultThemeLabel = "Default",
+    freeThemeLabel = "Free",
+    activePlain = "Active",
+    previewingPlain = "Previewing",
+    unlockedPlain = "Unlocked",
+    expiredPlain = "Expired",
+    selectedExpiredLabel = "Selected • Expired",
+    previewingTapAd = "Previewing • Tap again for Ad",
+    tapPreviewAd = "Tap to Preview • 🎬 1h",
+    tapPreviewLocked = "Tap to Preview • 🔒 Ads unavailable",
+    watchAdUnlock = "🎬 Watch Ad to Unlock (1h)",
+    extendAdLabel = "🎬 Extend +1h (Watch Ad)",
+    previewOnlyLocked = "Preview Only • 🔒 Ad Unlock Unavailable",
+    adClosedNoUnlock = "Ad closed before the reward — no unlock granted. Tap to try again.",
+    adClosedNoExtension = "Ad closed before the reward — no extension granted.",
+    adUnavailable = "Ad unlock is currently unavailable.",
+    adConsentToast = "Ads need your consent first — check Privacy & Ad Settings.",
+    adNotReadyToast = "Ad isn't ready yet — tap again in a moment.",
+    adLoadFailToast = "Ad couldn't load — check your connection and tap to retry.",
+    playingLabel = "Playing",
+    watchAdPlain = "🎬 Watch Ad",
+    lockedAdsUnavailable = "🔒 Locked • Ads unavailable",
+    extendHourChip = "🎬 +1h",
+    privacyPolicyLabel = "Privacy Policy",
+    privacyAdSettingsLabel = "Privacy & Ad Settings",
+    rulesTitle = "DAK — Rules",
+    victoryLabel = "VICTORY",
+    defeatLabel = "DEFEAT",
+    vsLabel = "VS",
+    rematchRequestedWait = "Rematch requested — waiting for Host to deal...",
+    tapRequestRematch = "Tap Request Rematch or wait for Host to start.",
+    backToHomeFull = "Back to Home",
+    requestRematch = "Request Rematch",
+    requestedLabel = "Requested ✓",
+    updateAvailable = "Update Available",
+    requiredUpdate = "Required Update Available",
+    mandatoryUpdateMsg = "Mandatory update required to play",
+    newVersionMsg = "New version on Google Play",
+    laterLabel = "Later",
+    updateAppLabel = "Update App",
+    faceDownCard = "Face-down card",
+    playableLabel = "playable",
+    notPlayableLabel = "not playable",
+    selectedLabel = "selected",
+    nicknameLabel = "Your table nickname",
+    badgeLabel = "Badge:",
+    takeYourSeat = "Take Your Seat",
+    currentBidLabel = { bid, name -> if (name.isNullOrBlank()) "Current: $bid" else "Current: $bid ($name)" },
+    minBidLabel = { "Min Bid: $it" },
+    bidChipLabel = { v, en -> if (en) "Bid $v" else "Bid $v, unavailable" },
+    nextRoundIn = { "Next round in ${it}s..." },
+    targetColon = { "TARGET: $it" },
+    lifetimePts = { "Lifetime: $it pts" },
+    scorePts = { "Score: $it" },
+    matchesRounds = { m, r -> "$m Matches • $r Rnds" },
+    wonOf = { w, m -> "$w / $m Won" },
+    matchCount = { if (it == 1) "1 match" else "$it matches" },
+    minutesLeftLabel = { "${it}m left" },
+    themeUnlockedToast = { "$it unlocked/extended by 1 hour!" },
+    songUnlockedToast = { "$it unlocked for 1 hour!" },
+    songExtendedToast = { "$it extended by 1 hour!" },
+    tapToPlayMinutes = { "Tap to Play • ${it}m left" },
+    teamWinsLabel = { "$it Wins!" },
+    roundsCount = { "$it Rounds" },
+    playersReadyRematch = { if (it == 1) "1 player ready for Rematch" else "$it players ready for Rematch" },
+    screenshotToast = { "🛡 $it tried to take a screenshot!" },
+    applyThemeMinutes = { "Apply Theme (${it}m left)" },
+    lastTrickNumber = { "Last Trick #$it" },
+    reconnectingLabel = { if (it != null) "Reconnecting (${it}s)..." else "Reconnecting..." },
+    bidAmountLabel = { "Bid $it" },
+    passPlain = "Pass",
 )
 
 val BengaliDakStrings = DakStrings(
@@ -313,8 +704,8 @@ val BengaliDakStrings = DakStrings(
     tableThemeLabel = "টেবিল থিম",
     vipUnlockTapPreview = "১ ঘণ্টার ভিআইপি • প্রিভিউ দেখুন",
     tapToSwitchFelt = "টেবিল থিম পরিবর্তন করুন",
-    vipActiveRemainingMinutes = { m -> "ভিআইপি চালু • $m মিনিট বাকি" },
-    adLimitRetryMinutes = { m -> "$m মিনিট পরে আবার চেষ্টা করুন" },
+    vipActiveRemainingMinutes = { m -> "ভিআইপি চালু • ${bengaliDigits(m.toString())} মিনিট বাকি" },
+    adLimitRetryMinutes = { m -> "${bengaliDigits(m.toString())} মিনিট পরে আবার চেষ্টা করুন" },
     resetMatch = "ম্যাচ রিসেট",
     save = "সেভ করুন",
     close = "বন্ধ",
@@ -322,7 +713,7 @@ val BengaliDakStrings = DakStrings(
     tableThemeModalSubtitle = "লাইভ টেবিল প্রিভিউ দেখতে যেকোনো থিমে ট্যাপ করুন",
     applyTheme = "থিম ব্যবহার করুন",
     activeThemeOnTable = "✓ বর্তমান সক্রিয় থিম",
-    activeThemeRemainingMinutes = { m -> "✓ সক্রিয় থিম • $m মিনিট বাকি" },
+    activeThemeRemainingMinutes = { m -> "✓ সক্রিয় থিম • ${bengaliDigits(m.toString())} মিনিট বাকি" },
     privateRoomTitle = "প্রাইভেট রুম",
     onlineRoomTab = "অনলাইন রুম",
     bluetoothNearbyTab = "ব্লুটুথ নিয়ারবাই",
@@ -358,7 +749,7 @@ val BengaliDakStrings = DakStrings(
     startNewMatch = "নতুন ম্যাচ",
     dailyChallengeLabel = "দৈনিক চ্যালেঞ্জ",
     dailyCompletedBadge = "সম্পন্ন",
-    dailyStreakLabel = { d -> "🔥 $d দিন" },
+    dailyStreakLabel = { d -> "🔥 ${bengaliDigits(d.toString())} দিন" },
     leaderboardTitle = "লোকাল লিডারবোর্ড (টপ ১০)",
     leaderboardEmpty = "টপ ১০ তালিকায় নাম তুলতে একটি ম্যাচ সম্পন্ন করুন!",
     winsLabel = "জয়",
@@ -380,6 +771,128 @@ val BengaliDakStrings = DakStrings(
         "৫. টিম স্কোরিং ও বিজয়" to "ডাকদাতা টিম নিজেদের ডাক (৭–১৩) তুলতে পারলে +ডাক পয়েন্ট পায়, ব্যর্থ হলে পয়েন্ট কাটা যায়। প্রতিপক্ষ টিম ৫+ হাত তুলে ডাক ঠেকালে পয়েন্ট পায়। প্রথমে টার্গেট স্কোর (৩০ / ৫০ / ১০০) ছোঁয়া দল জয়ী হয়!",
     ),
     quickChatTitle = "কুইক চ্যাট",
+    yourBid = "আপনার ডাক",
+    passLabel = "পাস",
+    forcedSeven = "বাধ্যতামূলক: ৭",
+    yourTurn = "আপনার চাল",
+    trumpLabel = "তুরুপ",
+    showTrumpLabel = "দেখান",
+    peekLabel = "উঁকি",
+    hideLabel = "লুকান",
+    selectTrumpLabel = "তুরুপ বাছুন",
+    sendingMove = "হোস্টের কাছে চাল পাঠানো হচ্ছে…",
+    undoLabel = "ফিরিয়ে নিন (বিজ্ঞাপন)",
+    undoLockedLabel = "ফিরিয়ে নিন 🔒",
+    lastTrickLabel = "শেষ হাত",
+    homeLabel = "হোম",
+    pauseLabel = "বিরতি",
+    quickChatLabel = "কুইক চ্যাট",
+    scoreboardLabel = "স্কোরবোর্ড",
+    privacyActiveLabel = "অনলাইন গোপনীয়তা চালু",
+    privacyActiveToast = "অনলাইন গোপনীয়তা চালু: স্ক্রিনশট বন্ধ",
+    moveUndoneToast = "চাল ফিরিয়ে নেওয়া হয়েছে! অন্য তাস খেলুন।",
+    roundCol = "রাউন্ড",
+    bidCol = "ডাক",
+    totalLabel = "মোট",
+    noRoundsYet = "এখনো কোনো রাউন্ড হয়নি।",
+    waitingForHost = "হোস্টের জন্য অপেক্ষা...",
+    teamXName = "টিম X",
+    teamYName = "টিম Y",
+    welcomeDak = "ডাকে স্বাগতম!",
+    playerProfile = "খেলোয়াড় প্রোফাইল",
+    chooseNamePhoto = "নাম ও ছবি বাছুন",
+    careerStats = "ক্যারিয়ার পরিসংখ্যান",
+    avgTricksLabel = "গড় হাত / রাউন্ড",
+    outOf13Tricks = "১৩ হাতের মধ্যে",
+    favoritePartnerLabel = "প্রিয় টিম পার্টনার",
+    noHistory = "কোনো ইতিহাস নেই",
+    noneYet = "এখনো কেউ নয়",
+    processingPhoto = "ছবি প্রসেস হচ্ছে...",
+    customPhotoActive = "নিজের ছবি চালু",
+    profilePhoto = "প্রোফাইল ছবি",
+    tapAvatarGallery = "গ্যালারি থেকে ছবি নিতে অ্যাভাটারে ট্যাপ করুন",
+    removePhoto = "ছবি সরান",
+    uploadPhoto = "প্রোফাইল ছবি আপলোড",
+    displayNameLabel = "নাম (বাংলা/English)",
+    enterNameHint = "আপনার নাম লিখুন",
+    nameCharsHint = "অক্ষর (বাংলাসহ), সংখ্যা, স্পেস, _ বা - শুধু",
+    reservedYouHint = "\"You\" সংরক্ষিত — অন্য নাম বাছুন",
+    requiredNameHint = "খেলায় ঢুকতে নাম আবশ্যক",
+    enterTable = "টেবিলে ঢুকুন",
+    tableThemesPlain = "টেবিল থিম",
+    themeHintAds = "প্রিভিউ দেখতে থিমে ট্যাপ করুন — প্রিমিয়াম থিম একটি বিজ্ঞাপনে ১ ঘণ্টা খুলবে (ঘণ্টায় সর্বোচ্চ ২টি)",
+    themeHintNoAds = "প্রিভিউ দেখতে থিমে ট্যাপ করুন — বিজ্ঞাপনে আনলক এখন বন্ধ",
+    defaultThemeLabel = "ডিফল্ট",
+    freeThemeLabel = "ফ্রি",
+    activePlain = "সক্রিয়",
+    previewingPlain = "প্রিভিউ চলছে",
+    unlockedPlain = "আনলক",
+    expiredPlain = "মেয়াদ শেষ",
+    selectedExpiredLabel = "বাছাই করা • মেয়াদ শেষ",
+    previewingTapAd = "প্রিভিউ • বিজ্ঞাপনের জন্য আবার ট্যাপ",
+    tapPreviewAd = "প্রিভিউ দেখুন • 🎬 ১ ঘণ্টা",
+    tapPreviewLocked = "প্রিভিউ দেখুন • 🔒 বিজ্ঞাপন বন্ধ",
+    watchAdUnlock = "🎬 বিজ্ঞাপন দেখে আনলক (১ ঘণ্টা)",
+    extendAdLabel = "🎬 আরও ১ ঘণ্টা (বিজ্ঞাপন দেখুন)",
+    previewOnlyLocked = "শুধু প্রিভিউ • 🔒 বিজ্ঞাপনে আনলক বন্ধ",
+    adClosedNoUnlock = "পুরস্কারের আগেই বিজ্ঞাপন বন্ধ — আনলক হয়নি। আবার ট্যাপ করুন।",
+    adClosedNoExtension = "পুরস্কারের আগেই বিজ্ঞাপন বন্ধ — মেয়াদ বাড়েনি।",
+    adUnavailable = "বিজ্ঞাপনে আনলক এখন বন্ধ।",
+    adConsentToast = "আগে বিজ্ঞাপনের সম্মতি লাগবে — গোপনীয়তা ও বিজ্ঞাপন সেটিংস দেখুন।",
+    adNotReadyToast = "বিজ্ঞাপন এখনো তৈরি নয় — একটু পরে আবার ট্যাপ করুন।",
+    adLoadFailToast = "বিজ্ঞাপন লোড হয়নি — সংযোগ দেখে আবার ট্যাপ করুন।",
+    playingLabel = "বাজছে",
+    watchAdPlain = "🎬 বিজ্ঞাপন দেখুন",
+    lockedAdsUnavailable = "🔒 লক • বিজ্ঞাপন বন্ধ",
+    extendHourChip = "🎬 +১ ঘণ্টা",
+    privacyPolicyLabel = "গোপনীয়তা নীতি",
+    privacyAdSettingsLabel = "গোপনীয়তা ও বিজ্ঞাপন সেটিংস",
+    rulesTitle = "ডাক — নিয়মাবলি",
+    victoryLabel = "জয়",
+    defeatLabel = "পরাজয়",
+    vsLabel = "বনাম",
+    rematchRequestedWait = "আবার খেলার অনুরোধ পাঠানো হয়েছে — হোস্টের অপেক্ষায়...",
+    tapRequestRematch = "আবার খেলার অনুরোধ করুন অথবা হোস্টের শুরুর অপেক্ষা করুন।",
+    backToHomeFull = "হোমে ফিরুন",
+    requestRematch = "আবার খেলার অনুরোধ",
+    requestedLabel = "অনুরোধ পাঠানো ✓",
+    updateAvailable = "আপডেট পাওয়া গেছে",
+    requiredUpdate = "আবশ্যক আপডেট পাওয়া গেছে",
+    mandatoryUpdateMsg = "খেলতে আপডেট করা আবশ্যক",
+    newVersionMsg = "Google Play-তে নতুন সংস্করণ",
+    laterLabel = "পরে",
+    updateAppLabel = "অ্যাপ আপডেট করুন",
+    faceDownCard = "উল্টানো তাস",
+    playableLabel = "খেলা যাবে",
+    notPlayableLabel = "খেলা যাবে না",
+    selectedLabel = "বাছাই করা",
+    nicknameLabel = "টেবিলে আপনার ডাকনাম",
+    badgeLabel = "ব্যাজ:",
+    takeYourSeat = "আসন নিন",
+    currentBidLabel = { bid, name -> if (name.isNullOrBlank()) "বর্তমান: ${bengaliDigits(bid.toString())}" else "বর্তমান: ${bengaliDigits(bid.toString())} ($name)" },
+    minBidLabel = { "সর্বনিম্ন ডাক: ${bengaliDigits(it.toString())}" },
+    bidChipLabel = { v, en -> if (en) "ডাক ${bengaliDigits(v.toString())}" else "ডাক ${bengaliDigits(v.toString())}, পাওয়া যাবে না" },
+    nextRoundIn = { "পরবর্তী রাউন্ড ${bengaliDigits(it.toString())} সেকেন্ডে..." },
+    targetColon = { "টার্গেট: ${bengaliDigits(it.toString())}" },
+    lifetimePts = { "সর্বমোট: ${bengaliDigits(it.toString())} পয়েন্ট" },
+    scorePts = { "স্কোর: ${bengaliDigits(it.toString())}" },
+    matchesRounds = { m, r -> "${bengaliDigits(m.toString())} ম্যাচ • ${bengaliDigits(r.toString())} রাউন্ড" },
+    wonOf = { w, m -> "${bengaliDigits(w.toString())} / ${bengaliDigits(m.toString())} জয়" },
+    matchCount = { "${bengaliDigits(it.toString())} ম্যাচ" },
+    minutesLeftLabel = { "${bengaliDigits(it.toString())} মিনিট বাকি" },
+    themeUnlockedToast = { "$it ১ ঘণ্টার জন্য আনলক/বাড়ানো হয়েছে!" },
+    songUnlockedToast = { "$it ১ ঘণ্টার জন্য আনলক হয়েছে!" },
+    songExtendedToast = { "$it আরও ১ ঘণ্টা বাড়ানো হয়েছে!" },
+    tapToPlayMinutes = { "বাজাতে ট্যাপ করুন • ${bengaliDigits(it.toString())} মিনিট বাকি" },
+    teamWinsLabel = { "$it জিতেছে!" },
+    roundsCount = { "${bengaliDigits(it.toString())} রাউন্ড" },
+    playersReadyRematch = { "${bengaliDigits(it.toString())} জন আবার খেলতে প্রস্তুত" },
+    screenshotToast = { "🛡 $it স্ক্রিনশট নেওয়ার চেষ্টা করেছে!" },
+    applyThemeMinutes = { "থিম ব্যবহার করুন (${bengaliDigits(it.toString())} মিনিট বাকি)" },
+    lastTrickNumber = { "শেষ হাত #${bengaliDigits(it.toString())}" },
+    reconnectingLabel = { if (it != null) "আবার সংযোগ হচ্ছে (${bengaliDigits(it.toString())} সেকেন্ড)..." else "আবার সংযোগ হচ্ছে..." },
+    bidAmountLabel = { "ডাক ${bengaliDigits(it.toString())}" },
+    passPlain = "পাস",
 )
 
 fun dakStringsFor(language: AppLanguage): DakStrings = when (language) {

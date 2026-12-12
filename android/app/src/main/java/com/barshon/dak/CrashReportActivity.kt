@@ -63,7 +63,11 @@ class CrashReportActivity : ComponentActivity() {
         var isShowing: Boolean = false
             private set
 
+        private val installed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /** Idempotent: Application installs first; MainActivity's call is a no-op. */
         fun install(context: Context) {
+            if (!installed.compareAndSet(false, true)) return
             val appContext = context.applicationContext
             val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
             Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->

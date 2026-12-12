@@ -1,44 +1,8 @@
 package com.barshon.dak.engine
 
 import androidx.compose.runtime.Immutable
-import org.json.JSONObject
 import kotlin.math.roundToInt
 import kotlin.random.Random
-
-/**
- * Lightweight on-device self-learning weights persisted across sessions.
- * Silently adapts from observed human bids, trump-reveal timings, and trick leads
- * in both Offline and Online matches.
- */
-@Immutable
-data class AiLearningProfile(
-    val bidAggressionWeight: Float = 1.0f,    // 0.80f..1.22f
-    val trumpRevealThreshold: Float = 0.50f,  // 0.25f..0.78f (lower = reveal earlier)
-    val leadHighCardWeight: Float = 1.0f,     // 0.78f..1.26f
-    val matchesObserved: Int = 0,
-) {
-    fun toJson(): String = JSONObject().apply {
-        put("bidAggressionWeight", bidAggressionWeight.toDouble())
-        put("trumpRevealThreshold", trumpRevealThreshold.toDouble())
-        put("leadHighCardWeight", leadHighCardWeight.toDouble())
-        put("matchesObserved", matchesObserved)
-    }.toString()
-
-    companion object {
-        fun fromJson(json: String?): AiLearningProfile {
-            if (json.isNullOrBlank()) return AiLearningProfile()
-            return runCatching {
-                val obj = JSONObject(json)
-                AiLearningProfile(
-                    bidAggressionWeight = obj.optDouble("bidAggressionWeight", 1.0).toFloat().coerceIn(0.80f, 1.22f),
-                    trumpRevealThreshold = obj.optDouble("trumpRevealThreshold", 0.50).toFloat().coerceIn(0.25f, 0.78f),
-                    leadHighCardWeight = obj.optDouble("leadHighCardWeight", 1.0).toFloat().coerceIn(0.78f, 1.26f),
-                    matchesObserved = obj.optInt("matchesObserved", 0).coerceAtLeast(0),
-                )
-            }.getOrDefault(AiLearningProfile())
-        }
-    }
-}
 
 /**
  * Perfect round-level card-counting & void-inference memory.
@@ -56,6 +20,12 @@ class RoundCardMemory {
     private val seatLedSuits: MutableMap<SeatId, MutableSet<Suit>> =
         SeatId.entries.associateWith { mutableSetOf<Suit>() }.toMutableMap()
     private val seenCardIds = mutableSetOf<String>()
+    // Ordered public play history (seat to card) so the memory can be
+    // persisted in the offline save and rebuilt exactly after a kill/resume
+    // or an undo, instead of resetting (which silently disabled the
+    // endgame solver and corrupted void inference after every resume).
+    private val orderedPlays = mutableListOf<Pair<SeatId, Card>>()
+    private val showTrumpVoids = mutableListOf<Pair<SeatId, Suit>>()
 
     fun reset() {
         Suit.entries.forEach { suit ->
@@ -67,10 +37,38 @@ class RoundCardMemory {
             seatLedSuits[seat]?.clear()
         }
         seenCardIds.clear()
+        orderedPlays.clear()
+        showTrumpVoids.clear()
+    }
+
+    /** Ordered public plays, for persisting in the offline save. */
+    fun exportPlays(): List<Pair<SeatId, Card>> = orderedPlays.toList()
+
+    /** Show-Trump void deductions (seat was void in the led suit). */
+    fun exportShowTrumpVoids(): List<Pair<SeatId, Suit>> = showTrumpVoids.toList()
+
+    /**
+     * Rebuilds the memory from a persisted play history. Plays are grouped
+     * in tricks of 4 in play order, so the lead suit of each play is the
+     * first card of its trick; [currentTrickLeadSuit] covers a trailing
+     * partial trick whose leader is not at a multiple-of-4 offset after a
+     * repaired resume (the caller passes the restored lead suit).
+     */
+    fun restore(
+        plays: List<Pair<SeatId, Card>>,
+        voids: List<Pair<SeatId, Suit>> = emptyList(),
+    ) {
+        reset()
+        plays.forEachIndexed { index, (seat, card) ->
+            val leadSuit = if (index % 4 == 0) null else plays[index - (index % 4)].second.suit
+            recordPlay(seat, card, leadSuit)
+        }
+        voids.forEach { (seat, suit) -> recordShowTrumpVoid(seat, suit) }
     }
 
     fun recordPlay(seat: SeatId, card: Card, leadSuit: Suit?) {
         if (seenCardIds.add(card.id)) {
+            orderedPlays.add(seat to card)
             playedRanksBySuit.getOrPut(card.suit) { mutableSetOf() }.add(card.rank)
             val counts = seatSuitPlayCounts.getOrPut(seat) { mutableMapOf() }
             counts[card.suit] = (counts[card.suit] ?: 0) + 1
@@ -86,6 +84,7 @@ class RoundCardMemory {
     fun recordShowTrumpVoid(seat: SeatId, leadSuit: Suit?) {
         if (leadSuit != null) {
             voidSeatsBySuit.getOrPut(leadSuit) { mutableSetOf() }.add(seat)
+            if ((seat to leadSuit) !in showTrumpVoids) showTrumpVoids.add(seat to leadSuit)
         }
     }
 
@@ -225,6 +224,41 @@ data class CardMemorySnapshot(
     }
 
     /**
+     * Most likely hidden trump suit among the suits [myHand] actually holds
+     * (excluding [excludeSuit], e.g. the led suit the bot is void in), using
+     * only public information: unseen counts, suits the bidder has/hasn't
+     * led or played, and confirmed voids. Ties break toward the suit where
+     * the bot's own holding is strongest. This is what a fair non-bidder bot
+     * may use for a Show-Trump decision — never the real hidden suit.
+     */
+    fun suspectedTrumpSuitAmongHeld(
+        bidderSeat: SeatId?,
+        myHand: List<Card>,
+        excludeSuit: Suit?,
+    ): Suit? {
+        val held = myHand.map { it.suit }.toSet() - setOfNotNull(excludeSuit)
+        if (held.isEmpty()) return null
+        val ledByBidder = bidderSeat?.let { seatLedSuits[it].orEmpty() }.orEmpty()
+        val bidderPlays = bidderSeat?.let { seatSuitPlayCounts[it].orEmpty() }.orEmpty()
+        return held
+            .filter { suit ->
+                (bidderSeat == null || !isSeatVoidIn(bidderSeat, suit)) &&
+                    unseenCountInSuit(suit, myHand) > 0
+            }
+            .maxWithOrNull(
+                compareBy<Suit> { suit ->
+                    var suspicion = unseenCountInSuit(suit, myHand) * 3
+                    if (suit !in ledByBidder) suspicion += 12
+                    val timesPlayed = bidderPlays[suit] ?: 0
+                    if (timesPlayed == 0) suspicion += 6
+                    suspicion -= timesPlayed * 4
+                    suspicion
+                }.thenBy { suit -> myHand.filter { it.suit == suit }.maxOfOrNull { it.rank } ?: 0 }
+                    .thenBy { suit -> myHand.count { it.suit == suit } }
+            )
+    }
+
+    /**
      * Infers expected remaining trumps held by the bidder once trump is known.
      */
     fun estimateBidderRemainingTrumps(
@@ -241,136 +275,6 @@ data class CardMemorySnapshot(
         val estimatedInitial = 4 + (((bidAmount ?: 8) - 7).coerceAtLeast(0) * 0.65).roundToInt()
         return (estimatedInitial - bidderTrumpsPlayed).coerceIn(1, unseenTrumps)
     }
-}
-
-/**
- * Silent per-round telemetry collector that learns from human decisions during
- * both Offline and Online matches and updates `AiLearningProfile` incrementally.
- */
-class HumanBehaviorRoundObserver {
-    private var humanBidderSeat: SeatId? = null
-    private var humanBidAmount: Int? = null
-    private var humanTrumpRevealerSeat: SeatId? = null
-    private var humanTrumpRevealTrick: Int? = null
-    private var humanHighLeadCount: Int = 0
-    private var humanHighLeadWins: Int = 0
-    private var humanLowLeadCount: Int = 0
-    private var humanLowLeadWins: Int = 0
-    private var currentTrickLeaderWasHuman: Boolean = false
-    private var currentTrickLeadWasHigh: Boolean = false
-    private var currentTrickLeaderTeam: TeamId? = null
-
-    fun resetForNewRound() {
-        humanBidderSeat = null
-        humanBidAmount = null
-        humanTrumpRevealerSeat = null
-        humanTrumpRevealTrick = null
-        humanHighLeadCount = 0
-        humanHighLeadWins = 0
-        humanLowLeadCount = 0
-        humanLowLeadWins = 0
-        currentTrickLeaderWasHuman = false
-        currentTrickLeadWasHigh = false
-        currentTrickLeaderTeam = null
-    }
-
-    fun observeWinningBid(bidderSeat: SeatId, bidAmount: Int, isHumanSeat: Boolean) {
-        if (isHumanSeat) {
-            humanBidderSeat = bidderSeat
-            humanBidAmount = bidAmount
-        }
-    }
-
-    fun observeTrumpReveal(revealerSeat: SeatId, trickNumber: Int, isHumanSeat: Boolean) {
-        if (isHumanSeat && humanTrumpRevealTrick == null) {
-            humanTrumpRevealerSeat = revealerSeat
-            humanTrumpRevealTrick = trickNumber.coerceIn(1, 13)
-        }
-    }
-
-    fun observeLeadCard(
-        leaderSeat: SeatId,
-        leadCard: Card,
-        isHumanSeat: Boolean,
-        wasMasterOrHigh: Boolean,
-    ) {
-        currentTrickLeaderWasHuman = isHumanSeat
-        currentTrickLeadWasHigh = wasMasterOrHigh || leadCard.rank >= 13
-        currentTrickLeaderTeam = leaderSeat.team
-    }
-
-    fun observeTrickWon(winningTeam: TeamId) {
-        if (!currentTrickLeaderWasHuman) return
-        val won = currentTrickLeaderTeam == winningTeam
-        if (currentTrickLeadWasHigh) {
-            humanHighLeadCount++
-            if (won) humanHighLeadWins++
-        } else {
-            humanLowLeadCount++
-            if (won) humanLowLeadWins++
-        }
-        currentTrickLeaderWasHuman = false
-    }
-
-    fun applyRoundLearning(
-        current: AiLearningProfile,
-        callingTeam: TeamId,
-        bidMade: Boolean,
-        callingDelta: Int,
-        incrementMatchCount: Boolean,
-    ): AiLearningProfile {
-        var nextBidWeight = current.bidAggressionWeight
-        var nextRevealThreshold = current.trumpRevealThreshold
-        var nextLeadHighWeight = current.leadHighCardWeight
-
-        val observedBid = humanBidAmount
-        val bidderSeat = humanBidderSeat
-        if (observedBid != null && bidderSeat != null && bidderSeat.team == callingTeam) {
-            if (bidMade) {
-                val targetAggression = when {
-                    observedBid >= 10 -> 1.15f
-                    observedBid >= 9 -> 1.09f
-                    observedBid == 8 -> 1.03f
-                    else -> 0.96f
-                }
-                nextBidWeight = lerp(nextBidWeight, targetAggression, 0.12f)
-            } else {
-                val targetAggression = if (observedBid >= 9) 0.90f else 0.94f
-                nextBidWeight = lerp(nextBidWeight, targetAggression, 0.10f)
-            }
-        }
-
-        val revealTrick = humanTrumpRevealTrick
-        val revealerSeat = humanTrumpRevealerSeat
-        if (revealTrick != null && revealerSeat != null) {
-            val revealerTeamWonRound = if (revealerSeat.team == callingTeam) bidMade else callingDelta < 0
-            if (revealerTeamWonRound) {
-                val observedTimingNorm = ((revealTrick - 1) / 11f).coerceIn(0.25f, 0.78f)
-                nextRevealThreshold = lerp(nextRevealThreshold, observedTimingNorm, 0.14f)
-            }
-        }
-
-        if (humanHighLeadCount >= 2) {
-            val highSuccessRate = humanHighLeadWins.toFloat() / humanHighLeadCount.toFloat()
-            val targetLeadWeight = (0.82f + highSuccessRate * 0.42f).coerceIn(0.78f, 1.26f)
-            nextLeadHighWeight = lerp(nextLeadHighWeight, targetLeadWeight, 0.12f)
-        } else if (humanLowLeadCount >= 3) {
-            val lowSuccessRate = humanLowLeadWins.toFloat() / humanLowLeadCount.toFloat()
-            if (lowSuccessRate >= 0.55f) {
-                nextLeadHighWeight = lerp(nextLeadHighWeight, 0.90f, 0.10f)
-            }
-        }
-
-        return AiLearningProfile(
-            bidAggressionWeight = nextBidWeight.coerceIn(0.80f, 1.22f),
-            trumpRevealThreshold = nextRevealThreshold.coerceIn(0.25f, 0.78f),
-            leadHighCardWeight = nextLeadHighWeight.coerceIn(0.78f, 1.26f),
-            matchesObserved = current.matchesObserved + if (incrementMatchCount) 1 else 0,
-        )
-    }
-
-    private fun lerp(start: Float, target: Float, alpha: Float): Float =
-        start + (target - start) * alpha
 }
 
 /**
@@ -398,19 +302,20 @@ object DakBotAi {
      * Exact 5-card suit valuation as potential trump (v17 weights kept):
      * - Ace = 2.0, King = 1.5, Queen = 1.0, Jack = 0.5
      * - +0.75 for each card beyond 2 in that suit
-     * - +1.0 for each off-suit Ace
+     * - +1.0 for each off-suit Ace, +side honors (guarded K 0.5, Q 0.25),
+     *   +shortness (void 0.6 / singleton 0.3 with 3+ trumps), +A/K control 0.4
      * Fairness fix (v20 / TASK 2b): the old bands let ordinary good hands
      * bid 11-13 (e.g. score 7.0 with only 3 top honours bid 12). A 13-trick
      * contract needs ~85% of the tricks, so bot bids are now HARD-CAPPED
      * at 10 — a bot NEVER bids 11, 12 or 13, however strong its 5 cards
      * look (the earlier near-certain-hand 11+ escalation is removed).
-     * - score < 4.5  -> PASS (0), unless the TASK 2b mandatory-7 floor
-     *   in [computeBidDecision] fires (>= 3 of a suit with A/K, or 2+
+     * - score < 5.0  -> PASS (0), unless the mandatory-7 floor in
+     *   [computeBidDecision] fires (>= 3 of a suit with A/K, or 2+
      *   Aces/Kings overall)
-     * - 4.5 .. 4.99  -> up to 7
-     * - 5.0 .. 5.49  -> up to 8
-     * - 5.5 .. 5.99  -> up to 9
-     * - >= 6.0       -> up to 10
+     * - 5.0 .. 5.49  -> up to 7
+     * - 5.5 .. 5.99  -> up to 8
+     * - 6.0 .. 6.49  -> up to 9
+     * - >= 6.5       -> up to 10
      */
     private fun evaluateSuitAsTrump(hand: List<Card>, candidateSuit: Suit): SuitEvaluation {
         val suitCards = hand.filter { it.suit == candidateSuit }
@@ -429,14 +334,45 @@ object DakBotAi {
 
         val extraLengthBonus = (suitCount - 2).coerceAtLeast(0) * 0.75
         val offSuitAcesBonus = hand.count { it.suit != candidateSuit && it.rank == 14 } * 1.0
-        val totalScore = honorScore + extraLengthBonus + offSuitAcesBonus
+        // Side honors: a guarded side King is a likely trick, a guarded
+        // Queen/Jack a possible one; bare honors are worth half.
+        var sideHonorBonus = 0.0
+        for (suit in Suit.entries) {
+            if (suit == candidateSuit) continue
+            val cards = hand.filter { it.suit == suit }
+            val guarded = cards.size >= 2
+            for (c in cards) {
+                sideHonorBonus += when (c.rank) {
+                    13 -> if (guarded) 0.5 else 0.25
+                    12 -> if (guarded) 0.25 else 0.1
+                    11 -> if (guarded) 0.1 else 0.0
+                    else -> 0.0
+                }
+            }
+        }
+        // Shortness: a side void/singleton in the first 5 cards means ruffs
+        // once the remaining 8 arrive — worth real tricks with trump length.
+        var shortnessBonus = 0.0
+        if (suitCount >= 3) {
+            for (suit in Suit.entries) {
+                if (suit == candidateSuit) continue
+                when (hand.count { it.suit == suit }) {
+                    0 -> shortnessBonus += 0.6
+                    1 -> shortnessBonus += 0.3
+                }
+            }
+        }
+        // Top trump control (A+K) draws opposing trumps safely.
+        val controlBonus = if (hasAce && hasKing) 0.4 else 0.0
+        val totalScore = honorScore + extraLengthBonus + offSuitAcesBonus +
+            sideHonorBonus + shortnessBonus + controlBonus
 
         // Base bid from score, hard-capped at 10 — a bot never bids 11+.
         val maxSafeBid = when {
-            totalScore < 4.5 -> 0
-            totalScore < 5.0 -> 7
-            totalScore < 5.5 -> 8
-            totalScore < 6.0 -> 9
+            totalScore < 5.0 -> 0
+            totalScore < 5.5 -> 7
+            totalScore < 6.0 -> 8
+            totalScore < 6.5 -> 9
             else -> 10
         }.coerceAtMost(10)
 
@@ -509,64 +445,77 @@ object DakBotAi {
         bestEval.maxSafeBid >= 8 || isExceptionallyStrong(hand, bestEval)
 
     /**
-     * Disciplined 5-Card Bot Bid Evaluation (fairness fix, v20 + TASK 2b):
-     * - Evaluates all 4 suits using exact honor + length (>2) + off-suit Ace scoring
-     * - Maps best score to maxSafeBid (0=PASS, 7..10; HARD-CAPPED at 10, never 11+)
-     * - At minAllowedBid 7 the mandatory-bid floor applies: >= 3 cards of
-     *   one suit with A/K (or 2+ Aces/Kings overall) MUST bid 7 — 8 when
-     *   very strong — instead of passing every round
-     * - At minAllowedBid >= 8 only an exceptionally strong hand outbids,
-     *   and only at exactly minAllowedBid (never jumping wildly)
-     * - Partner-held bid is only raised by an exceptionally strong hand
-     *   with maxSafeBid 10 — never raise our own partner blindly
-     * - Increments strictly by +1 (`currentMinBid = (highestBid ?: 6) + 1`), never jumping wildly
-     * - Mandatory Dealer Auto-7 when first 3 players all PASS
+     * Bot bid evaluation (cap 10 and trump rules unchanged):
+     * - Opening (no bid yet): a truly strong hand opens at its strength —
+     *   safe-9 opens 9, exceptional safe-10 opens 10 — so in this
+     *   one-cycle auction the contract cannot be stolen cheaply. Ordinary
+     *   playable hands still open 7 (8 when very strong), and the
+     *   mandatory-7 floor still applies.
+     * - Overcalling an opponent: allowed with a one-trick safety margin
+     *   (maxSafeBid >= min+1), or exactly at the minimum when the hand is
+     *   exceptional, when acting last with full information, or when the
+     *   score demands a stretch (opponents close to target, or this bid
+     *   would reach target). Never above 10.
+     * - Raising partner: only exceptional safe-10, or a two-trick margin.
      */
     fun computeBidDecision(
         hand: List<Card>,
         highestBid: Int?,
         mustAutoSeven: Boolean,
-        profile: AiLearningProfile = AiLearningProfile(),
         mySeat: SeatId? = null,
         highestBidderSeat: SeatId? = null,
+        bidTurnIndex: Int = 0,
+        myTeamScore: Int = 0,
+        opponentTeamScore: Int = 0,
+        targetScore: Int = 50,
     ): DakRulesAndAi.AiBidDecision {
         if (mustAutoSeven) return DakRulesAndAi.AiBidDecision(BidActionType.BID, 7)
         if (hand.isEmpty()) return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
 
         val bestEval = pickBestCandidateTrumpEval(hand) ?: return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         val currentMinBid = DakPureEngine.minAllowedBid(highestBid)
-        if (currentMinBid !in 7..13) {
+        if (currentMinBid !in 7..10) {
+            // Bots never bid 11+ (hard cap), so a standing 10 cannot be raised.
             return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }
-
-        // Partner holds the current bid: do not raise our own partner blindly.
-        // Let partner play the contract unless this hand is exceptional
-        // (maxSafeBid 10 + exceptionally strong — the old >= 12 gate can
-        // never fire now that bot bids are hard-capped at 10).
+        val exceptional = isExceptionallyStrong(hand, bestEval)
+        val safe = bestEval.maxSafeBid
         val partnerSeat = mySeat?.nextRightSeat()?.nextRightSeat()
-        if (partnerSeat != null && highestBidderSeat == partnerSeat &&
-            !(bestEval.maxSafeBid >= 10 && isExceptionallyStrong(hand, bestEval))
-        ) {
-            return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
+        val partnerHoldsBid = partnerSeat != null && highestBidderSeat == partnerSeat
+        // Score pressure: stretch a trick when losing the contract likely
+        // loses the match, or winning it at this level likely wins it.
+        val stretch = opponentTeamScore >= targetScore - 10 ||
+            myTeamScore + currentMinBid >= targetScore
+
+        if (highestBid == null) {
+            if (safe < 7 && !mustBidSevenFloor(hand)) {
+                return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
+            }
+            val opening = when {
+                exceptional && safe >= 10 -> 10
+                safe >= 9 -> 9
+                isVeryStrong(hand, bestEval) -> 8
+                else -> 7
+            }.coerceAtMost(10)
+            return DakRulesAndAi.AiBidDecision(BidActionType.BID, opening)
         }
 
-        return when {
-            currentMinBid == 7 -> {
-                // Mandatory-bid floor: a playable 5-card hand must bid 7
-                // (8 when very strong) instead of passing every round.
-                if (bestEval.maxSafeBid >= 7 || mustBidSevenFloor(hand)) {
-                    val amount = if (isVeryStrong(hand, bestEval)) 8 else 7
-                    DakRulesAndAi.AiBidDecision(BidActionType.BID, amount)
-                } else {
-                    DakRulesAndAi.AiBidDecision(BidActionType.PASS)
-                }
-            }
-            // minAllowedBid >= 8: only outbid with an exceptionally strong
-            // 5-card hand, and only up to the hard-capped safe bid (<= 10).
-            isExceptionallyStrong(hand, bestEval) && bestEval.maxSafeBid >= currentMinBid -> {
+        if (partnerHoldsBid) {
+            val mayRaise = (exceptional && safe >= 10) || safe >= currentMinBid + 2
+            return if (mayRaise) {
                 DakRulesAndAi.AiBidDecision(BidActionType.BID, currentMinBid)
+            } else {
+                DakRulesAndAi.AiBidDecision(BidActionType.PASS)
             }
-            else -> DakRulesAndAi.AiBidDecision(BidActionType.PASS)
+        }
+
+        val marginOk = safe >= currentMinBid + 1
+        val exactOk = safe >= currentMinBid &&
+            (exceptional || bidTurnIndex >= 3 || stretch)
+        return if (marginOk || exactOk) {
+            DakRulesAndAi.AiBidDecision(BidActionType.BID, currentMinBid)
+        } else {
+            DakRulesAndAi.AiBidDecision(BidActionType.PASS)
         }
     }
 
@@ -578,7 +527,6 @@ object DakBotAi {
         state: PureGameState,
         botSeat: Int,
         memory: CardMemorySnapshot = CardMemorySnapshot(),
-        profile: AiLearningProfile = AiLearningProfile(),
     ): EngineAction? {
         val legalMoves = DakPureEngine.getLegalMoves(state, botSeat)
         if (legalMoves.isEmpty()) return null
@@ -593,9 +541,12 @@ object DakBotAi {
                     hand = hand,
                     highestBid = state.highestBid,
                     mustAutoSeven = mustAutoSeven,
-                    profile = profile,
                     mySeat = seatId,
                     highestBidderSeat = state.highestBidderSeat?.let(SeatId::fromIndex),
+                    bidTurnIndex = state.bidTurnIndex,
+                    myTeamScore = if (seatId.team == TeamId.X) state.teamScores.first else state.teamScores.second,
+                    opponentTeamScore = if (seatId.team == TeamId.X) state.teamScores.second else state.teamScores.first,
+                    targetScore = state.targetScore,
                 )
                 if (decision.action == BidActionType.BID && decision.amount != null) {
                     legalMoves.filterIsInstance<EngineAction.PlaceBid>()
@@ -643,7 +594,6 @@ object DakBotAi {
                     callingTeam = bidderSeatId?.team,
                     trickNumber = state.trickNumber.coerceAtLeast(1),
                     memory = memory,
-                    profile = profile,
                     bidAmount = state.highestBid,
                     bidderSeat = bidderSeatId,
                     roundTricksWon = mapOf(
@@ -686,7 +636,6 @@ object DakBotAi {
         callingTeam: TeamId?,
         trickNumber: Int = 1,
         memory: CardMemorySnapshot = CardMemorySnapshot(),
-        profile: AiLearningProfile = AiLearningProfile(),
         bidAmount: Int? = null,
         bidderSeat: SeatId? = null,
         roundTricksWon: Map<TeamId, Int> = emptyMap(),
@@ -716,7 +665,11 @@ object DakBotAi {
         // all, so winning any one trick sets them. In that state the bot
         // stops conserving cards and fights for every trick.
         val mustWinEveryTrick = run {
-            val tricksRemaining = hand.size
+            // The bidder still has the hidden card set aside: it returns on
+            // reveal / trick 13, so the bidder plays one more trick than
+            // the cards currently in hand suggest.
+            val tricksRemaining = hand.size +
+                if (!trump.isRevealed && trump.hiddenBy == seat && trump.hiddenCard != null) 1 else 0
             if (bidAmount == null || callingTeam == null || roundTricksWon.isEmpty() || tricksRemaining == 0) {
                 false
             } else if (myTeam == callingTeam) {
@@ -744,7 +697,6 @@ object DakBotAi {
                 callingTeam = callingTeam,
                 trickNumber = trickNumber,
                 memory = memory,
-                profile = profile,
                 ownKnownHidden = ownKnownHidden,
                 mustWinEveryTrick = mustWinEveryTrick,
             )
@@ -771,7 +723,6 @@ object DakBotAi {
             bidderSeat = bidderSeat,
             bidAmount = bidAmount,
             memory = memory,
-            profile = profile,
             mustWinEveryTrick = mustWinEveryTrick,
         )
 
@@ -791,6 +742,9 @@ object DakBotAi {
                 activeTrumpSuit = activeTrumpSuit,
                 memory = memory,
                 tieBreakerPreferred = chosen,
+                bidAmount = bidAmount,
+                callingTeam = callingTeam,
+                roundTricksWon = roundTricksWon,
             )
         } else {
             null
@@ -801,10 +755,24 @@ object DakBotAi {
     }
 
     /**
-     * Hidden-Trump Reveal Decision when Bot is Void in Led Suit:
-     * - Case A: NEVER reveal trump if partner (`(botSeat + 2) % 4`) is currently winning the trick.
-     * - Case B: Opponent is winning -> trigger Reveal Trump iff bot holds a trump card that can win the trick
-     *   (if bot is the bidder who hid trump, the hidden card returns on reveal so bot is guaranteed to hold trump).
+     * Hidden-Trump Reveal Decision when Bot is Void in Led Suit.
+     *
+     * Fairness: only the bidder bot knows the hidden suit/card. A
+     * non-bidder bot must NOT peek at `trump.suit`/`trump.hiddenCard` —
+     * it decides from the suspected trump suit inferred from public plays
+     * ([CardMemorySnapshot.suspectedTrumpSuitAmongHeld]) and its own
+     * holding in that suit, exactly like a human who has been counting.
+     * Revealing is a gamble for it: if the suspicion is wrong it has spent
+     * the information for nothing, so it requires a real holding (2+ cards
+     * or an honor) in the suspected suit.
+     *
+     * - Partner currently winning -> never reveal.
+     * - Opponent winning -> reveal when an honor is at stake, partner has
+     *   already played, the round is late, or every trick decides the
+     *   contract; not for a cheap trick while partner is still to act.
+     * - The bidder counts the returning hidden card in its cheapest-trump
+     *   calculation, so it does not burn a King when the hidden card is
+     *   the one that would actually be played.
      */
     private fun evaluateShowTrumpTiming(
         seat: SeatId,
@@ -816,48 +784,44 @@ object DakBotAi {
         callingTeam: TeamId?,
         trickNumber: Int,
         memory: CardMemorySnapshot,
-        profile: AiLearningProfile,
         ownKnownHidden: Card?,
         mustWinEveryTrick: Boolean = false,
     ): Boolean {
         val currentWinner = DakRulesAndAi.determineTrickWinner(currentTrickPlays, null)
         val partnerSeat = SeatId.fromIndex((seat.seatIndex + 2) % 4)
         val partnerWinning = currentWinner != null && currentWinner.seat == partnerSeat
+        if (partnerWinning) return false
 
-        // Case A: Partner is currently winning -> NEVER reveal or trump partner's winning trick!
-        if (partnerWinning) {
-            return false
+        val isBidder = trump.hiddenBy == seat
+        val candidateSuit: Suit
+        val cheapestCandidateRank: Int?
+        if (isBidder) {
+            // Bidder knows its own hidden card; it returns on reveal.
+            candidateSuit = ownKnownHidden?.suit ?: return false
+            if (leadSuit == candidateSuit) return false
+            cheapestCandidateRank = (hand.filter { it.suit == candidateSuit }.map { it.rank } +
+                listOfNotNull(ownKnownHidden.rank)).minOrNull()
+        } else {
+            // Masked: infer from public information only.
+            candidateSuit = memory.suspectedTrumpSuitAmongHeld(
+                bidderSeat = trump.hiddenBy,
+                myHand = hand,
+                excludeSuit = leadSuit,
+            ) ?: return false
+            val holding = hand.filter { it.suit == candidateSuit }
+            val strongHolding = holding.size >= 2 || holding.any { it.rank >= 11 }
+            if (!strongHolding) return false
+            cheapestCandidateRank = holding.minOfOrNull { it.rank }
         }
 
-        // Case B: Opponent is currently winning & bot is void in led suit.
-        // Only reveal trump if bot holds a trump card that can cut and win this trick.
-        val hiddenSuit = trump.suit ?: trump.hiddenCard?.suit ?: return false
-        val willHaveTrumpAfterReveal = (trump.hiddenBy == seat && trump.hiddenCard != null) ||
-            hand.any { it.suit == hiddenSuit }
-        if (!willHaveTrumpAfterReveal) {
-            return false
-        }
-
-        if (leadSuit == hiddenSuit) return false
-
-        // Timing, accounting for everyone who has already played and who is
-        // still to act: revealing trump exposes the trump suit to both
-        // opponents and obliges the revealer to trump in, so do not spend
-        // that information (and a trump) on a cheap trick early while
-        // partner is still to act and may win it unaided. Reveal when an
-        // honor is at stake, partner has already played and cannot win,
-        // the round is late, or every remaining trick decides the contract.
         val partnerYetToAct = currentTrickPlays.none { it.seat == partnerSeat }
         val winnerRank = currentWinner?.card?.rank ?: 0
         val cheapTrick = winnerRank <= 10
         if (cheapTrick && partnerYetToAct && trickNumber <= 8 && !mustWinEveryTrick) {
             return false
         }
-        // Likewise, do not burn the Ace/King of trumps to reveal for a
-        // cheap trick while partner can still cover it.
-        val cheapestTrumpRank = hand.filter { it.suit == hiddenSuit }.minOfOrNull { it.rank }
         if (cheapTrick && partnerYetToAct && !mustWinEveryTrick &&
-            cheapestTrumpRank != null && cheapestTrumpRank >= 13
+            cheapestCandidateRank != null && cheapestCandidateRank >= 13
         ) {
             return false
         }
@@ -891,7 +855,6 @@ object DakBotAi {
         bidderSeat: SeatId?,
         bidAmount: Int?,
         memory: CardMemorySnapshot,
-        profile: AiLearningProfile,
         mustWinEveryTrick: Boolean = false,
     ): Card {
         // CASE C: BOT IS LEADING THE TRICK (first card on table)
@@ -907,7 +870,6 @@ object DakBotAi {
                 bidderSeat = bidderSeat,
                 bidAmount = bidAmount,
                 memory = memory,
-                profile = profile,
                 mustWinEveryTrick = mustWinEveryTrick,
             )
         }
@@ -937,7 +899,21 @@ object DakBotAi {
             if (partnerWinning && currentWinner != null) {
                 val opponentYetToAct = memory.remainingOpponentsAfterMe(seat, currentTrickPlays).isNotEmpty()
                 val partnerCardIsMaster = memory.isMasterCard(currentWinner.card, hand, ownKnownHidden)
-                if (opponentYetToAct && !partnerCardIsMaster) {
+                // Securing with a master of the led suit still loses to a
+                // ruff: if an opponent behind is known void in the led suit
+                // and trumps are still out, overtaking partner just donates
+                // the master. Duck and keep it for a trick it can hold.
+                val opponentBehindMayRuff = activeTrumpSuit != null &&
+                    leadSuit != activeTrumpSuit &&
+                    memory.canOpponentBehindOverRuff(
+                        mySeat = seat,
+                        currentTrickPlays = currentTrickPlays,
+                        leadSuit = leadSuit,
+                        activeTrumpSuit = activeTrumpSuit,
+                        myHand = hand,
+                        knownHiddenCard = ownKnownHidden,
+                    )
+                if (opponentYetToAct && !partnerCardIsMaster && !opponentBehindMayRuff) {
                     val securingMaster = asc.firstOrNull { card ->
                         card.rank > currentWinner.card.rank &&
                             memory.isMasterCard(card, hand, ownKnownHidden)
@@ -1153,7 +1129,6 @@ object DakBotAi {
         bidderSeat: SeatId?,
         bidAmount: Int?,
         memory: CardMemorySnapshot,
-        profile: AiLearningProfile,
         mustWinEveryTrick: Boolean = false,
     ): Card {
         val isDeclarerTeam = callingTeam == myTeam
@@ -1173,14 +1148,21 @@ object DakBotAi {
         // trumps are still out: the ace would simply be ruffed. In that
         // case fall through and lead something else; the ace keeps.
         fun opponentMayRuffSuit(suit: Suit): Boolean =
-            activeTrumpSuit != null &&
+            if (activeTrumpSuit != null) {
                 memory.anyOpponentVoidIn(seat, suit) &&
-                memory.opponentsLikelyHoldingSuit(seat, activeTrumpSuit, hand, ownKnownHidden)
+                    memory.opponentsLikelyHoldingSuit(seat, activeTrumpSuit, hand, ownKnownHidden)
+            } else {
+                // Trump still hidden: an opponent known void in this suit
+                // can Show Trump and ruff the Ace/master if they hold the
+                // (unknown) trump suit. Do not cash honors into a known
+                // void before the reveal unless the contract demands it.
+                memory.anyOpponentVoidIn(seat, suit)
+            }
 
         val nonTrumpAces = nonTrumpLegal.filter { it.rank == 14 }
         val safeAce = nonTrumpAces.firstOrNull { ace -> !opponentMayRuffSuit(ace.suit) }
         if (safeAce != null) return safeAce
-        if (nonTrumpAces.isNotEmpty() && (activeTrumpSuit == null || mustWinEveryTrick)) {
+        if (nonTrumpAces.isNotEmpty() && mustWinEveryTrick) {
             return nonTrumpAces.first()
         }
 
@@ -1289,16 +1271,41 @@ object DakBotAi {
     }
 
     /**
-     * Fast, zero-cheating Determinized Minimax + Rollout Endgame Solver for Final 5 Tricks (`hand.size <= 5`).
-     * Encodes all 52 cards into compact `Long` bitmasks for near-zero GC pressure and strictly caps runtime < 15ms.
+     * Determinized endgame solver.
+     *
+     * - Unbiased sampling: seat assignment order is shuffled per card, so
+     *   sampled worlds are not skewed toward low seat indices.
+     * - One deadline + node cap covers BOTH sampling and search, so a
+     *   low-end phone (Helio-class) cannot stall a bot turn in sampling.
+     * - Worlds are sampled/evaluated lazily until the budget runs out
+     *   (more worlds when the position is cheap), and a world whose
+     *   evaluation is cut off by the deadline is discarded whole rather
+     *   than biasing scores toward the first legal cards tried.
+     * - Contract-aware objective: utility rewards crossing the bid
+     *   threshold (making/setting the contract) and the opposite team's
+     *   5-trick threshold, not just raw trick count.
+     * - Equivalent-card reduction counts cards already on the table.
      */
-    private object EndgameSolver {
-        private const val TIME_BUDGET_NS = 10_000_000L // Hard 10ms cap across all determinized worlds
-        private const val NUM_WORLDS = 4
+    internal object EndgameSolver {
+        private const val TIME_BUDGET_NS = 12_000_000L // 12ms hard cap, sampling included
+        private const val MAX_WORLDS = 32
+        private const val MIN_WORLDS = 4
+        private const val MAX_SAMPLE_NODES = 4_000
+        private const val MAX_SEARCH_NODES = 60_000
 
         private fun Card.toCode(): Int = suit.ordinal * 13 + (rank - 2)
         private fun codeSuit(code: Int): Int = code / 13
         private fun codeRank(code: Int): Int = (code % 13) + 2
+
+        /** Mutable budget shared by sampling and search for one decision. */
+        private class Budget(val deadlineNs: Long) {
+            var sampleNodes: Int = 0
+            var searchNodes: Int = 0
+            fun samplingExhausted(): Boolean =
+                sampleNodes > MAX_SAMPLE_NODES || System.nanoTime() > deadlineNs
+            fun searchExhausted(): Boolean =
+                searchNodes > MAX_SEARCH_NODES || System.nanoTime() > deadlineNs
+        }
 
         fun findBestMove(
             mySeat: SeatId,
@@ -1309,8 +1316,16 @@ object DakBotAi {
             activeTrumpSuit: Suit,
             memory: CardMemorySnapshot,
             tieBreakerPreferred: Card,
+            bidAmount: Int? = null,
+            callingTeam: TeamId? = null,
+            roundTricksWon: Map<TeamId, Int> = emptyMap(),
+            // Test hooks: deterministic world count / budget so unit tests
+            // exercise the solver itself, not deadline luck.
+            maxWorlds: Int = MAX_WORLDS,
+            timeBudgetNs: Long = TIME_BUDGET_NS,
         ): Card? {
             if (legal.size <= 1) return legal.firstOrNull()
+            val budget = Budget(System.nanoTime() + timeBudgetNs)
 
             val codeToCard = HashMap<Int, Card>(myHand.size)
             var myMask = 0L
@@ -1330,7 +1345,6 @@ object DakBotAi {
                 seenMask = seenMask or (1L shl tp.card.toCode())
             }
 
-            // Collect exact unseen pool (remaining cards held by the other 3 players)
             val unseenCodes = IntArray(20)
             var unseenCount = 0
             for (code in 0 until 52) {
@@ -1343,7 +1357,6 @@ object DakBotAi {
                 }
             }
 
-            // Expected remaining card count for the 3 other seats
             val alreadyPlayedInTrick = BooleanArray(4)
             for (tp in currentTrickPlays) {
                 alreadyPlayedInTrick[tp.seat.seatIndex] = true
@@ -1360,9 +1373,10 @@ object DakBotAi {
                     expectedOtherTotal += cnt
                 }
             }
+            // Incomplete played-card memory (e.g. legacy save without a
+            // persisted history): unseen pool cannot be trusted.
             if (expectedOtherTotal != unseenCount) return null
 
-            // Build void bitmask per seat (bit `suit.ordinal` = 1 if seat is confirmed void in that suit)
             val voidSuitMask = IntArray(4)
             for (s in SeatId.entries) {
                 var vm = 0
@@ -1374,22 +1388,6 @@ object DakBotAi {
                 voidSuitMask[s.seatIndex] = vm
             }
 
-            val worlds = ArrayList<LongArray>(NUM_WORLDS)
-            val baseSeed = myMask xor (currentTrickPlays.size.toLong() shl 4) xor (unseenCount.toLong() shl 12)
-            for (w in 0 until NUM_WORLDS) {
-                val world = sampleWorld(
-                    mySeatIdx = mySeat.seatIndex,
-                    myMask = myMask,
-                    unseenCodes = unseenCodes.copyOf(unseenCount),
-                    targetCounts = targetCounts,
-                    voidSuitMask = voidSuitMask,
-                    seed = baseSeed + w * 0x1F2E3D4C5B6A7987L,
-                )
-                if (world != null) worlds.add(world)
-            }
-            if (worlds.isEmpty()) return null
-
-            // Prepare current trick primitive state
             val trickCards = IntArray(4) { -1 }
             val trickSeats = IntArray(4) { -1 }
             for (i in currentTrickPlays.indices) {
@@ -1401,18 +1399,64 @@ object DakBotAi {
             val trumpSuitIdx = activeTrumpSuit.ordinal
             val myTeamIdx = mySeat.team.ordinal
             val useExactAlphaBeta = myHand.size <= 3
-
             val legalCodes = legal.map { it.toCode() }
-            val totalScoreByCode = DoubleArray(52)
-            val startNs = System.nanoTime()
-            val deadlineNs = startNs + TIME_BUDGET_NS
 
-            for (world in worlds) {
-                if (System.nanoTime() > deadlineNs && world !== worlds.first()) break
+            // Contract-aware utility over tricks my team wins from now.
+            val tricksRemaining = myHand.size
+            val utility: (Double) -> Double = { myFutureTricks ->
+                var u = myFutureTricks
+                if (bidAmount != null && callingTeam != null && roundTricksWon.isNotEmpty()) {
+                    val myWon = roundTricksWon[mySeat.team] ?: 0
+                    val oppWon = roundTricksWon[callingTeam.opposite()] ?: 0
+                    if (mySeat.team == callingTeam) {
+                        // Making the bid dominates; also keep opponents
+                        // under their 5-trick threshold when possible.
+                        if (myWon + myFutureTricks >= bidAmount) u += 8.0
+                        val oppFuture = tricksRemaining - myFutureTricks
+                        if (oppWon + oppFuture < 5) u += 3.0
+                    } else {
+                        // Setting the contract dominates; reaching our own
+                        // 5-trick threshold is the secondary goal.
+                        val callingFuture = tricksRemaining - myFutureTricks
+                        if ((roundTricksWon[callingTeam] ?: 0) + callingFuture < bidAmount) u += 8.0
+                        if (myWon + myFutureTricks >= 5) u += 3.0
+                    }
+                }
+                u
+            }
+
+            val totalScoreByCode = DoubleArray(52)
+            var worldsEvaluated = 0
+            val baseSeed = myMask xor (currentTrickPlays.size.toLong() shl 4) xor
+                (unseenCount.toLong() shl 12) xor (trickLen.toLong() shl 20)
+
+            while (worldsEvaluated < maxWorlds) {
+                if (worldsEvaluated >= MIN_WORLDS && budget.searchExhausted()) break
+                if (worldsEvaluated > 0 && System.nanoTime() > budget.deadlineNs) break
+                val world = sampleWorld(
+                    mySeatIdx = mySeat.seatIndex,
+                    myMask = myMask,
+                    unseenCodes = unseenCodes.copyOf(unseenCount),
+                    targetCounts = targetCounts,
+                    voidSuitMask = voidSuitMask,
+                    seed = baseSeed + worldsEvaluated * 0x1F2E3D4C5B6A7987L,
+                    budget = budget,
+                ) ?: break
+
+                // Evaluate this world into a scratch array; commit only if
+                // every legal card got a score (or it is the first world,
+                // where a deadline-cut score still beats no solver move —
+                // but then only commit cards that were fully scored and
+                // require all of them, else abandon the solver).
+                val worldScores = DoubleArray(52)
+                var complete = true
                 for (cardCode in legalCodes) {
+                    if (worldsEvaluated > 0 && budget.searchExhausted()) {
+                        complete = false
+                        break
+                    }
                     val nextHands = world.copyOf()
                     nextHands[mySeat.seatIndex] = nextHands[mySeat.seatIndex] xor (1L shl cardCode)
-
                     val nextTrickCards = trickCards.copyOf()
                     val nextTrickSeats = trickSeats.copyOf()
                     nextTrickCards[trickLen] = cardCode
@@ -1420,16 +1464,14 @@ object DakBotAi {
                     val nextTrickLen = trickLen + 1
                     val nextLead = if (leadSuitIdx == -1) codeSuit(cardCode) else leadSuitIdx
 
-                    val score = if (nextTrickLen == 4) {
+                    val futureTricks = if (nextTrickLen == 4) {
                         val winnerSeat = winnerOfTrick(nextTrickCards, nextTrickSeats, trumpSuitIdx)
                         val winPoint = if ((winnerSeat % 2) == myTeamIdx) 1.0 else 0.0
-                        val clearedCards = IntArray(4) { -1 }
-                        val clearedSeats = IntArray(4) { -1 }
                         winPoint + evalNode(
                             hands = nextHands,
                             turnSeat = winnerSeat,
-                            trickCards = clearedCards,
-                            trickSeats = clearedSeats,
+                            trickCards = IntArray(4) { -1 },
+                            trickSeats = IntArray(4) { -1 },
                             trickLen = 0,
                             leadSuit = -1,
                             trumpSuit = trumpSuitIdx,
@@ -1437,13 +1479,12 @@ object DakBotAi {
                             depthLeft = if (useExactAlphaBeta) 16 else 7,
                             alpha = -100.0,
                             beta = 100.0,
-                            deadlineNs = deadlineNs,
+                            budget = budget,
                         )
                     } else {
-                        val nextSeat = (mySeat.seatIndex + 1) and 3
                         evalNode(
                             hands = nextHands,
-                            turnSeat = nextSeat,
+                            turnSeat = (mySeat.seatIndex + 1) and 3,
                             trickCards = nextTrickCards,
                             trickSeats = nextTrickSeats,
                             trickLen = nextTrickLen,
@@ -1453,20 +1494,23 @@ object DakBotAi {
                             depthLeft = if (useExactAlphaBeta) 16 else 7,
                             alpha = -100.0,
                             beta = 100.0,
-                            deadlineNs = deadlineNs,
+                            budget = budget,
                         )
                     }
-                    totalScoreByCode[cardCode] += score
+                    worldScores[cardCode] = utility(futureTricks)
                 }
+                if (!complete) break
+                for (code in legalCodes) totalScoreByCode[code] += worldScores[code]
+                worldsEvaluated++
             }
+            if (worldsEvaluated == 0) return null
 
-            // Pick highest expected tricks, breaking exact/near ties in favor of tieBreakerPreferred
             val preferredCode = tieBreakerPreferred.toCode()
             var bestCode = legalCodes.first()
             var bestVal = Double.NEGATIVE_INFINITY
             for (code in legalCodes) {
                 val bonus = if (code == preferredCode) 0.02 else 0.0
-                val v = totalScoreByCode[code] + bonus
+                val v = totalScoreByCode[code] / worldsEvaluated + bonus
                 if (v > bestVal) {
                     bestVal = v
                     bestCode = code
@@ -1482,15 +1526,19 @@ object DakBotAi {
             targetCounts: IntArray,
             voidSuitMask: IntArray,
             seed: Long,
+            budget: Budget,
         ): LongArray? {
             val rng = Random(seed)
+            // Shuffle cards first: within equal constraint classes the order
+            // must stay random, not sorted by card code.
             for (i in unseenCodes.lastIndex downTo 1) {
                 val j = rng.nextInt(i + 1)
                 val tmp = unseenCodes[i]
                 unseenCodes[i] = unseenCodes[j]
                 unseenCodes[j] = tmp
             }
-            // Assign cards belonging to suits with fewest eligible seats first (constraint satisfaction)
+            // Most-constrained suits first (stable insertion sort keeps the
+            // shuffle within a class).
             fun eligibleSeatsForSuit(suit: Int): Int {
                 var c = 0
                 for (s in 0..3) {
@@ -1521,26 +1569,37 @@ object DakBotAi {
                 rem = rem,
                 voidSuitMask = voidSuitMask,
                 mySeatIdx = mySeatIdx,
+                rng = rng,
+                budget = budget,
             )
             if (success) return hands
+            if (budget.samplingExhausted()) return null
 
-            // Fallback: greedy constrained placement ignoring voids only if deduction conflicted
+            // Fallback: greedy placement with shuffled seat order (never a
+            // fixed 0->3 sweep, which skewed every fallback world).
             val fallbackHands = LongArray(4)
             fallbackHands[mySeatIdx] = myMask
             val fbRem = targetCounts.copyOf()
             fbRem[mySeatIdx] = 0
             for (code in unseenCodes) {
                 val suit = codeSuit(code)
+                val seatOrder = intArrayOf(0, 1, 2, 3)
+                for (i in seatOrder.lastIndex downTo 1) {
+                    val j = rng.nextInt(i + 1)
+                    val tmp = seatOrder[i]
+                    seatOrder[i] = seatOrder[j]
+                    seatOrder[j] = tmp
+                }
                 var chosen = -1
-                for (s in 0..3) {
-                    if (fbRem[s] > 0 && (voidSuitMask[s] and (1 shl suit)) == 0) {
+                for (s in seatOrder) {
+                    if (s != mySeatIdx && fbRem[s] > 0 && (voidSuitMask[s] and (1 shl suit)) == 0) {
                         chosen = s
                         break
                     }
                 }
                 if (chosen == -1) {
-                    for (s in 0..3) {
-                        if (fbRem[s] > 0) {
+                    for (s in seatOrder) {
+                        if (s != mySeatIdx && fbRem[s] > 0) {
                             chosen = s
                             break
                         }
@@ -1560,24 +1619,42 @@ object DakBotAi {
             rem: IntArray,
             voidSuitMask: IntArray,
             mySeatIdx: Int,
+            rng: Random,
+            budget: Budget,
         ): Boolean {
             if (idx == unseenCodes.size) return true
+            if (++budget.sampleNodes > MAX_SAMPLE_NODES) return false
+            if ((budget.sampleNodes and 0x3F) == 0 && System.nanoTime() > budget.deadlineNs) {
+                return false
+            }
             val code = unseenCodes[idx]
             val suitBit = 1 shl codeSuit(code)
-            for (s in 0..3) {
+            // Shuffled seat order per card: the first feasible assignment
+            // must not systematically favour low seat indices.
+            val seatOrder = intArrayOf(0, 1, 2, 3)
+            for (i in seatOrder.lastIndex downTo 1) {
+                val j = rng.nextInt(i + 1)
+                val tmp = seatOrder[i]
+                seatOrder[i] = seatOrder[j]
+                seatOrder[j] = tmp
+            }
+            for (s in seatOrder) {
                 if (s == mySeatIdx || rem[s] <= 0) continue
                 if ((voidSuitMask[s] and suitBit) != 0) continue
                 hands[s] = hands[s] or (1L shl code)
                 rem[s]--
-                if (assignRecursive(idx + 1, unseenCodes, hands, rem, voidSuitMask, mySeatIdx)) return true
+                if (assignRecursive(idx + 1, unseenCodes, hands, rem, voidSuitMask, mySeatIdx, rng, budget)) {
+                    return true
+                }
                 rem[s]++
                 hands[s] = hands[s] xor (1L shl code)
+                if (budget.samplingExhausted()) return false
             }
             return false
         }
 
         /**
-         * Returns expected additional tricks for `myTeamIdx` from this node forward.
+         * Expected additional tricks for `myTeamIdx` from this node forward.
          */
         private fun evalNode(
             hands: LongArray,
@@ -1591,10 +1668,11 @@ object DakBotAi {
             depthLeft: Int,
             alpha: Double,
             beta: Double,
-            deadlineNs: Long,
+            budget: Budget,
         ): Double {
             if (hands[turnSeat] == 0L) return 0.0
-            if (depthLeft <= 0 || System.nanoTime() > deadlineNs) {
+            budget.searchNodes++
+            if (depthLeft <= 0 || budget.searchExhausted()) {
                 return fastTacticalRollout(hands, turnSeat, trickCards, trickSeats, trickLen, leadSuit, trumpSuit, myTeamIdx)
             }
 
@@ -1604,8 +1682,15 @@ object DakBotAi {
             var b = beta
             var bestScore = if (isMax) Double.NEGATIVE_INFINITY else Double.POSITIVE_INFINITY
 
-            // Equivalent-card reduction: skip lower adjacent card in same suit if no unseen card separates them across all 4 hands
-            val allRemaining = hands[0] or hands[1] or hands[2] or hands[3]
+            // Equivalent-card reduction: skip a card when no remaining card
+            // separates it from the previous card of the same suit. Cards
+            // already on the table count as separators — e.g. holding 5
+            // and 7 while the 6 is winning the current trick, the 7 is
+            // NOT equivalent to the 5.
+            var allRemaining = hands[0] or hands[1] or hands[2] or hands[3]
+            for (i in 0 until trickLen) {
+                if (trickCards[i] >= 0) allRemaining = allRemaining or (1L shl trickCards[i])
+            }
             var mask = legalMask
             var prevSuit = -1
             var prevRank = -1
@@ -1644,13 +1729,11 @@ object DakBotAi {
                 val childScore = if (trickLen + 1 == 4) {
                     val winner = winnerOfTrick(trickCards, trickSeats, trumpSuit)
                     val pt = if ((winner % 2) == myTeamIdx) 1.0 else 0.0
-                    val nextCards = IntArray(4) { -1 }
-                    val nextSeats = IntArray(4) { -1 }
                     pt + evalNode(
                         hands = hands,
                         turnSeat = winner,
-                        trickCards = nextCards,
-                        trickSeats = nextSeats,
+                        trickCards = IntArray(4) { -1 },
+                        trickSeats = IntArray(4) { -1 },
                         trickLen = 0,
                         leadSuit = -1,
                         trumpSuit = trumpSuit,
@@ -1658,7 +1741,7 @@ object DakBotAi {
                         depthLeft = depthLeft - 1,
                         alpha = a - pt,
                         beta = b - pt,
-                        deadlineNs = deadlineNs,
+                        budget = budget,
                     )
                 } else {
                     evalNode(
@@ -1673,7 +1756,7 @@ object DakBotAi {
                         depthLeft = depthLeft - 1,
                         alpha = a,
                         beta = b,
-                        deadlineNs = deadlineNs,
+                        budget = budget,
                     )
                 }
 
@@ -1694,9 +1777,6 @@ object DakBotAi {
             return bestScore
         }
 
-        /**
-         * Fast allocation-light tactical rollout to end of round for leaf evaluation when depthLeft == 0.
-         */
         private fun fastTacticalRollout(
             handsIn: LongArray,
             startSeat: Int,
@@ -1747,7 +1827,6 @@ object DakBotAi {
             seat: Int,
         ): Int {
             if (trickLen == 0) {
-                // Lead highest trump if any, else highest card
                 val trumpMask = (legalMask ushr (trumpSuit * 13)) and 0x1FFFL
                 if (trumpMask != 0L) {
                     return trumpSuit * 13 + (63 - java.lang.Long.numberOfLeadingZeros(trumpMask))
@@ -1766,7 +1845,6 @@ object DakBotAi {
                 return bestCode
             }
 
-            // Current trick winner
             var winCode = trickCards[0]
             var winSeat = trickSeats[0]
             for (i in 1 until trickLen) {
@@ -1781,7 +1859,6 @@ object DakBotAi {
                 return lowestRankCard(legalMask)
             }
 
-            // Try cheapest winning card in legalMask
             var bestWin = -1
             var bestWinRank = 99
             var bestWinIsTrump = true

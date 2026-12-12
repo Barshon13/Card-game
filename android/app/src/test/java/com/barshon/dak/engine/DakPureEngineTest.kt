@@ -532,7 +532,7 @@ class DakPureEngineTest {
     }
 
     @Test
-    fun botBidsEightWhenVeryStrongAtMinSeven() {
+    fun botOpensTenWithExceptionalHandAtMinSeven() {
         val hand = listOf(
             card("spades-14", Suit.SPADES, 14),
             card("spades-13", Suit.SPADES, 13),
@@ -542,13 +542,15 @@ class DakPureEngineTest {
         )
         val decision = botBid(hand, null)
         assertEquals(BidActionType.BID, decision.action)
-        assertEquals(8, decision.amount)
+        // Truly strong hands open at strength (cap 10) so the contract
+        // cannot be stolen cheaply in the one-cycle auction.
+        assertEquals(10, decision.amount)
     }
 
     @Test
-    fun botDoesNotOutbidAtEightWithoutExceptionalHand() {
-        // Strong on score alone (A-K-Q + length) but no side Ace and no
-        // 3-honor + 2-side-Ace shape: must not chase the bid to 8.
+    fun botOutbidsAtEightWithMarginEvenWithoutExceptionalShape() {
+        // A-K-Q + length + shortness evaluates safe-10, a two-trick margin
+        // over the minimum 8: overcall instead of surrendering the contract.
         val hand = listOf(
             card("spades-14", Suit.SPADES, 14),
             card("spades-13", Suit.SPADES, 13),
@@ -556,7 +558,9 @@ class DakPureEngineTest {
             card("spades-5", Suit.SPADES, 5),
             card("hearts-7", Suit.HEARTS, 7),
         )
-        assertEquals(BidActionType.PASS, botBid(hand, 7).action)
+        val decision = botBid(hand, 7)
+        assertEquals(BidActionType.BID, decision.action)
+        assertEquals(8, decision.amount)
     }
 
     @Test
@@ -596,7 +600,7 @@ class DakPureEngineTest {
             card("spades-11", Suit.SPADES, 11),
             card("hearts-14", Suit.HEARTS, 14),
         )
-        assertEquals(8, botBid(strongest, null).amount)
+        assertEquals(10, botBid(strongest, null).amount)
         val atNine = botBid(strongest, 9)
         assertEquals(BidActionType.BID, atNine.action)
         assertEquals(10, atNine.amount)
