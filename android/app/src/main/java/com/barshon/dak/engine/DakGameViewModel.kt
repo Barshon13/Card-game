@@ -18,6 +18,7 @@ import com.barshon.dak.network.NearbyBluetoothManager
 import com.barshon.dak.network.OnlineProtocol
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.OnlineRoomManager
+import com.barshon.dak.network.PingMath
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
 import com.google.firebase.FirebaseApp
@@ -869,12 +870,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** EMA (α = 1/4) over ping samples; the first sample is taken as-is. */
-    private fun smoothPingMs(previousMs: Int?, sampleMs: Int): Int {
-        val clamped = sampleMs.coerceIn(1, 2500)
-        if (previousMs == null) return clamped
-        return ((previousMs * 3 + clamped) / 4).coerceIn(1, 2500)
-    }
+    /** EMA smoothing via [PingMath] (α = 1/2; see its doc for why). */
+    private fun smoothPingMs(previousMs: Int?, sampleMs: Int): Int =
+        PingMath.smooth(previousMs, sampleMs)
 
     fun onLocalScreenshotAttemptDetected() {
         val curr = _uiState.value
@@ -3218,7 +3216,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val hostSeat = prevSnapshot.privateRoom.hostSeat
             val channel = prevSnapshot.privateRoom.channel
             val measuredHostPing = when {
-                lastClientActionElapsedMs > 0L -> {
+                // Bluetooth: NEVER derive ping from action->state-return.
+                // That span includes the host's bot/animation delays, so
+                // guests always looked slow while the host looked fine.
+                // Bluetooth ping comes only from PING/PONG RTT
+                // (onLatencyMeasured). Online keeps the ack-based sample.
+                channel == PrivateChannel.ONLINE_ROOM && lastClientActionElapsedMs > 0L -> {
                     val rtt = (SystemClock.elapsedRealtime() - lastClientActionElapsedMs).toInt().coerceIn(20, 2500)
                     lastClientActionElapsedMs = 0L
                     rtt
