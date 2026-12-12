@@ -502,7 +502,9 @@ class DakPureEngineTest {
         )
         val decision = botBid(hand, null)
         assertEquals(BidActionType.BID, decision.action)
-        assertEquals(7, decision.amount)
+        // Batch 2 open-at-strength: A/K spades + shortness scores this
+        // very strong, so the bot opens 8 (cap stays 10), not a bare 7.
+        assertEquals(8, decision.amount)
     }
 
     @Test

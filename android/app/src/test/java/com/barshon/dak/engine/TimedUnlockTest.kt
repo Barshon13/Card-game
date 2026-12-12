@@ -39,7 +39,10 @@ class TimedUnlockTest {
         assertEquals(now + 2 * hour, clampUnlockExpiry(manipulated, now))
         assertEquals(120, minutesLeft(manipulated, now))
         assertTrue(isTimedUnlockActive(manipulated, now))
-        assertFalse(isTimedUnlockActive(manipulated, now + 2 * hour))
+        // Startup clamp-and-persist writes the clamped expiry back, so it
+        // really expires 2 hours later instead of re-clamping forever.
+        val persisted = clampUnlockExpiry(manipulated, now)
+        assertFalse(isTimedUnlockActive(persisted, now + 2 * hour))
     }
 
     @Test
@@ -56,8 +59,10 @@ class TimedUnlockTest {
         // Both count as "just watched": cap reached now, retry within 1 hour.
         assertFalse(canWatchAd(views, now))
         assertTrue(adRetryInMinutes(views, now) in 1..60)
-        // And they age out of the window normally.
-        assertTrue(canWatchAd(views, now + hour + 1))
+        // Startup clamp-and-persist writes the clamped views back, so they
+        // age out of the window normally instead of re-clamping forever.
+        val persisted = adViewsInWindow(views, now)
+        assertTrue(canWatchAd(persisted, now + hour + 1))
     }
 
     @Test

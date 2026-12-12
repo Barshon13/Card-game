@@ -22,6 +22,8 @@ import com.barshon.dak.engine.DailyChallengeType
 import com.barshon.dak.engine.LeaderboardEntry
 import com.barshon.dak.engine.SavedOnlineSession
 import com.barshon.dak.engine.SeatId
+import com.barshon.dak.engine.adViewsInWindow
+import com.barshon.dak.engine.clampUnlockExpiry
 import com.barshon.dak.engine.extendedUnlockExpiry
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
@@ -721,6 +723,43 @@ class DakPreferencesRepository(private val context: Context) {
      * default) move to LIQUID_GLASS. A stored EMERALD is an explicit
      * Classic Emerald pick and is kept. Writes the flag either way.
      */
+    /**
+     * Clamp-and-persist timed-unlock state once at startup. The read-side
+     * clamps ([clampUnlockExpiry], [adViewsInWindow]) are stateless: a
+     * far-future expiry/view (clock wound forward, then back) would be
+     * re-clamped against every later "now" and never age out. Writing the
+     * clamped values back makes the bound real — the unlock then expires
+     * and the ad cap frees up on schedule.
+     */
+    suspend fun clampPersistTimedUnlocks(nowEpochMs: Long = System.currentTimeMillis()) {
+        safeEdit { prefs ->
+            val themes = parseTimedThemeUnlocksJson(prefs.safe(Keys.TIMED_THEME_UNLOCKS_JSON))
+            val clampedThemes = themes.mapValues { clampUnlockExpiry(it.value, nowEpochMs) }
+            if (clampedThemes != themes) {
+                prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = JSONObject().apply {
+                    clampedThemes.forEach { (t, exp) -> put(t.name, exp) }
+                }.toString()
+            }
+            val songs = parseTimedSongUnlocksJson(prefs.safe(Keys.TIMED_SONG_UNLOCKS_JSON))
+            val clampedSongs = songs.mapValues { clampUnlockExpiry(it.value, nowEpochMs) }
+            if (clampedSongs != songs) {
+                prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = JSONObject().apply {
+                    clampedSongs.forEach { (s, exp) -> put(s.name, exp) }
+                }.toString()
+            }
+            val themeViews = parseAdViewsJson<TableTheme>(prefs.safe(Keys.THEME_AD_VIEWS_JSON))
+            val clampedThemeViews = themeViews.mapValues { adViewsInWindow(it.value, nowEpochMs) }
+            if (clampedThemeViews != themeViews) {
+                prefs[Keys.THEME_AD_VIEWS_JSON] = encodeAdViewsJson(clampedThemeViews)
+            }
+            val songViews = parseAdViewsJson<BackgroundSong>(prefs.safe(Keys.SONG_AD_VIEWS_JSON))
+            val clampedSongViews = songViews.mapValues { adViewsInWindow(it.value, nowEpochMs) }
+            if (clampedSongViews != songViews) {
+                prefs[Keys.SONG_AD_VIEWS_JSON] = encodeAdViewsJson(clampedSongViews)
+            }
+        }
+    }
+
     suspend fun migrateDefaultThemeOnce() {
         safeEdit { prefs ->
             if (prefs.safe(Keys.V21_THEME_MIGRATED) != true) {

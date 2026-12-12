@@ -347,7 +347,11 @@ class DakBotAiTest {
             maxWorlds = 64,
             timeBudgetNs = 5_000_000_000L,
         )
-        assertEquals(card(Suit.SPADES, 4), contractChoice)
+        // Either safe discard (4♠ or 7♣ — partner void in both) keeps the
+        // King and makes the contract; the gamble is discarding K♦ itself.
+        assertTrue(
+            contractChoice == card(Suit.SPADES, 4) || contractChoice == card(Suit.CLUBS, 7),
+        )
     }
 
     @Test
