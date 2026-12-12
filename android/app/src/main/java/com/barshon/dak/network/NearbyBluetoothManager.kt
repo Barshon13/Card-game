@@ -177,6 +177,18 @@ class NearbyBluetoothManager(
         ensureEndpointSendChannel(endpointId).trySend(bytes)
     }
 
+    /**
+     * Control packets (PING/PONG) bypass the per-endpoint FIFO queue.
+     * Queued behind game-state payloads, a PONG waited for every unsent
+     * broadcast ahead of it, so the measured RTT included our own send
+     * backlog — guests looked permanently slow while the host (whose
+     * queue drains into multiple endpoints) looked fine.
+     */
+    private fun sendControlBytes(endpointId: String, bytes: ByteArray) {
+        if (endpointId !in connectedEndpoints) return
+        runCatching { clientOrNull?.sendPayload(endpointId, Payload.fromBytes(bytes)) }
+    }
+
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             if (payload.type != Payload.Type.BYTES) return
@@ -186,14 +198,14 @@ class NearbyBluetoothManager(
                 if (text.contains("\"type\":\"PING\"")) {
                     val ts = runCatching { JSONObject(text).optLong("ts", 0L) }.getOrDefault(0L)
                     if (ts > 0L) {
-                        enqueuePayloadBytes(endpointId, "{\"type\":\"PONG\",\"ts\":$ts}".toByteArray(Charsets.UTF_8))
+                        sendControlBytes(endpointId, "{\"type\":\"PONG\",\"ts\":$ts}".toByteArray(Charsets.UTF_8))
                     }
                     return@launch
                 }
                 if (text.contains("\"type\":\"PONG\"")) {
                     val ts = runCatching { JSONObject(text).optLong("ts", 0L) }.getOrDefault(0L)
                     if (ts > 0L) {
-                        val rtt = (SystemClock.elapsedRealtime() - ts).toInt().coerceIn(1, 2500)
+                        val rtt = PingMath.rttMs(ts, SystemClock.elapsedRealtime())
                         onLatencyMeasured(endpointId, rtt)
                     }
                     return@launch
@@ -414,11 +426,11 @@ class NearbyBluetoothManager(
         if (pingLoopJob?.isActive == true) return
         pingLoopJob = bgScope.launch {
             while (isActive) {
-                delay(4_000L)
+                delay(2_000L)
                 if (connectedEndpoints.isNotEmpty()) {
                     val bytes = "{\"type\":\"PING\",\"ts\":${SystemClock.elapsedRealtime()}}".toByteArray(Charsets.UTF_8)
                     connectedEndpoints.forEach { ep ->
-                        enqueuePayloadBytes(ep, bytes)
+                        sendControlBytes(ep, bytes)
                     }
                 }
             }

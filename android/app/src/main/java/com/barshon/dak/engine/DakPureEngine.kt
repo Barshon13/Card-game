@@ -171,10 +171,10 @@ object DakPureEngine {
      * 3. Void in `leadSuit`:
      *    - If `!isTrumpRevealed` and `seat == highestBidderSeat` (the bidder who knows the hidden trump suit):
      *      cannot play `trumpSuit` without calling `RevealTrump(seat)` first (unless holding only `trumpSuit`).
-     *    - If `isTrumpRevealed` and trump was revealed on the current trick (`trumpRevealedOnTrick == currentTrickNumber`)
-     *      by `seat`'s partner (`teamOfSeat(trumpRevealedBySeat) == teamOfSeat(seat)` and `seat != mustPlayTrumpSeat`):
-     *      cannot play `trumpSuit` on the same trick where partner revealed trump when void (unless holding only `trumpSuit`).
-     *    - Otherwise, once trump is revealed (or when sloughing non-trump), may play trump or slough any card.
+     *    - Once trump is revealed — by anyone, on any trick including this
+     *      one — a void player may play trump or slough any card.
+     *      (Barshon 2026-12-12: the old same-trick partner restriction was
+     *      removed; after Show Trump, trump must be playable.)
      */
     fun computeLegalPlayableCardsForHand(
         hand: List<Card>,
@@ -210,18 +210,8 @@ object DakPureEngine {
                 val nonTrump = hand.filter { it.suit != trumpSuit }
                 if (nonTrump.isNotEmpty()) return nonTrump
             }
-
-            // 4b. Partner of revealer on the same trick where trump was revealed cannot play trump when void
-            if (isTrumpRevealed &&
-                trumpRevealedOnTrick != null &&
-                trumpRevealedOnTrick == currentTrickNumber &&
-                trumpRevealedBySeat != null &&
-                PureGameState.teamOfSeat(trumpRevealedBySeat) == PureGameState.teamOfSeat(seat) &&
-                seat != mustPlayTrumpSeat
-            ) {
-                val nonTrump = hand.filter { it.suit != trumpSuit }
-                if (nonTrump.isNotEmpty()) return nonTrump
-            }
+            // Revealed trump is playable by any void player, including the
+            // revealer's partner on the same trick (Barshon 2026-12-12).
         }
 
         return hand
@@ -655,7 +645,7 @@ object DakPureEngine {
                 !state.isTrumpRevealed && state.highestBidderSeat == action.seat && cardInHand.suit == state.trumpSuit ->
                     "Must reveal trump before playing hidden trump suit when void in lead suit"
                 else ->
-                    "Cannot play trump on the same trick where partner revealed trump when void"
+                    "Card is not legal on this trick"
             }
             return EngineResult.Rejected(reason)
         }
