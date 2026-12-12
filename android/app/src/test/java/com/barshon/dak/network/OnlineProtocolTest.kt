@@ -290,6 +290,20 @@ class OnlineProtocolTest {
     }
 
     @Test
+    fun moveSeqRestartDetectedWhenHostRestartsSequence() {
+        // Round 2 on an older host build: seq restarts at 1 while the guest
+        // already applied e.g. 57 moves. The RoundDeal must be accepted as
+        // a restart, otherwise every move is dropped and nobody can play.
+        assertTrue(OnlineProtocol.isMoveSeqRestart(seq = 1L, lastAppliedSeq = 57L))
+        assertTrue(OnlineProtocol.isMoveSeqRestart(seq = 57L, lastAppliedSeq = 57L))
+        assertFalse(OnlineProtocol.isMoveSeqRestart(seq = 58L, lastAppliedSeq = 57L))
+        assertFalse(OnlineProtocol.isMoveSeqRestart(seq = 1L, lastAppliedSeq = 0L))
+        assertFalse(OnlineProtocol.isMoveSeqRestart(seq = 0L, lastAppliedSeq = 57L))
+        // After rebasing to 0 the restarted deal is plausible again.
+        assertTrue(OnlineProtocol.isPlausibleMoveSeq(1L, lastAppliedSeq = 0L))
+    }
+
+    @Test
     fun ghostSeatsDetectedInLobbyOnly() {
         val now = 1_000_000L
         val seats = mapOf(

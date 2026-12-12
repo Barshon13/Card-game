@@ -976,6 +976,9 @@ object DakSyncCodec {
             turnStartTimestamp = timer?.turnStartTimestamp ?: 0L,
             turnDeadlineEpochMs = adjustedDeadline,
             pendingActionSeq = 0L,
+            // Host checkpoint is authoritative: a stale local (offline)
+            // pause must not block every card tap online.
+            isPaused = false,
             roundSummaryDeadlineMs = obj.optLong("roundSummaryDeadlineMs", 0L),
             isWaitingForHostAck = false,
             isTrickResolving = isTrickResolving,

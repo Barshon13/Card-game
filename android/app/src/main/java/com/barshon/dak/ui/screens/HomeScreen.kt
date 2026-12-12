@@ -71,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.DailyChallengeState
 import com.barshon.dak.engine.SeatId
@@ -256,12 +257,17 @@ fun HomeScreen(
                 0
             }
 
-            // Top-Left: Profile Avatar + Score & Target Points Quick Selector Pill
+            // Top-Left: Profile Avatar + Score & Target Points Quick Selector Pill.
+            // zIndex: the centre scroll Column below is fillMaxSize and
+            // composed AFTER these HUD rows, so without an explicit zIndex
+            // it sits on top and swallows every HUD tap (only the cards
+            // inside the column stayed tappable).
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .zIndex(2f)
                     .padding(start = 16.dp, top = 10.dp),
             ) {
                 Row(
@@ -352,6 +358,7 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .zIndex(2f)
                     .padding(end = 16.dp, top = 10.dp),
             ) {
                 val guideInteraction = remember { MutableInteractionSource() }
