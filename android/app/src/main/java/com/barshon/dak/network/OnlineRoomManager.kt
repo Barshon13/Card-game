@@ -9,6 +9,7 @@ import com.barshon.dak.engine.PrivateFormat
 import com.barshon.dak.engine.SeatId
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
@@ -81,7 +82,6 @@ class OnlineRoomManager(
     companion object {
         private const val DATABASE_URL = "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
         private const val CONNECTION_TIMEOUT_MS = 10_000L
-        private const val AUTH_TIMEOUT_MS = 10_000L
         private const val ROOM_EXPIRY_MS = 2 * 60 * 60 * 1000L
     }
 
@@ -214,8 +214,12 @@ class OnlineRoomManager(
      * a sign-in that completes after the timeout still resolves the
      * identity for the next attempt.
      */
+    @Volatile private var lastAuthErrorCode: String? = null
+    @Volatile private var lastAuthElapsedMs: Long = 0L
+
     private fun ensureAnonymousSignIn(continuation: (uid: String?) -> Unit) {
         val proceeded = AtomicBoolean(false)
+        val startedAt = System.currentTimeMillis()
         fun proceedOnce(uid: String?) {
             if (uid != null && uid != lastResolvedUid) {
                 lastResolvedUid = uid
@@ -223,11 +227,13 @@ class OnlineRoomManager(
                 flushPendingPackets(uid)
             }
             if (proceeded.compareAndSet(false, true)) {
+                lastAuthElapsedMs = System.currentTimeMillis() - startedAt
                 continuation(uid)
             }
         }
         runCatching {
             if (FirebaseApp.getApps(context).isEmpty()) {
+                lastAuthErrorCode = "ERROR_FIREBASE_NOT_INITIALIZED"
                 proceedOnce(null)
                 return
             }
@@ -237,17 +243,59 @@ class OnlineRoomManager(
                 proceedOnce(existing)
                 return
             }
-            mainHandler.postDelayed({ proceedOnce(currentUid()) }, AUTH_TIMEOUT_MS)
-            auth.signInAnonymously().addOnCompleteListener { task ->
-                proceedOnce(
-                    if (task.isSuccessful) {
-                        task.result?.user?.uid?.takeIf { it.isNotBlank() } ?: currentUid()
+            // Field report 2026-12-12: sign-in hung ~60s before failing on
+            // one phone while succeeding on another (Anonymous enabled,
+            // App Check not enforcing). A hung attempt (slow data or a
+            // stalled App Check/Play Integrity token fetch attached to the
+            // Auth request) must be abandoned and retried, with a hard
+            // overall cap, instead of one long silent wait. The real
+            // FirebaseAuthException code is kept for the error message.
+            fun attempt(n: Int) {
+                if (proceeded.get()) return
+                currentUid()?.let { proceedOnce(it); return }
+                val attemptDone = AtomicBoolean(false)
+                fun attemptFailed(code: String?) {
+                    if (!attemptDone.compareAndSet(false, true)) return
+                    lastAuthErrorCode = code ?: "ERROR_TIMEOUT"
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    if (AuthRetryPolicy.shouldRetry(code, n) &&
+                        elapsed < AuthRetryPolicy.OVERALL_TIMEOUT_MS
+                    ) {
+                        mainHandler.postDelayed(
+                            { attempt(n + 1) },
+                            AuthRetryPolicy.backoffMs(n),
+                        )
                     } else {
-                        null
-                    },
+                        proceedOnce(currentUid())
+                    }
+                }
+                mainHandler.postDelayed(
+                    { attemptFailed(null) },
+                    AuthRetryPolicy.ATTEMPT_TIMEOUT_MS,
                 )
+                auth.signInAnonymously().addOnCompleteListener { task ->
+                    if (task.isSuccessful) {
+                        val uid = task.result?.user?.uid?.takeIf { it.isNotBlank() }
+                            ?: currentUid()
+                        if (uid != null) {
+                            attemptDone.set(true)
+                            proceedOnce(uid)
+                        } else {
+                            attemptFailed("ERROR_NO_USER")
+                        }
+                    } else {
+                        attemptFailed(
+                            (task.exception as? FirebaseAuthException)?.errorCode
+                                ?: task.exception?.javaClass?.simpleName,
+                        )
+                    }
+                }
             }
-        }.onFailure { proceedOnce(null) }
+            attempt(1)
+        }.onFailure {
+            lastAuthErrorCode = it.javaClass.simpleName
+            proceedOnce(null)
+        }
     }
 
     /** Runs [block] with the uid, or reports a clear sign-in error. */
@@ -255,8 +303,7 @@ class OnlineRoomManager(
         ensureAnonymousSignIn { uid ->
             if (uid == null) {
                 onError(
-                    "Online play needs a secure guest sign-in, which failed. " +
-                        "Check your internet connection and try again.",
+                    AuthRetryPolicy.failureMessage(lastAuthErrorCode, lastAuthElapsedMs),
                 )
             } else {
                 block(uid)
