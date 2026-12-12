@@ -9,7 +9,7 @@
   "bannerAdUnitId": "ca-app-pub-3940256099942544/6300978111",
   "interstitialAdUnitId": "ca-app-pub-3940256099942544/1033173712",
   "rewardedAdUnitId": "ca-app-pub-3940256099942544/5224354917",
-  "minRequiredVersionCode": 28,
+  "minRequiredVersionCode": 29,
   "latestVersionCode": 29,
   "updateTitle": "Update Available",
   "updateMessage": "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
