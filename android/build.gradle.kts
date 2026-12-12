@@ -39,19 +39,9 @@ gradle.buildFinished {
 // TEMP diagnostic 2: dump Kotlin compiler errors as annotations.
 // Compiler "e: file:line:col message" lines land in the Gradle daemon
 // log and worker logs under ~/.gradle; also capture project output.
-val capturedCompilerLines = mutableListOf<String>()
-logging.addStandardOutputListener(org.gradle.api.Action<CharSequence> { msg ->
-    val t = msg.toString().trim()
-    if (t.startsWith("e:") || t.contains("error:")) capturedCompilerLines.add(t)
-})
-logging.addStandardErrorListener(org.gradle.api.Action<CharSequence> { msg ->
-    val t = msg.toString().trim()
-    if (t.startsWith("e:") || t.contains("error:")) capturedCompilerLines.add(t)
-})
 gradle.buildFinished {
     if (this.failure != null) {
         val seen = linkedSetOf<String>()
-        capturedCompilerLines.forEach { seen.add(it) }
         val home = System.getProperty("user.home")
         val roots = listOf(
             file("$home/.gradle/daemon"),
