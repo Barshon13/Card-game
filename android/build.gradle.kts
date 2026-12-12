@@ -35,3 +35,26 @@ gradle.buildFinished {
             }
     }
 }
+
+// TEMP diagnostic 2: dump Kotlin compiler error logs as annotations.
+gradle.buildFinished {
+    if (this.failure != null) {
+        val home = System.getProperty("user.home")
+        val candidates = listOf(
+            file("$home/.gradle/kotlin/errors"),
+            file("app/build/kotlin"),
+        )
+        candidates.forEach { dir ->
+            if (dir.exists()) {
+                dir.walkTopDown()
+                    .filter { it.isFile && (it.extension == "log" || it.name.startsWith("errors-")) }
+                    .forEach { log ->
+                        log.readLines().filter { it.contains("error:") || it.startsWith("e:") }
+                            .take(40).forEach { line ->
+                                println("::error::KOTLIN: ${line.take(600)}")
+                            }
+                    }
+            }
+        }
+    }
+}
