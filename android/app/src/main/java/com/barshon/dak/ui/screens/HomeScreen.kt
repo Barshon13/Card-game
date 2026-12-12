@@ -410,6 +410,10 @@ fun HomeScreen(
             // Small-height / split-screen guard: the column scrolls between
             // the top HUD row and the bottom ad instead of overlapping them;
             // the inner min-height keeps it optically centred when it fits.
+            // Capture BoxWithConstraints maxHeight: inside Column's content
+            // lambda the implicit receiver is ColumnScope, so maxHeight
+            // cannot be referenced there directly.
+            val homeMaxHeight = maxHeight
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -422,7 +426,7 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = (maxHeight - 70.dp - (if (showHomeAd) 64.dp else 12.dp)).coerceAtLeast(0.dp)),
+                    .heightIn(min = (homeMaxHeight - 70.dp - (if (showHomeAd) 64.dp else 12.dp)).coerceAtLeast(0.dp)),
             ) {
                 if (playerName.isNotBlank()) {
                     Row(
