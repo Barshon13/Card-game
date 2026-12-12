@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import com.barshon.dak.BuildConfig
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +54,28 @@ data class RemoteAdConfig(
 ) {
     val isDisplayable: Boolean
         get() = enabled && !admobEnabled && (title.isNotBlank() || subtitle.isNotBlank() || imageUrl.isNotBlank())
+
+    /**
+     * Master switch: `enabled=false` turns EVERY AdMob path off (init,
+     * banner, interstitial, rewarded, consent), whatever the per-placement
+     * flags say. All callers must gate on these derived properties, never
+     * on the raw flags.
+     */
+    val isAdMobEnabled: Boolean
+        get() = enabled && admobEnabled
+
+    val isBannerEnabled: Boolean
+        get() = isAdMobEnabled && bannerEnabled && bannerAdUnitId.isNotBlank()
+
+    val isInterstitialEnabled: Boolean
+        get() = isAdMobEnabled && showInterstitialAfterMatch && interstitialAdUnitId.isNotBlank()
+
+    val isRewardedEnabled: Boolean
+        get() = isAdMobEnabled && rewardedThemeEnabled && rewardedAdUnitId.isNotBlank()
+
+    /** True when at least one AdMob placement could actually load an ad. */
+    val anyAdMobPlacementEnabled: Boolean
+        get() = isBannerEnabled || isInterstitialEnabled || isRewardedEnabled
 
     val hasValidClickUrl: Boolean
         get() = isSafeHttpUrl(clickUrl)
@@ -129,6 +152,60 @@ data class RemoteAdConfig(
             return minRequired to maxOf(latest, minRequired)
         }
 
+        /**
+         * How long a persisted last-known-good config stays authoritative
+         * without a successful GitHub refetch. Past this, the cache is
+         * dropped for the all-off defaults: a stale ads-on cache cannot
+         * outlive an ads-off decision, and a stale `minRequiredVersionCode`
+         * cannot force-block (offline bot play included) indefinitely.
+         * A successful fetch always replaces the cache, so the legit
+         * re-enable path (edit `remote-ads.json`, next fetch) is unaffected.
+         */
+        const val CACHE_TTL_MS = 3L * 24 * 60 * 60 * 1000
+
+        /** Clock skew tolerated before a cache timestamp counts as manipulated. */
+        const val CACHE_CLOCK_SKEW_MS = 5 * 60 * 1000L
+
+        /**
+         * True when a cache written at [fetchedAtMs] may still be applied at
+         * [nowMs]. Missing/legacy timestamps (0) and future timestamps
+         * (clock wound forward at write time, then back) are expired.
+         */
+        fun isCacheFresh(fetchedAtMs: Long, nowMs: Long, ttlMs: Long = CACHE_TTL_MS): Boolean {
+            if (fetchedAtMs <= 0L) return false
+            if (fetchedAtMs > nowMs + CACHE_CLOCK_SKEW_MS) return false
+            return nowMs - fetchedAtMs < ttlMs
+        }
+
+        /** [cached] while fresh, otherwise the fail-closed defaults. */
+        fun effectiveCachedConfig(cached: RemoteAdConfig, fetchedAtMs: Long, nowMs: Long): RemoteAdConfig =
+            if (isCacheFresh(fetchedAtMs, nowMs)) cached else RemoteAdConfig()
+
+        /**
+         * Merges a Firebase Remote Config [candidate] over the GitHub-derived
+         * [base] (last-known-good cache or all-off defaults) when the GitHub
+         * fetch fails. GitHub `remote-ads.json` is authoritative for ads:
+         * Remote Config can only turn an ads flag further OFF, never turn
+         * ads on over the GitHub kill-switch, and ad unit IDs / sponsor
+         * fields always come from [base]. Only update-version fields may
+         * come from [candidate] (already sanity-clamped by the caller).
+         * The merged result must never be persisted as last-known-good.
+         */
+        fun mergeRemoteConfigFallback(base: RemoteAdConfig, candidate: RemoteAdConfig): RemoteAdConfig =
+            base.copy(
+                enabled = base.enabled && candidate.enabled,
+                admobEnabled = base.admobEnabled && candidate.admobEnabled,
+                bannerEnabled = base.bannerEnabled && candidate.bannerEnabled,
+                showBannerOnHome = base.showBannerOnHome && candidate.showBannerOnHome,
+                showInterstitialAfterMatch =
+                    base.showInterstitialAfterMatch && candidate.showInterstitialAfterMatch,
+                rewardedThemeEnabled = base.rewardedThemeEnabled && candidate.rewardedThemeEnabled,
+                minRequiredVersionCode = candidate.minRequiredVersionCode,
+                latestVersionCode = candidate.latestVersionCode,
+                updateTitle = candidate.updateTitle,
+                updateMessage = candidate.updateMessage,
+            )
+
         fun isSafeHttpUrl(raw: String?): Boolean {
             val trimmed = raw?.trim().orEmpty()
             if (trimmed.isEmpty()) return false
@@ -167,6 +244,7 @@ object RemoteAdsManager {
     private const val MAX_IMAGE_BYTES = 1_500_000
     private const val PREFS_NAME = "dak_remote_ads"
     private const val PREF_KEY_LAST_KNOWN_GOOD = "last_known_good_config_json"
+    private const val PREF_KEY_LAST_KNOWN_GOOD_FETCHED_AT_MS = "last_known_good_fetched_at_ms"
 
     /** A successful fetch is reused for this long instead of re-fetching. */
     private const val FETCH_REUSE_WINDOW_MS = 5 * 60 * 1000L
@@ -193,6 +271,10 @@ object RemoteAdsManager {
     @Volatile
     private var cacheLoadAttempted: Boolean = false
 
+    /** Wall time the applied cache was fetched (0 = none / already refetched). */
+    @Volatile
+    private var appliedCacheFetchedAtMs: Long = 0L
+
     /**
      * Applies the persisted last-known-good config, if any. Call once early
      * in startup (before consent/ads init). With no cache this is a no-op
@@ -201,13 +283,25 @@ object RemoteAdsManager {
     fun initialize(context: Context) {
         if (cacheLoadAttempted) return
         cacheLoadAttempted = true
-        val cachedJson = runCatching {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(PREF_KEY_LAST_KNOWN_GOOD, null)
+        val prefs = runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull() ?: return
+        val cachedJson = runCatching { prefs.getString(PREF_KEY_LAST_KNOWN_GOOD, null) }
+            .getOrNull() ?: return
         val cached = runCatching { parseJson(cachedJson) }.getOrNull() ?: return
-        applyConfig(cached)
+        val fetchedAtMs = runCatching {
+            prefs.getLong(PREF_KEY_LAST_KNOWN_GOOD_FETCHED_AT_MS, 0L)
+        }.getOrDefault(0L)
+        // TTL: an expired cache (incl. legacy caches with no timestamp)
+        // falls back to the all-off defaults instead of applying stale
+        // ads-on / force-update state. The startup fetch then re-resolves.
+        val effective = RemoteAdConfig.effectiveCachedConfig(
+            cached,
+            fetchedAtMs,
+            System.currentTimeMillis(),
+        )
+        appliedCacheFetchedAtMs = if (effective === cached) fetchedAtMs else 0L
+        applyConfig(effective)
     }
 
     private fun applyConfig(resolved: RemoteAdConfig) {
@@ -223,6 +317,7 @@ object RemoteAdsManager {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(PREF_KEY_LAST_KNOWN_GOOD, resolved.toJsonString())
+                .putLong(PREF_KEY_LAST_KNOWN_GOOD_FETCHED_AT_MS, System.currentTimeMillis())
                 .apply()
         }
     }
@@ -238,7 +333,7 @@ object RemoteAdsManager {
     suspend fun fetchConfig(context: Context? = null): RemoteAdConfig {
         if (context != null) initialize(context)
         return fetchMutex.withLock {
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             if (_configLoaded.value &&
                 lastSuccessfulFetchElapsedMs > 0L &&
                 now - lastSuccessfulFetchElapsedMs < FETCH_REUSE_WINDOW_MS
@@ -269,22 +364,37 @@ object RemoteAdsManager {
                 }.getOrNull()
 
                 if (fetched != null) {
-                    lastSuccessfulFetchElapsedMs = System.currentTimeMillis()
+                    lastSuccessfulFetchElapsedMs = SystemClock.elapsedRealtime()
+                    appliedCacheFetchedAtMs = 0L
                     applyConfig(fetched)
                     persistLastKnownGood(context, fetched)
                     fetched
                 } else {
-                    val fallback = runCatching {
-                        UpdateManager.fetchFirebaseRemoteConfigFallback(_config.value)
-                    }.getOrDefault(_config.value)
-                    // The fallback is seeded with the current config, so with
-                    // no explicit Remote Config values this simply re-applies
-                    // the cached/default (ads-off) config and marks it loaded.
-                    val changed = fallback != _config.value
-                    applyConfig(fallback)
-                    if (changed) {
-                        persistLastKnownGood(context, fallback)
+                    // GitHub unreachable: Remote Config may only turn ads
+                    // further off and supply update-version fields (see
+                    // mergeRemoteConfigFallback). The result is applied
+                    // for this process only and NEVER persisted as
+                    // last-known-good, so it cannot override the GitHub
+                    // ads-off kill-switch on the next cold start.
+                    // A cache that crossed its TTL while this process lived
+                    // (and was never successfully refetched) also expires
+                    // here instead of force-blocking / serving ads forever.
+                    val base = if (lastSuccessfulFetchElapsedMs == 0L &&
+                        appliedCacheFetchedAtMs > 0L &&
+                        !RemoteAdConfig.isCacheFresh(
+                            appliedCacheFetchedAtMs,
+                            System.currentTimeMillis(),
+                        )
+                    ) {
+                        appliedCacheFetchedAtMs = 0L
+                        RemoteAdConfig()
+                    } else {
+                        _config.value
                     }
+                    val fallback = runCatching {
+                        UpdateManager.fetchFirebaseRemoteConfigFallback(base)
+                    }.getOrDefault(base)
+                    applyConfig(fallback)
                     fallback
                 }
             }

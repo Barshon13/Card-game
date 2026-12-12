@@ -10,15 +10,51 @@ const val TIMED_UNLOCK_AD_VIEW_WINDOW_MS = 3600_000L
 /** Max Rewarded Ad views per item inside the rolling 1-hour window. */
 const val MAX_TIMED_UNLOCK_AD_VIEWS_PER_HOUR = 2
 
-/** Minutes left until [expiryEpochMs], 0 when already expired. */
-fun minutesLeft(expiryEpochMs: Long, nowEpochMs: Long = System.currentTimeMillis()): Int {
-    if (expiryEpochMs <= nowEpochMs) return 0
-    return ((expiryEpochMs - nowEpochMs) / 60_000.0).let { ceil(it).toInt().coerceAtLeast(1) }
+/**
+ * Longest legitimate remaining unlock: one grant is 1 hour and one extension
+ * (the 2nd ad inside the per-item hourly cap) adds 1 more, so no honest
+ * expiry is ever more than 2 hours ahead of "now". Anything further out is
+ * clock manipulation (or corrupt data) and is clamped to this bound, so
+ * winding the clock back cannot stretch an unlock indefinitely.
+ */
+const val MAX_TIMED_UNLOCK_REMAINING_MS = 2 * TIMED_UNLOCK_DURATION_MS
+
+/** [expiryEpochMs] clamped to at most [MAX_TIMED_UNLOCK_REMAINING_MS] past [nowEpochMs]. */
+fun clampUnlockExpiry(expiryEpochMs: Long, nowEpochMs: Long): Long =
+    minOf(expiryEpochMs, nowEpochMs + MAX_TIMED_UNLOCK_REMAINING_MS)
+
+/** True when a timed unlock with [expiryEpochMs] is still live at [nowEpochMs] (clamped). */
+fun isTimedUnlockActive(expiryEpochMs: Long, nowEpochMs: Long): Boolean =
+    clampUnlockExpiry(expiryEpochMs, nowEpochMs) > nowEpochMs
+
+/**
+ * Expiry after granting/ extending an unlock at [nowEpochMs]: a fresh grant
+ * runs 1 hour; extending a still-live unlock adds 1 hour to its current
+ * expiry (so the 2nd ad allowed by the per-item hourly cap is never wasted),
+ * capped at [MAX_TIMED_UNLOCK_REMAINING_MS] ahead of now.
+ */
+fun extendedUnlockExpiry(currentExpiryEpochMs: Long, nowEpochMs: Long): Long {
+    val base = maxOf(clampUnlockExpiry(currentExpiryEpochMs, nowEpochMs), nowEpochMs)
+    return minOf(base + TIMED_UNLOCK_DURATION_MS, nowEpochMs + MAX_TIMED_UNLOCK_REMAINING_MS)
 }
 
-/** Views inside the rolling 1-hour window, oldest first. */
+/** Minutes left until [expiryEpochMs] (clamped), 0 when already expired. */
+fun minutesLeft(expiryEpochMs: Long, nowEpochMs: Long = System.currentTimeMillis()): Int {
+    val clamped = clampUnlockExpiry(expiryEpochMs, nowEpochMs)
+    if (clamped <= nowEpochMs) return 0
+    return ((clamped - nowEpochMs) / 60_000.0).let { ceil(it).toInt().coerceAtLeast(1) }
+}
+
+/**
+ * Views inside the rolling 1-hour window, oldest first. Future timestamps
+ * (clock was wound forward when the ad was watched, then wound back) are
+ * clamped to [nowEpochMs] instead of blocking the item for as long as the
+ * clock was skewed — the cap can then block for at most one window.
+ */
 fun adViewsInWindow(views: List<Long>, nowEpochMs: Long): List<Long> =
-    views.filter { it > nowEpochMs - TIMED_UNLOCK_AD_VIEW_WINDOW_MS }.sorted()
+    views.map { minOf(it, nowEpochMs) }
+        .filter { it > nowEpochMs - TIMED_UNLOCK_AD_VIEW_WINDOW_MS }
+        .sorted()
 
 /** True when another Rewarded Ad may be watched for this item right now (fewer than 2 views in the last hour). */
 fun canWatchAd(views: List<Long>, nowEpochMs: Long): Boolean =
@@ -34,9 +70,25 @@ fun adRetryInMinutes(views: List<Long>, nowEpochMs: Long): Int {
 }
 
 /** Appends a Rewarded Ad view timestamp, keeping only views inside the rolling 1-hour window. */
-fun recordTimedUnlockAdView(existing: List<Long>?, nowEpochMs: Long): List<Long> {
-    val kept = (existing ?: emptyList()).filter { it > nowEpochMs - TIMED_UNLOCK_AD_VIEW_WINDOW_MS }
-    return (kept + nowEpochMs).sorted()
+fun recordTimedUnlockAdView(existing: List<Long>?, nowEpochMs: Long): List<Long> =
+    (adViewsInWindow(existing ?: emptyList(), nowEpochMs) + nowEpochMs).sorted()
+
+/**
+ * Monotonic anchor against in-process clock manipulation: remembers a
+ * (wall clock, elapsed-realtime) pair and thereafter reports "now" as the
+ * later of the wall clock and the monotonic estimate. Winding the wall
+ * clock back mid-process therefore cannot extend a timed unlock; winding
+ * it forward only shortens one. Across process death the persisted expiry
+ * clamp ([clampUnlockExpiry]) is the bound.
+ */
+class MonotonicClockAnchor(
+    private val anchorWallMs: Long,
+    private val anchorElapsedMs: Long,
+) {
+    fun nowMs(wallMs: Long, elapsedMs: Long): Long {
+        val monotonicEstimate = anchorWallMs + (elapsedMs - anchorElapsedMs).coerceAtLeast(0L)
+        return maxOf(wallMs, monotonicEstimate)
+    }
 }
 
 enum class Suit(
@@ -270,6 +322,10 @@ data class DailyChallengeState(
 
 @Immutable
 data class LeaderboardEntry(
+    // Stable identity key (playerId); display name may change freely.
+    // Empty for legacy entries written before v28 (matched by name once,
+    // then migrated to the stable key on the next recorded match).
+    val playerKey: String = "",
     val playerName: String,
     val wins: Int = 0,
     val losses: Int = 0,
@@ -445,6 +501,13 @@ data class PrivateRoomState(
         SeatId.EAST to true,
     ),
     val joinedAvatarBase64: Map<SeatId, String> = emptyMap(),
+    // Bluetooth host approval (audit P1-7): a guest connection waits here
+    // until the host approves; digits must match the guest's screen.
+    val pendingNearbyApprovalEndpointId: String? = null,
+    val pendingNearbyApprovalName: String = "",
+    val pendingNearbyApprovalDigits: String = "",
+    // Bluetooth guest lost the host mid-match: match is kept, rejoin offered.
+    val nearbyReconnectAvailable: Boolean = false,
 )
 
 @Immutable
@@ -554,12 +617,12 @@ data class DakUiState(
 ) {
     fun isThemeUnlocked(theme: TableTheme, nowEpochMs: Long = System.currentTimeMillis()): Boolean {
         if (!theme.isPremium) return true
-        return (unlockedThemeExpiresAtEpochMs[theme] ?: 0L) > nowEpochMs
+        return isTimedUnlockActive(unlockedThemeExpiresAtEpochMs[theme] ?: 0L, nowEpochMs)
     }
 
     fun isBackgroundSongUnlocked(song: BackgroundSong, nowEpochMs: Long = System.currentTimeMillis()): Boolean {
         if (!song.isPremium) return true
-        return (timedSongUnlocks[song] ?: 0L) > nowEpochMs
+        return isTimedUnlockActive(timedSongUnlocks[song] ?: 0L, nowEpochMs)
     }
 
     fun canWatchAdForTheme(theme: TableTheme, nowEpochMs: Long = System.currentTimeMillis()): Boolean =

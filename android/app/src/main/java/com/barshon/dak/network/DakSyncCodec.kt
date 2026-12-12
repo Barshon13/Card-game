@@ -36,6 +36,9 @@ object DakSyncCodec {
             val playerName: String,
             val avatarBase64: String? = null,
             val appVersionCode: Int = BuildConfig.VERSION_CODE,
+            // Bluetooth seat-reclaim token (host-issued, unicast). Sent only
+            // guest->host inside JoinHello; never broadcast (audit P1-7).
+            val reclaimToken: String? = null,
         ) : ClientPacket()
         data class Bid(val seat: SeatId, val amount: Int) : ClientPacket()
         data class Pass(val seat: SeatId) : ClientPacket()
@@ -89,6 +92,9 @@ object DakSyncCodec {
                 obj.put("appVersionCode", packet.appVersionCode)
                 if (!packet.avatarBase64.isNullOrBlank()) {
                     obj.put("avatarBase64", packet.avatarBase64)
+                }
+                if (!packet.reclaimToken.isNullOrBlank()) {
+                    obj.put("reclaimToken", packet.reclaimToken)
                 }
             }
             is ClientPacket.Bid -> {
@@ -169,6 +175,7 @@ object DakSyncCodec {
                 playerName = obj.optString("playerName").ifBlank { obj.optString("username", "Friend") },
                 avatarBase64 = obj.optString("avatarBase64").takeIf { it.isNotBlank() && it != "null" },
                 appVersionCode = obj.optInt("appVersionCode", 0),
+                reclaimToken = obj.optString("reclaimToken").takeIf { it.isNotBlank() && it != "null" },
             )
             "BID" -> ClientPacket.Bid(
                 seat = SeatId.valueOf(obj.getString("seat")),
@@ -228,6 +235,31 @@ object DakSyncCodec {
             "message",
             "App version mismatch (Host v$hostVer vs Your v$clientVer). Please update DAK on Google Play.",
         )
+    }.getOrNull()
+
+    /** Host -> ONE guest endpoint only: the seat-reclaim token. Never broadcast. */
+    fun encodeSeatToken(seat: SeatId, token: String): String = JSONObject().apply {
+        put("type", "SEAT_TOKEN")
+        put("seat", seat.name)
+        put("token", token)
+    }.toString()
+
+    fun decodeSeatToken(json: String): Pair<SeatId, String>? = runCatching {
+        val obj = JSONObject(json)
+        if (obj.optString("type") != "SEAT_TOKEN") return null
+        val token = obj.optString("token").takeIf { it.isNotBlank() } ?: return null
+        SeatId.valueOf(obj.getString("seat")) to token
+    }.getOrNull()
+
+    fun encodeJoinRejected(reason: String): String = JSONObject().apply {
+        put("type", "JOIN_REJECTED")
+        put("reason", reason)
+    }.toString()
+
+    fun decodeJoinRejected(json: String): String? = runCatching {
+        val obj = JSONObject(json)
+        if (obj.optString("type") != "JOIN_REJECTED") return null
+        obj.optString("reason", "Join rejected by host").ifBlank { "Join rejected by host" }
     }.getOrNull()
 
     data class ActionRejectedPayload(
@@ -628,11 +660,35 @@ object DakSyncCodec {
      * move/state sequence counters so a promoted host resumes the exact
      * stream position.
      */
+    /**
+     * Bookkeeping that lives outside [DakUiState] but must survive a
+     * kill/resume exactly: the public play history (card memory / solver),
+     * Show-Trump void deductions, the Daily Clean-Trump flag, and which
+     * round/match stats have already been recorded (so a repaired
+     * trick-13 summary records stats exactly once).
+     */
+    data class OfflineSaveExtras(
+        val playedHistory: List<TrickPlay> = emptyList(),
+        val showTrumpVoids: List<Pair<SeatId, Suit>> = emptyList(),
+        val lostTrumpTrick: Boolean = false,
+        val statsRecordedRound: Int = 0,
+        val matchStatsRecorded: Boolean = false,
+        /** False for legacy saves written before the history was persisted. */
+        val hasPlayedHistory: Boolean = false,
+    )
+
+    data class DecodedOfflineSave(
+        val state: DakUiState,
+        val deckQueue: List<Card>,
+        val extras: OfflineSaveExtras,
+    )
+
     data class HostEscrow(
         val state: DakUiState,
         val deckQueue: List<Card>,
         val moveSeq: Long,
         val stateSeq: Long,
+        val extras: OfflineSaveExtras = OfflineSaveExtras(),
     )
 
     fun encodeHostEscrow(
@@ -640,23 +696,25 @@ object DakSyncCodec {
         deckQueue: List<Card>,
         moveSeq: Long,
         stateSeq: Long,
+        extras: OfflineSaveExtras = OfflineSaveExtras(),
     ): String = JSONObject().apply {
         put("v", 1)
         put("moveSeq", moveSeq)
         put("stateSeq", stateSeq)
-        put("snapshot", JSONObject(encodeFullOfflineMatch(state, deckQueue)))
+        put("snapshot", JSONObject(encodeFullOfflineMatch(state, deckQueue, extras)))
     }.toString()
 
     fun decodeHostEscrow(json: String, baseState: DakUiState): HostEscrow? = runCatching {
         val obj = JSONObject(json)
         if (obj.optInt("v", 0) != 1) return null
         val snapshot = obj.optJSONObject("snapshot") ?: return null
-        val (state, deck) = decodeFullOfflineMatch(snapshot.toString(), baseState) ?: return null
+        val decoded = decodeFullOfflineMatch(snapshot.toString(), baseState) ?: return null
         HostEscrow(
-            state = state,
-            deckQueue = deck,
+            state = decoded.state,
+            deckQueue = decoded.deckQueue,
             moveSeq = obj.optLong("moveSeq", 0L),
             stateSeq = obj.optLong("stateSeq", 0L),
+            extras = decoded.extras,
         )
     }.getOrNull()
 
@@ -967,7 +1025,11 @@ object DakSyncCodec {
     /**
      * Full Offline Match Local Save Serializer (hands, deckQueue, scores, trump, center trick, bids, history).
      */
-    fun encodeFullOfflineMatch(state: DakUiState, deckQueue: List<Card>): String {
+    fun encodeFullOfflineMatch(
+        state: DakUiState,
+        deckQueue: List<Card>,
+        extras: OfflineSaveExtras = OfflineSaveExtras(),
+    ): String {
         val obj = JSONObject()
         obj.put("phase", state.phase.name)
         obj.put("roundNumber", state.roundNumber)
@@ -1123,13 +1185,37 @@ object DakSyncCodec {
             )
         }
 
+        // Extras: play history / memory / stats bookkeeping (see
+        // OfflineSaveExtras). Always written by current versions; legacy
+        // saves simply lack these fields.
+        obj.put("hasPlayedHistory", extras.hasPlayedHistory)
+        val historyPlaysArr = JSONArray()
+        extras.playedHistory.forEach { play ->
+            historyPlaysArr.put(JSONObject().apply {
+                put("seat", play.seat.name)
+                put("card", encodeCard(play.card))
+            })
+        }
+        obj.put("playedHistory", historyPlaysArr)
+        val voidsArr = JSONArray()
+        extras.showTrumpVoids.forEach { (seat, suit) ->
+            voidsArr.put(JSONObject().apply {
+                put("seat", seat.name)
+                put("suit", suit.name)
+            })
+        }
+        obj.put("showTrumpVoids", voidsArr)
+        obj.put("lostTrumpTrick", extras.lostTrumpTrick)
+        obj.put("statsRecordedRound", extras.statsRecordedRound)
+        obj.put("matchStatsRecorded", extras.matchStatsRecorded)
+
         return obj.toString()
     }
 
     fun decodeFullOfflineMatch(
         json: String,
         baseState: DakUiState,
-    ): Pair<DakUiState, List<Card>>? = runCatching {
+    ): DecodedOfflineSave? = runCatching {
         val obj = JSONObject(json)
         val phase = GamePhase.valueOf(obj.getString("phase"))
         if (phase == GamePhase.TITLE || phase == GamePhase.MATCH_OVER) return null
@@ -1328,32 +1414,118 @@ object DakSyncCodec {
             lastRoundScore = lastScore,
             turnTimer = null,
         )
+        val extras = decodeOfflineSaveExtras(obj)
+        if (!validateOfflineSaveExtras(extras, restoredState, deckList)) return null
         // P0-6 / P1-13: never hand the UI a raw decoded snapshot. Validate
         // the card accounting and complete any transition that was pending
         // when the save was taken (trick sweep, trump flip, trump-hide deal
         // waves). Invalid/corrupt saves return null -> caller discards the
         // save and starts fresh instead of soft-locking or crashing.
-        repairOfflineResume(restoredState, deckList)
+        val repaired = repairOfflineResume(restoredState, deckList) ?: return null
+        DecodedOfflineSave(repaired.first, repaired.second, extras)
     }.getOrNull()
 
+    private fun decodeOfflineSaveExtras(obj: JSONObject): OfflineSaveExtras {
+        val plays = mutableListOf<TrickPlay>()
+        obj.optJSONArray("playedHistory")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val p = arr.getJSONObject(i)
+                plays.add(TrickPlay(SeatId.valueOf(p.getString("seat")), decodeCard(p.getJSONObject("card"))))
+            }
+        }
+        val voids = mutableListOf<Pair<SeatId, Suit>>()
+        obj.optJSONArray("showTrumpVoids")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val v = arr.getJSONObject(i)
+                voids.add(SeatId.valueOf(v.getString("seat")) to Suit.valueOf(v.getString("suit")))
+            }
+        }
+        return OfflineSaveExtras(
+            playedHistory = plays,
+            showTrumpVoids = voids,
+            lostTrumpTrick = obj.optBoolean("lostTrumpTrick", false),
+            statsRecordedRound = obj.optInt("statsRecordedRound", 0),
+            matchStatsRecorded = obj.optBoolean("matchStatsRecorded", false),
+            hasPlayedHistory = obj.optBoolean("hasPlayedHistory", false),
+        )
+    }
+
     /**
-     * True while an offline state is mid-animation / mid-transition, i.e. a
-     * snapshot taken now would need repair on resume (P0-6). Autosave skips
-     * these windows and keeps the last stable snapshot; decode-side repair
-     * below is the second line of defence (and heals legacy saves).
+     * A persisted play history must agree with the rest of the save:
+     * exact count for the trick number, consecutive seats within each
+     * trick, canonical cards disjoint from hands/deck/hidden card, and the
+     * current trick plays as its tail. Anything else is corrupt.
+     */
+    private fun validateOfflineSaveExtras(
+        extras: OfflineSaveExtras,
+        state: DakUiState,
+        deck: List<Card>,
+    ): Boolean {
+        if (extras.statsRecordedRound !in 0..state.roundNumber) return false
+        if (!extras.hasPlayedHistory) {
+            // Legacy save: no history was persisted; memory rebuilds only
+            // from the last/current trick and the solver stays off until
+            // the counts line up again.
+            return extras.playedHistory.isEmpty()
+        }
+        val expectedPlays = when (state.phase) {
+            GamePhase.TRICK_PLAY ->
+                if (state.trickNumber in 1..13) {
+                    4 * (state.trickNumber - 1) + state.currentTrickPlays.size
+                } else {
+                    return false
+                }
+            GamePhase.ROUND_SUMMARY -> 52
+            else -> 0
+        }
+        if (extras.playedHistory.size != expectedPlays) return false
+        val historyCards = extras.playedHistory.map { it.card }
+        if (historyCards.any { !isCanonicalCard(it) }) return false
+        if (historyCards.map { it.id }.toSet().size != historyCards.size) return false
+        for (i in 1 until extras.playedHistory.size) {
+            if (i % 4 != 0 &&
+                extras.playedHistory[i].seat != extras.playedHistory[i - 1].seat.nextRightSeat()
+            ) {
+                return false
+            }
+        }
+        val inHandOrDeck = (state.hands.values.flatten() + deck).map { it.id }.toSet()
+        if (historyCards.any { it.id in inHandOrDeck }) return false
+        val hidden = state.trump.hiddenCard
+        if (hidden != null && !state.trump.isRevealed &&
+            historyCards.any { it.id == hidden.id }
+        ) {
+            return false
+        }
+        // Current trick plays are the tail of the history.
+        val tail = extras.playedHistory.takeLast(state.currentTrickPlays.size)
+        if (state.currentTrickPlays.isNotEmpty() &&
+            tail.map { it.seat to it.card.id } !=
+            state.currentTrickPlays.map { it.seat to it.card.id }
+        ) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * True only for the one offline state that must NOT be persisted over
+     * the last snapshot: mid wave-1 deal, where hands are still partial
+     * and the complete pre-deal snapshot already on disk is the faithful
+     * resume point (same deal, no re-roll).
+     *
+     * Every other transient state — trick resolution with 4 cards on the
+     * table, trump-reveal flip, trump hidden / deal waves 2-3 — IS
+     * persisted, and [repairOfflineResume] completes the pending
+     * transition deterministically on decode. Skipping those saves (the
+     * old behaviour) lost the last move and reopened replay exploits:
+     * kill during trick resolution and replay the 4th card with full
+     * knowledge, or kill during waves 2-3 and re-pick trump after seeing
+     * the full hand.
      */
     fun isTransientOfflineSaveState(state: DakUiState): Boolean =
-        state.isTrickResolving ||
-            state.trickResolution != null ||
-            state.trump.isAnimatingReveal ||
-            state.trump.revealStage == RevealStage.FLIPPING ||
-            state.trump.revealStage == RevealStage.GLIDING_BACK ||
-            state.centerTrickCards.size >= 4 ||
-            state.currentTrickPlays.size >= 4 ||
-            state.phase == GamePhase.DEALING_WAVE_1 ||
-            state.phase == GamePhase.DEALING_WAVE_2 ||
-            state.phase == GamePhase.DEALING_WAVE_3 ||
-            (state.phase == GamePhase.HIDE_TRUMP && state.trump.hiddenCard != null)
+        state.phase == GamePhase.DEALING_WAVE_1 &&
+            state.hands.values.any { it.size != 5 }
 
     private fun isCanonicalCard(card: Card): Boolean =
         card.rank in 2..14 && card.id == "${card.suit.name.lowercase()}-${card.rank}"
@@ -1382,12 +1554,89 @@ object DakSyncCodec {
     ): Pair<DakUiState, List<Card>>? {
         if (state.phase == GamePhase.TITLE || state.phase == GamePhase.MATCH_OVER) return null
         if (state.roundNumber < 1) return null
+        if (state.matchTargetScore !in 15..500) return null
         val tricksX = state.roundTricksWon[TeamId.X] ?: 0
         val tricksY = state.roundTricksWon[TeamId.Y] ?: 0
         if (tricksX !in 0..13 || tricksY !in 0..13) return null
         if (state.highestBid != null && state.highestBid !in 7..13) return null
         if (state.bids.values.any { it.action == BidActionType.BID && (it.amount == null || it.amount !in 7..13) }) {
             return null
+        }
+        // Round history must be a plausible completed-round sequence and
+        // the cumulative points exactly its sum; a corrupt-but-plausible
+        // save that disagrees with itself is discarded, not resumed.
+        if (state.roundHistory.size > state.roundNumber) return null
+        var sumX = 0
+        var sumY = 0
+        state.roundHistory.forEachIndexed { index, h ->
+            if (h.roundNumber != index + 1 || h.bid !in 7..13) return null
+            val callingDelta = if (h.callingTeam == TeamId.X) h.deltaX else h.deltaY
+            val oppositeDelta = if (h.callingTeam == TeamId.X) h.deltaY else h.deltaX
+            val plausible = (callingDelta == h.bid && oppositeDelta == 5) ||
+                (callingDelta == h.bid && oppositeDelta == -5) ||
+                (callingDelta == -h.bid && oppositeDelta == 5)
+            if (!plausible) return null
+            sumX += h.deltaX
+            sumY += h.deltaY
+        }
+        // During a round the history holds only completed rounds; at the
+        // summary it also holds the round just finished. Cumulative points
+        // include the finished round only in the summary (or in a
+        // trick-13 resolution save whose history was already appended).
+        val pointsX = state.cumulativePoints[TeamId.X] ?: 0
+        val pointsY = state.cumulativePoints[TeamId.Y] ?: 0
+        val historyIncludesCurrent =
+            state.roundHistory.lastOrNull()?.roundNumber == state.roundNumber
+        if (historyIncludesCurrent) {
+            if (pointsX != sumX || pointsY != sumY) return null
+        } else {
+            if (state.roundHistory.size != state.roundNumber - 1) return null
+            if (pointsX != sumX || pointsY != sumY) return null
+        }
+        // Bidding order is fully determined by the dealer; any other
+        // permutation is corrupt (it would strand the auction).
+        if (state.biddingOrder != DakRulesAndAi.getOrderStartingRightOf(state.dealerSeat)) {
+            return null
+        }
+        if (state.currentBidderIndex !in 0..4) return null
+        // Recorded bids must be exactly the seats that have acted, in
+        // order, with strictly increasing bid amounts.
+        val actedSeats = state.biddingOrder.take(state.currentBidderIndex.coerceAtMost(4))
+        if (state.bids.keys != actedSeats.toSet()) return null
+        var lastBidAmount = 6
+        for (seat in actedSeats) {
+            val entry = state.bids.getValue(seat)
+            if (entry.seat != seat) return null
+            if (entry.action == BidActionType.BID) {
+                val amount = entry.amount ?: return null
+                // Strictly increasing only while the auction is live; a
+                // completed auction in a summary/escrow may carry the
+                // next round's dealer (hence a rotated order).
+                if ((state.phase == GamePhase.BIDDING ||
+                        state.phase == GamePhase.DEALING_WAVE_1) &&
+                    amount <= lastBidAmount
+                ) {
+                    return null
+                }
+                lastBidAmount = amount
+            }
+        }
+        // Center cards / lead suit must agree with the authoritative plays.
+        val playsForCenter = state.currentTrickPlays
+        if (state.centerTrickCards != playsForCenter.associate { it.seat.seatIndex to it.card }) {
+            return null
+        }
+        val expectedLead = playsForCenter.firstOrNull()?.card?.suit
+        if (state.leadSuit != expectedLead) return null
+        // Last completed trick must be internally consistent.
+        state.lastCompletedTrick?.let { lt ->
+            if (lt.plays.size != 4) return null
+            if (lt.plays.map { it.seat }.toSet().size != 4) return null
+            if (lt.winnerSeat.team != lt.winningTeam) return null
+            if (lt.plays.none { it.seat == lt.winnerSeat }) return null
+            for (i in 1 until lt.plays.size) {
+                if (lt.plays[i].seat != lt.plays[i - 1].seat.nextRightSeat()) return null
+            }
         }
 
         // ---- Card accounting: canonical ids, no duplicates anywhere. ----
@@ -1416,13 +1665,7 @@ object DakSyncCodec {
         if (hidden != null && !state.trump.isRevealed && (hiddenInPlay || hiddenInLastTrick)) return null
         val hiddenSetAside = hidden != null && !hiddenInPlay && !hiddenInLastTrick
 
-        val biddingOrder = if (state.biddingOrder.toSet() == SeatId.entries.toSet() &&
-            state.biddingOrder.size == 4
-        ) {
-            state.biddingOrder
-        } else {
-            DakRulesAndAi.getOrderStartingRightOf(state.dealerSeat)
-        }
+        val biddingOrder = state.biddingOrder
 
         // Baseline copy with every transient flag cleared; each phase below
         // fills in its own consistent turn/phase. Center cards are rebuilt
@@ -1430,7 +1673,7 @@ object DakSyncCodec {
         val base = state.copy(
             hands = hands,
             biddingOrder = biddingOrder,
-            matchTargetScore = state.matchTargetScore.coerceIn(15, 500),
+            matchTargetScore = state.matchTargetScore,
             remainingDeckCount = deck.size,
             dealFlights = emptyList(),
             selectedCardId = null,
@@ -1460,6 +1703,27 @@ object DakSyncCodec {
                 if (deck.isNotEmpty() || plays.isNotEmpty()) return null
                 if (hands.values.any { it.isNotEmpty() }) return null
                 if (tricksX + tricksY != 13 || state.lastRoundScore == null) return null
+                val score = state.lastRoundScore ?: return null
+                if (score.callingTricks + score.oppositeTricks != 13) return null
+                val callingTricks = if (score.callingTeam == TeamId.X) tricksX else tricksY
+                if (score.callingTricks != callingTricks) return null
+                val expected = DakRulesAndAi.calculateRoundScore(
+                    callingTeam = score.callingTeam,
+                    bid = score.bid,
+                    tricksWonX = tricksX,
+                    tricksWonY = tricksY,
+                    trumpSuit = score.trumpSuit,
+                )
+                if (expected.deltaX != score.deltaX || expected.deltaY != score.deltaY) return null
+                val lastHistory = state.roundHistory.lastOrNull() ?: return null
+                if (lastHistory.roundNumber != state.roundNumber ||
+                    lastHistory.bid != score.bid ||
+                    lastHistory.callingTeam != score.callingTeam ||
+                    lastHistory.deltaX != score.deltaX ||
+                    lastHistory.deltaY != score.deltaY
+                ) {
+                    return null
+                }
                 base.copy(
                     activeTurnSeat = null,
                     currentBidderSeat = null,
@@ -1509,7 +1773,8 @@ object DakSyncCodec {
                 leadSuit = null,
             ) to deck
         }
-        val idx = base.currentBidderIndex.coerceIn(0, 3)
+        val idx = base.currentBidderIndex
+        if (idx !in 0..3) return null
         val turnSeat = base.biddingOrder[idx]
         return base.copy(
             phase = GamePhase.BIDDING,
@@ -1532,6 +1797,10 @@ object DakSyncCodec {
     ): Pair<DakUiState, List<Card>>? {
         val bidder = base.highestBidder ?: return null
         if (base.highestBid == null) return null
+        if (base.currentBidderIndex != 4 || base.bids.size != 4) return null
+        val topBidEntry = base.bids.values.filter { it.action == BidActionType.BID }
+            .maxByOrNull { it.amount ?: 0 } ?: return null
+        if (topBidEntry.seat != bidder || topBidEntry.amount != base.highestBid) return null
         if (base.currentTrickPlays.isNotEmpty()) return null
 
         if (hidden == null) {
@@ -1615,6 +1884,11 @@ object DakSyncCodec {
     ): Pair<DakUiState, List<Card>>? {
         val bidder = base.highestBidder ?: return null
         val bid = base.highestBid ?: return null
+        if (base.currentBidderIndex != 4 || base.bids.size != 4) return null
+        val topBidEntry = base.bids.values.filter { it.action == BidActionType.BID }
+            .maxByOrNull { it.amount ?: 0 } ?: return null
+        if (topBidEntry.seat != bidder || topBidEntry.amount != bid) return null
+        if (base.trump.hiddenBy != null && base.trump.hiddenBy != bidder) return null
         if (deck.isNotEmpty()) return null
         if (base.trickNumber !in 1..13) return null
         if (hidden == null) return null

@@ -29,7 +29,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.verticalScroll
+import android.Manifest
 import android.app.Activity
+import android.os.Build
+import android.provider.Settings
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -98,6 +101,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -110,6 +114,11 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
@@ -140,8 +149,10 @@ import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.engine.adRetryInMinutes
 import com.barshon.dak.engine.canWatchAd
+import com.barshon.dak.engine.isTimedUnlockActive
 import com.barshon.dak.engine.minutesLeft
 import com.barshon.dak.network.AdManager
+import com.barshon.dak.network.userMessage
 import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.NearbyBluetoothManager
 import com.barshon.dak.network.RemoteAdsManager
@@ -173,7 +184,10 @@ fun ScoreboardModal(
     roundSummaryDeadlineMs: Long = 0L,
     onNextRound: () -> Unit,
     onDismiss: () -> Unit,
+    /** Non-host escape hatch from the round summary (host may never advance). */
+    onLeaveMatch: () -> Unit = onDismiss,
 ) {
+    val strings = LocalDakStrings.current
     var remainingSec by remember(roundSummaryDeadlineMs, isRoundEndSummary) { mutableIntStateOf(8) }
     LaunchedEffect(roundSummaryDeadlineMs, isMultiplayer, isRoundEndSummary) {
         if (isRoundEndSummary && isMultiplayer && roundSummaryDeadlineMs > 0L) {
@@ -195,7 +209,7 @@ fun ScoreboardModal(
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .fillMaxWidth(0.92f)
                 .widthIn(max = 460.dp)
-                .height(if (isRoundEndSummary && isMultiplayer) 326.dp else 304.dp)
+                .height(if (isRoundEndSummary && isMultiplayer) 372.dp else 304.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(
                     Brush.verticalGradient(listOf(DakColors.ScoreBlueSurface, DakColors.ScoreBlueDeep))
@@ -211,7 +225,7 @@ fun ScoreboardModal(
                         .fillMaxHeight()
                         .background(Color(0xFF071336)),
                 ) {
-                    val targetLabel = "TARGET: ${matchTargetScore.coerceIn(15, 500)}"
+                    val targetLabel = strings.targetColon(matchTargetScore.coerceIn(15, 500))
                     Text(
                         text = targetLabel,
                         color = DakColors.GoldSoft,
@@ -235,7 +249,7 @@ fun ScoreboardModal(
                     // Header
                     Box(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "SCORE",
+                            text = strings.scoreboard,
                             color = Color.White,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Black,
@@ -243,15 +257,21 @@ fun ScoreboardModal(
                             modifier = Modifier.align(Alignment.Center),
                         )
                         if (!isRoundEndSummary) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close",
-                                tint = Color.White.copy(alpha = 0.8f),
+                            Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .align(Alignment.CenterEnd)
-                                    .size(20.dp)
-                                    .clickable(onClick = onDismiss),
-                            )
+                                    .size(44.dp)
+                                    .clickable(onClick = onDismiss)
+                                    .semantics { contentDescription = strings.close; role = Role.Button },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                     }
 
@@ -265,10 +285,10 @@ fun ScoreboardModal(
                             .background(DakColors.ScoreBlueHeader.copy(alpha = 0.65f))
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                     ) {
-                        TableCell("Rnd", 0.7f, Color(0xFFDBEAFE), FontWeight.Black, TextAlign.Start)
-                        TableCell("Bid", 0.9f, Color(0xFFDBEAFE), FontWeight.Black, TextAlign.Center)
-                        TableCell(teamNames[TeamId.X] ?: "Team X", 1.2f, DakColors.GoldSoft, FontWeight.Black, TextAlign.End)
-                        TableCell(teamNames[TeamId.Y] ?: "Team Y", 1.2f, Color.White, FontWeight.Black, TextAlign.End)
+                        TableCell(strings.roundCol, 0.7f, Color(0xFFDBEAFE), FontWeight.Black, TextAlign.Start)
+                        TableCell(strings.bidCol, 0.9f, Color(0xFFDBEAFE), FontWeight.Black, TextAlign.Center)
+                        TableCell(teamNames[TeamId.X] ?: strings.teamXName, 1.2f, DakColors.GoldSoft, FontWeight.Black, TextAlign.End)
+                        TableCell(teamNames[TeamId.Y] ?: strings.teamYName, 1.2f, Color.White, FontWeight.Black, TextAlign.End)
                     }
 
                     // Scrollable Rounds
@@ -280,7 +300,7 @@ fun ScoreboardModal(
                                 .weight(1f),
                         ) {
                             Text(
-                                text = "No rounds yet.",
+                                text = strings.noRoundsYet,
                                 color = Color.White.copy(alpha = 0.6f),
                                 fontSize = 12.sp,
                             )
@@ -301,18 +321,18 @@ fun ScoreboardModal(
                                         .background(Color.White.copy(alpha = 0.06f))
                                         .padding(horizontal = 10.dp, vertical = 5.dp),
                                 ) {
-                                    TableCell("#${entry.roundNumber}", 0.7f, Color.White.copy(alpha = 0.8f), FontWeight.Bold, TextAlign.Start)
+                                    TableCell("#${strings.num(entry.roundNumber)}", 0.7f, Color.White.copy(alpha = 0.8f), FontWeight.Bold, TextAlign.Start)
                                     val suitSym = entry.trumpSuit?.symbol ?: ""
-                                    TableCell("${entry.bid} $suitSym".trim(), 0.9f, DakColors.GoldSoft, FontWeight.ExtraBold, TextAlign.Center)
+                                    TableCell("${strings.num(entry.bid)} $suitSym".trim(), 0.9f, DakColors.GoldSoft, FontWeight.ExtraBold, TextAlign.Center)
                                     TableCell(
-                                        text = if (entry.deltaX >= 0) "+${entry.deltaX}" else "${entry.deltaX}",
+                                        text = if (entry.deltaX >= 0) "+${strings.num(entry.deltaX)}" else strings.num(entry.deltaX),
                                         weight = 1.2f,
                                         color = if (entry.deltaX >= 0) DakColors.PositiveGreen else DakColors.NegativeRed,
                                         weightStyle = FontWeight.Black,
                                         align = TextAlign.End,
                                     )
                                     TableCell(
-                                        text = if (entry.deltaY >= 0) "+${entry.deltaY}" else "${entry.deltaY}",
+                                        text = if (entry.deltaY >= 0) "+${strings.num(entry.deltaY)}" else strings.num(entry.deltaY),
                                         weight = 1.2f,
                                         color = if (entry.deltaY >= 0) DakColors.PositiveGreen else DakColors.NegativeRed,
                                         weightStyle = FontWeight.Black,
@@ -332,9 +352,9 @@ fun ScoreboardModal(
                             .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                     ) {
-                        TableCell("TOTAL", 1.6f, DakColors.GoldSoft, FontWeight.Black, TextAlign.Start)
-                        TableCell("${cumulativePoints[TeamId.X] ?: 0}", 1.2f, DakColors.GoldBright, FontWeight.Black, TextAlign.End)
-                        TableCell("${cumulativePoints[TeamId.Y] ?: 0}", 1.2f, Color.White, FontWeight.Black, TextAlign.End)
+                        TableCell(strings.totalLabel, 1.6f, DakColors.GoldSoft, FontWeight.Black, TextAlign.Start)
+                        TableCell(strings.num(cumulativePoints[TeamId.X] ?: 0), 1.2f, DakColors.GoldBright, FontWeight.Black, TextAlign.End)
+                        TableCell(strings.num(cumulativePoints[TeamId.Y] ?: 0), 1.2f, Color.White, FontWeight.Black, TextAlign.End)
                     }
 
                     if (isRoundEndSummary) {
@@ -342,7 +362,7 @@ fun ScoreboardModal(
                         if (isMultiplayer) {
                             if (roundSummaryDeadlineMs > 0L) {
                                 Text(
-                                    text = "Next round in ${remainingSec}s...",
+                                    text = strings.nextRoundIn(remainingSec),
                                     color = DakColors.GoldSoft,
                                     style = DakTabularStyle,
                                     fontSize = 11.sp,
@@ -364,30 +384,52 @@ fun ScoreboardModal(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .dakPressScale(nextInteraction)
-                                        .height(38.dp),
+                                        .height(44.dp),
                                 ) {
                                     Text(
-                                        text = "Next Round →",
+                                        text = "${strings.nextRound} →",
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Black,
                                     )
                                 }
                             } else {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(36.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xFF0A1E4D))
-                                        .border(1.dp, Color(0xFF60A5FA).copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
-                                ) {
-                                    Text(
-                                        text = "Waiting for Host...",
-                                        color = Color(0xFFDBEAFE),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                    )
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0xFF0A1E4D))
+                                            .border(1.dp, Color(0xFF60A5FA).copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                                    ) {
+                                        Text(
+                                            text = strings.waitingForHost,
+                                            color = Color(0xFFDBEAFE),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                        )
+                                    }
+                                    // Non-host leave path: if the host never
+                                    // advances (disconnect), the guest is not
+                                    // trapped on this summary.
+                                    Button(
+                                        onClick = onLeaveMatch,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Color(0xFF7F1D1D),
+                                            contentColor = Color.White,
+                                        ),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(44.dp),
+                                    ) {
+                                        Text(
+                                            text = strings.leave,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -400,10 +442,10 @@ fun ScoreboardModal(
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(38.dp),
+                                    .height(44.dp),
                             ) {
                                 Text(
-                                    text = "Next Round →",
+                                    text = "${strings.nextRound} →",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Black,
                                 )
@@ -437,7 +479,9 @@ private fun androidx.compose.foundation.layout.RowScope.TableCell(
     )
 }
 
-private val ENGLISH_USERNAME_REGEX = Regex("^[a-zA-Z0-9 _-]*$")
+// Letters of any script (incl. Bengali), combining marks (Bengali vowel
+// signs), digits, space, _ and -; ZWJ/ZWNJ for Bengali conjuncts.
+private val USERNAME_REGEX = Regex("^[\\p{L}\\p{M}\\p{N} _\\-\\u200C\\u200D]*$")
 private const val MAX_USERNAME_LENGTH = 32
 
 @Composable
@@ -452,17 +496,18 @@ fun ProfileModal(
     totalPoints: Int = 0,
     careerRoundsCompleted: Int = 0,
     averageTricksPerRound: Float = 0f,
-    favoritePartner: String = "None yet",
+    favoritePartner: String = "",
     favoritePartnerMatches: Int = 0,
     isMandatorySetup: Boolean = false,
     onSave: (String, Int, Bitmap?, Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val strings = LocalDakStrings.current
     val scope = rememberCoroutineScope()
     var nameDraft by remember(currentName) {
         mutableStateOf(
-            if (currentName.isNotEmpty() && ENGLISH_USERNAME_REGEX.matches(currentName)) {
+            if (currentName.isNotEmpty() && USERNAME_REGEX.matches(currentName)) {
                 currentName.take(MAX_USERNAME_LENGTH)
             } else {
                 ""
@@ -470,7 +515,7 @@ fun ProfileModal(
         )
     }
     var avatarDraft by remember(currentAvatarIndex) { mutableIntStateOf(currentAvatarIndex) }
-    var rejectedNonEnglish by remember { mutableStateOf(false) }
+    var rejectedInvalidChars by remember { mutableStateOf(false) }
 
     var customBitmapDraft by remember(localAvatarBase64) {
         mutableStateOf(AvatarStorage.decodeAvatarBase64(localAvatarBase64))
@@ -521,7 +566,7 @@ fun ProfileModal(
     val isSaveEnabled = trimmedName.isNotEmpty() &&
         !trimmedName.equals("You", ignoreCase = true) &&
         nameDraft.length <= MAX_USERNAME_LENGTH &&
-        ENGLISH_USERNAME_REGEX.matches(nameDraft)
+        USERNAME_REGEX.matches(nameDraft)
     val hasCustomPhotoActive = customBitmapDraft != null && !pendingRemoveCustom
     val avatarPickerInteraction = remember { MutableInteractionSource() }
     val removePhotoInteraction = remember { MutableInteractionSource() }
@@ -563,18 +608,18 @@ fun ProfileModal(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = if (isMandatorySetup) "Welcome to DAK!" else "Player Profile",
+                    text = if (isMandatorySetup) strings.welcomeDak else strings.playerProfile,
                     color = DakColors.GoldSoft,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Black,
                 )
                 Text(
                     text = if (isMandatorySetup) {
-                        "Choose name & photo"
+                        strings.chooseNamePhoto
                     } else if (totalPoints != 0) {
-                        "Lifetime: $totalPoints pts"
+                        strings.lifetimePts(totalPoints)
                     } else {
-                        "Score: $savedScore"
+                        strings.scorePts(savedScore)
                     },
                     color = Color(0xFF9ED0B6),
                     style = DakTabularStyle,
@@ -603,14 +648,14 @@ fun ProfileModal(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "Career Statistics",
+                            text = strings.careerStats,
                             color = DakColors.GoldBright,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Black,
                             letterSpacing = 0.4.sp,
                         )
                         Text(
-                            text = "$matchesPlayed Matches • $careerRoundsCompleted Rnds",
+                            text = strings.matchesRounds(matchesPlayed, careerRoundsCompleted),
                             color = Color(0xFF9ED0B6),
                             style = DakTabularStyle,
                             fontSize = 9.5.sp,
@@ -623,16 +668,16 @@ fun ProfileModal(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         ProfileStatBox(
-                            label = "Win Rate",
-                            value = "$winRate%",
-                            subLabel = "$matchesWon / $matchesPlayed Won",
+                            label = strings.winRateLabel,
+                            value = "${strings.num(winRate)}%",
+                            subLabel = strings.wonOf(matchesWon, matchesPlayed),
                             valueColor = DakColors.GoldBright,
                             modifier = Modifier.weight(1f),
                         )
                         ProfileStatBox(
-                            label = "Avg Tricks / Rnd",
+                            label = strings.avgTricksLabel,
                             value = formattedAvgTricks,
-                            subLabel = "Out of 13 Tricks",
+                            subLabel = strings.outOf13Tricks,
                             valueColor = DakColors.PositiveGreen,
                             modifier = Modifier.weight(1f),
                         )
@@ -651,15 +696,15 @@ fun ProfileModal(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "FAVORITE TEAM PARTNER",
+                                text = strings.favoritePartnerLabel,
                                 color = Color(0xFF9ED0B6),
-                                fontSize = 8.5.sp,
+                                fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 0.8.sp,
                                 maxLines = 1,
                             )
                             Text(
-                                text = favoritePartner,
+                                text = favoritePartner.ifBlank { strings.noneYet },
                                 color = Color(0xFFFFF6DC),
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Black,
@@ -676,9 +721,9 @@ fun ProfileModal(
                         ) {
                             Text(
                                 text = if (favoritePartnerMatches > 0) {
-                                    "$favoritePartnerMatches ${if (favoritePartnerMatches == 1) "match" else "matches"}"
+                                    strings.matchCount(favoritePartnerMatches)
                                 } else {
-                                    "No history"
+                                    strings.noHistory
                                 },
                                 color = DakColors.GoldSoft,
                                 style = DakTabularStyle,
@@ -734,7 +779,7 @@ fun ProfileModal(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PhotoCamera,
-                            contentDescription = "Upload Profile Photo",
+                            contentDescription = strings.uploadPhoto,
                             tint = Color(0xFF261403),
                             modifier = Modifier.size(13.dp),
                         )
@@ -746,13 +791,13 @@ fun ProfileModal(
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(
-                        text = if (isProcessingPhoto) "Processing photo..." else if (hasCustomPhotoActive) "Custom Photo Active" else "Profile Photo",
+                        text = if (isProcessingPhoto) strings.processingPhoto else if (hasCustomPhotoActive) strings.customPhotoActive else strings.profilePhoto,
                         color = Color.White,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "Tap avatar to pick from Gallery",
+                        text = strings.tapAvatarGallery,
                         color = Color(0xFF9ED0B6),
                         fontSize = 10.sp,
                     )
@@ -773,16 +818,16 @@ fun ProfileModal(
                                     newPickedBitmap = null
                                     customBitmapDraft = null
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "Remove Photo",
+                                contentDescription = strings.removePhoto,
                                 tint = Color(0xFFFCA5A5),
                                 modifier = Modifier.size(12.dp),
                             )
                             Text(
-                                text = "Remove Photo",
+                                text = strings.removePhoto,
                                 color = Color(0xFFFCA5A5),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -815,7 +860,12 @@ fun ProfileModal(
                                     customBitmapDraft = null
                                 }
                             }
-                            .padding(2.dp),
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = "${strings.profilePhoto} ${strings.num(i + 1)}"
+                                role = Role.Button
+                                selected = isPresetSelected
+                            }
+                            .padding(6.dp),
                     ) {
                         AvatarPortrait(seat = SeatId.SOUTH, avatarIndex = i, size = 32.dp)
                     }
@@ -826,17 +876,17 @@ fun ProfileModal(
                 OutlinedTextField(
                     value = nameDraft,
                     onValueChange = { incoming ->
-                        if (incoming.length <= MAX_USERNAME_LENGTH && ENGLISH_USERNAME_REGEX.matches(incoming)) {
+                        if (incoming.length <= MAX_USERNAME_LENGTH && USERNAME_REGEX.matches(incoming)) {
                             nameDraft = incoming
-                            rejectedNonEnglish = false
-                        } else if (!ENGLISH_USERNAME_REGEX.matches(incoming)) {
-                            rejectedNonEnglish = true
+                            rejectedInvalidChars = false
+                        } else if (!USERNAME_REGEX.matches(incoming)) {
+                            rejectedInvalidChars = true
                         }
                     },
                     singleLine = true,
-                    label = { Text("Display Name (English only)", fontSize = 11.sp) },
-                    placeholder = { Text("Enter your name", color = Color.White.copy(alpha = 0.4f), fontSize = 12.sp) },
-                    isError = rejectedNonEnglish,
+                    label = { Text(strings.displayNameLabel, fontSize = 11.sp) },
+                    placeholder = { Text(strings.enterNameHint, color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp) },
+                    isError = rejectedInvalidChars,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = DakColors.GoldBright,
                         unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
@@ -852,21 +902,21 @@ fun ProfileModal(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                 ) {
                     Text(
-                        text = if (rejectedNonEnglish) {
-                            "English letters, numbers, spaces, _ or - only"
+                        text = if (rejectedInvalidChars) {
+                            strings.nameCharsHint
                         } else if (trimmedName.equals("You", ignoreCase = true)) {
-                            "\"You\" is reserved — pick another name"
+                            strings.reservedYouHint
                         } else if (isMandatorySetup && trimmedName.isEmpty()) {
-                            "Required to enter the game"
+                            strings.requiredNameHint
                         } else {
                             ""
                         },
-                        color = if (rejectedNonEnglish) Color(0xFFFCA5A5) else Color(0xFF9ED0B6),
+                        color = if (rejectedInvalidChars) Color(0xFFFCA5A5) else Color(0xFF9ED0B6),
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${nameDraft.length}/$MAX_USERNAME_LENGTH",
+                        text = "${strings.num(nameDraft.length)}/${strings.num(MAX_USERNAME_LENGTH)}",
                         color = if (nameDraft.length >= MAX_USERNAME_LENGTH) DakColors.GoldBright else Color(0xFF9ED0B6),
                         style = DakTabularStyle,
                         fontSize = 10.sp,
@@ -883,7 +933,7 @@ fun ProfileModal(
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF153426), contentColor = Color.White),
                         modifier = Modifier.weight(1f).dakPressScale(cancelInteraction, pressedScale = 0.96f),
                     ) {
-                        Text("Cancel", fontWeight = FontWeight.Bold)
+                        Text(strings.cancel, fontWeight = FontWeight.Bold)
                     }
                 }
                 Button(
@@ -903,7 +953,7 @@ fun ProfileModal(
                     ),
                     modifier = Modifier.weight(1f).dakPressScale(saveInteraction, enabled = isSaveEnabled, pressedScale = 0.96f),
                 ) {
-                    Text(if (isMandatorySetup) "Enter Table" else "Save", fontWeight = FontWeight.Black)
+                    Text(if (isMandatorySetup) strings.enterTable else strings.save, fontWeight = FontWeight.Black)
                 }
             }
         }
@@ -937,7 +987,7 @@ private fun ProfileStatBox(
         Text(
             text = label.uppercase(),
             color = Color(0xFF9ED0B6),
-            fontSize = 8.5.sp,
+            fontSize = 9.5.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.7.sp,
             maxLines = 1,
@@ -947,7 +997,7 @@ private fun ProfileStatBox(
                 text = subLabel,
                 color = Color(0xFFC7E0D2).copy(alpha = 0.8f),
                 style = DakTabularStyle,
-                fontSize = 8.sp,
+                fontSize = 9.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -989,12 +1039,12 @@ private fun PrivacyPolicyLinkRow(onClick: () -> Unit) {
         ) {
             Icon(
                 imageVector = Icons.Rounded.Security,
-                contentDescription = "Privacy Policy",
+                contentDescription = LocalDakStrings.current.privacyPolicyLabel,
                 tint = DakColors.GoldSoft,
                 modifier = Modifier.size(16.dp),
             )
             Text(
-                text = "Privacy Policy",
+                text = LocalDakStrings.current.privacyPolicyLabel,
                 color = Color(0xFFE5F2EB),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
@@ -1002,7 +1052,7 @@ private fun PrivacyPolicyLinkRow(onClick: () -> Unit) {
         }
         Icon(
             imageVector = Icons.Rounded.OpenInNew,
-            contentDescription = "Open Privacy Policy",
+            contentDescription = LocalDakStrings.current.privacyPolicyLabel,
             tint = Color(0xFF9FB8AA),
             modifier = Modifier.size(15.dp),
         )
@@ -1030,12 +1080,12 @@ private fun PrivacyAdSettingsRow(onClick: () -> Unit) {
         ) {
             Icon(
                 imageVector = Icons.Rounded.Security,
-                contentDescription = "Privacy & Ad Settings",
+                contentDescription = LocalDakStrings.current.privacyAdSettingsLabel,
                 tint = DakColors.GoldBright,
                 modifier = Modifier.size(16.dp),
             )
             Text(
-                text = "Privacy & Ad Settings",
+                text = LocalDakStrings.current.privacyAdSettingsLabel,
                 color = Color(0xFFE5F2EB),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
@@ -1043,7 +1093,7 @@ private fun PrivacyAdSettingsRow(onClick: () -> Unit) {
         }
         Icon(
             imageVector = Icons.Rounded.OpenInNew,
-            contentDescription = "Open Privacy & Ad Settings",
+            contentDescription = LocalDakStrings.current.privacyAdSettingsLabel,
             tint = Color(0xFF9FB8AA),
             modifier = Modifier.size(15.dp),
         )
@@ -1068,6 +1118,7 @@ fun SettingsModal(
     timedSongUnlocks: Map<BackgroundSong, Long> = emptyMap(),
     songAdViews: Map<BackgroundSong, List<Long>> = emptyMap(),
     rewardedThemeEnabled: Boolean = false,
+    adConsentEnabled: Boolean = false,
     onSelectLanguage: (AppLanguage) -> Unit = {},
     onMusicSettingsChange: (Boolean, Float) -> Unit = { _, _ -> },
     onSelectAudioTheme: (AudioTheme) -> Unit = {},
@@ -1096,6 +1147,18 @@ fun SettingsModal(
     var teamX by remember(teamXName) { mutableStateOf(teamXName) }
     var teamY by remember(teamYName) { mutableStateOf(teamYName) }
     var resetConfirmationOpen by remember { mutableStateOf(false) }
+    var notificationsGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted -> notificationsGranted = granted }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1120,12 +1183,20 @@ fun SettingsModal(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(strings.settings, color = DakColors.GoldSoft, fontSize = 15.sp, fontWeight = FontWeight.Black)
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = strings.close,
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clickable(onClick = onDismiss)
+                        .semantics { contentDescription = strings.close; role = Role.Button },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
 
             // Language Toggle (English default / বাংলা)
@@ -1224,7 +1295,7 @@ fun SettingsModal(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "${(musicVol * 100f).roundToInt()}%",
+                        text = "${strings.num((musicVol * 100f).roundToInt())}%",
                         color = if (musicOn) DakColors.GoldSoft else Color(0xFF94A3B8),
                         style = DakTabularStyle,
                         fontSize = 10.5.sp,
@@ -1311,14 +1382,22 @@ fun SettingsModal(
             }
 
             // Background Music — pick a song (premium songs unlock for 1 hour per Rewarded Ad, max 2 ads per hour)
-            val nowMs = System.currentTimeMillis()
+            // Expiry tick: re-read the clock every 30s while Settings is open
+            // so "Xm left" / expired states stay honest without reopening.
+            var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    delay(30_000L)
+                    nowMs = System.currentTimeMillis()
+                }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Background Music", color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(strings.backgroundMusic, color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     Text(
                         text = strings.backgroundSongName(selectedSong),
                         color = if (musicOn) DakColors.GoldSoft else Color(0xFF94A3B8),
@@ -1330,7 +1409,7 @@ fun SettingsModal(
                 }
                 BackgroundSong.entries.forEach { song ->
                     val songExpMs = timedSongUnlocks[song] ?: 0L
-                    val songUnlocked = !song.isPremium || songExpMs > nowMs
+                    val songUnlocked = !song.isPremium || isTimedUnlockActive(songExpMs, nowMs)
                     val songMinutesLeft = if (song.isPremium) minutesLeft(songExpMs, nowMs) else 0
                     val songViews = songAdViews[song] ?: emptyList()
                     val songCanWatchAd = canWatchAd(songViews, nowMs)
@@ -1368,18 +1447,27 @@ fun SettingsModal(
                                             onUnlockBackgroundSong(song)
                                             Toast.makeText(
                                                 context,
-                                                "${strings.backgroundSongName(song)} unlocked for 1 hour!",
+                                                strings.songUnlockedToast(strings.backgroundSongName(song)),
                                                 Toast.LENGTH_SHORT,
                                             ).show()
                                         },
-                                        onUnavailable = {
+                                        onUnavailable = { reason ->
+                                            Toast.makeText(context, reason.userMessage(strings), Toast.LENGTH_SHORT).show()
+                                        },
+                                        onDismissedWithoutReward = {
                                             Toast.makeText(
                                                 context,
-                                                "Rewarded video ad is loading — please try again in a moment.",
+                                                strings.adClosedNoUnlock,
                                                 Toast.LENGTH_SHORT,
                                             ).show()
                                         },
                                     )
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        strings.adUnavailable,
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
                                 }
                             }
                             .padding(horizontal = 9.dp, vertical = 7.dp),
@@ -1402,7 +1490,7 @@ fun SettingsModal(
                             Text(
                                 text = strings.backgroundSongDescription(song),
                                 color = Color(0xFFA8CCB9),
-                                fontSize = 8.5.sp,
+                                fontSize = 9.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1410,16 +1498,60 @@ fun SettingsModal(
                         }
                         Text(
                             text = when {
-                                songActive -> "Playing"
-                                songUnlocked -> "Tap to Play • ${songMinutesLeft}m left"
+                                songActive -> strings.playingLabel
+                                selectedSong == song && song.isPremium && !songUnlocked ->
+                                    strings.selectedExpiredLabel
+                                songUnlocked -> strings.tapToPlayMinutes(songMinutesLeft)
                                 songLimitReached -> strings.adLimitRetryMinutes(songRetryMinutes)
-                                rewardedThemeEnabled -> "🎬 Watch Ad"
-                                else -> "Locked"
+                                rewardedThemeEnabled -> strings.watchAdPlain
+                                else -> strings.lockedAdsUnavailable
                             },
                             color = if (songUnlocked) DakColors.GoldSoft else DakColors.GoldBright,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Black,
                         )
+                        // Extension: the 2nd ad inside the per-item hourly
+                        // cap adds another hour instead of being wasted.
+                        if (song.isPremium && songUnlocked && rewardedThemeEnabled && songCanWatchAd) {
+                            Text(
+                                text = strings.extendHourChip,
+                                color = DakColors.GoldBright,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Black,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFF422006))
+                                    .border(0.8.dp, DakColors.GoldWarm, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        AdManager.showRewardedAd(
+                                            activity = hostActivity,
+                                            onRewardEarned = {
+                                                onUnlockBackgroundSong(song)
+                                                Toast.makeText(
+                                                    context,
+                                                    strings.songExtendedToast(strings.backgroundSongName(song)),
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            },
+                                            onUnavailable = { reason ->
+                                                Toast.makeText(
+                                                    context,
+                                                    reason.userMessage(strings),
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            },
+                                            onDismissedWithoutReward = {
+                                                Toast.makeText(
+                                                    context,
+                                                    strings.adClosedNoExtension,
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            },
+                                        )
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -1469,6 +1601,7 @@ fun SettingsModal(
             val themeStatusText = when {
                 selectedTableTheme.isPremium && activeThemeMinutesLeft > 0 ->
                     strings.vipActiveRemainingMinutes(activeThemeMinutesLeft)
+                selectedTableTheme.isPremium -> strings.selectedExpiredLabel
                 rewardedThemeEnabled ->
                     strings.vipUnlockTapPreview
                 else ->
@@ -1511,7 +1644,7 @@ fun SettingsModal(
                 ) {
                     Text(
                         text = when {
-                            selectedTableTheme.isPremium && activeThemeMinutesLeft > 0 -> "VIP • ${activeThemeMinutesLeft}m"
+                            selectedTableTheme.isPremium && activeThemeMinutesLeft > 0 -> "VIP • ${strings.num(activeThemeMinutesLeft)}m"
                             else -> "VIP 🎬"
                         },
                         color = DakColors.GoldBright,
@@ -1527,7 +1660,9 @@ fun SettingsModal(
                 }
             }
 
-            if (privacyOptionsRequired || ConsentManager.isPrivacyOptionsRequired(context)) {
+            if (adConsentEnabled &&
+                (privacyOptionsRequired || ConsentManager.isPrivacyOptionsRequired(context))
+            ) {
                 PrivacyAdSettingsRow(
                     onClick = {
                         if (hostActivity != null) {
@@ -1538,6 +1673,27 @@ fun SettingsModal(
             }
 
             PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
+
+            // Contextual notification opt-in (audit P1-28): asked only when
+            // the player taps here in Settings, never automatically on Home.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationsGranted) {
+                Button(
+                    onClick = {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF1B4D33),
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "Enable update notifications",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
@@ -1595,11 +1751,20 @@ fun TableThemeModal(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val strings = LocalDakStrings.current
     val hostActivity = context as? Activity
     var previewTableTheme by remember(selectedTableTheme) { mutableStateOf(selectedTableTheme) }
-    val nowMs = System.currentTimeMillis()
+    // Expiry tick while the picker is open (30s): minutes-left counts down
+    // and a theme expiring under the picker flips to its expired state.
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
     val previewExpMs = unlockedThemeExpiresAtEpochMs[previewTableTheme] ?: 0L
-    val isPreviewUnlocked = !previewTableTheme.isPremium || previewExpMs > nowMs
+    val isPreviewUnlocked = !previewTableTheme.isPremium || isTimedUnlockActive(previewExpMs, nowMs)
     val isPreviewActive = selectedTableTheme == previewTableTheme && isPreviewUnlocked
     val previewMinutesLeft = if (previewTableTheme.isPremium) minutesLeft(previewExpMs, nowMs) else 0
     val previewViews = themeAdViews[previewTableTheme] ?: emptyList()
@@ -1630,28 +1795,32 @@ fun TableThemeModal(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
-                        text = "Table Themes",
+                        text = strings.tableThemesPlain,
                         color = DakColors.GoldBright,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Black,
                     )
                     Text(
-                        text = if (rewardedThemeEnabled) {
-                            "Tap any theme to preview — premium themes unlock for 1 hour with one ad (max 2 ads per hour)"
-                        } else {
-                            "Tap any theme to preview — ad unlock is currently unavailable"
-                        },
+                        text = if (rewardedThemeEnabled) strings.themeHintAds else strings.themeHintNoAds,
                         color = Color(0xFFA8CCB9),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Close",
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clickable(onClick = onDismiss)
+                        .semantics { contentDescription = strings.close; role = Role.Button },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
 
             TableThemeLivePreviewCard(
@@ -1672,14 +1841,17 @@ fun TableThemeModal(
                             onUnlockTableTheme(previewTableTheme)
                             Toast.makeText(
                                 context,
-                                "${previewTableTheme.displayName} unlocked for 1 hour!",
+                                strings.themeUnlockedToast(strings.tableThemeName(previewTableTheme)),
                                 Toast.LENGTH_SHORT,
                             ).show()
                         },
-                        onUnavailable = {
+                        onUnavailable = { reason ->
+                            Toast.makeText(context, reason.userMessage(strings), Toast.LENGTH_SHORT).show()
+                        },
+                        onDismissedWithoutReward = {
                             Toast.makeText(
                                 context,
-                                "Rewarded video ad is loading — please try again in a moment.",
+                                strings.adClosedNoUnlock,
                                 Toast.LENGTH_SHORT,
                             ).show()
                         },
@@ -1692,7 +1864,7 @@ fun TableThemeModal(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         rowThemes.forEach { theme ->
                             val expMs = unlockedThemeExpiresAtEpochMs[theme] ?: 0L
-                            val isUnlocked = !theme.isPremium || expMs > nowMs
+                            val isUnlocked = !theme.isPremium || isTimedUnlockActive(expMs, nowMs)
                             val isSelected = selectedTableTheme == theme && isUnlocked
                             val isPreviewing = previewTableTheme == theme
                             val minutesLeftValue = if (theme.isPremium) minutesLeft(expMs, nowMs) else 0
@@ -1700,13 +1872,28 @@ fun TableThemeModal(
                             val themeCanWatchAd = canWatchAd(themeViews, nowMs)
                             val themeRetryMinutes = adRetryInMinutes(themeViews, nowMs)
                             val themeLimitReached = theme.isPremium && !isUnlocked && !themeCanWatchAd
+                            val freeTag = if (theme == TableTheme.LIQUID_GLASS) {
+                                strings.defaultThemeLabel
+                            } else {
+                                strings.freeThemeLabel
+                            }
                             val statusSub = when {
-                                !theme.isPremium -> if (isSelected) "Active • Default" else if (isPreviewing) "Previewing • Default" else "Default"
-                                isUnlocked -> if (isSelected) "Active • ${minutesLeftValue}m left" else "Unlocked • ${minutesLeftValue}m left"
-                                themeLimitReached -> "Try again in ${themeRetryMinutes}m"
-                                isPreviewing && rewardedThemeEnabled -> "Previewing • Tap again for Ad"
-                                rewardedThemeEnabled -> "Tap to Preview • 🎬 1h"
-                                else -> "Tap to Preview • Locked"
+                                !theme.isPremium -> when {
+                                    isSelected -> "${strings.activePlain} • $freeTag"
+                                    isPreviewing -> "${strings.previewingPlain} • $freeTag"
+                                    else -> freeTag
+                                }
+                                selectedTableTheme == theme && !isUnlocked ->
+                                    strings.selectedExpiredLabel
+                                isUnlocked -> if (isSelected) {
+                                    "${strings.activePlain} • ${strings.minutesLeftLabel(minutesLeftValue)}"
+                                } else {
+                                    "${strings.unlockedPlain} • ${strings.minutesLeftLabel(minutesLeftValue)}"
+                                }
+                                themeLimitReached -> strings.adLimitRetryMinutes(themeRetryMinutes)
+                                isPreviewing && rewardedThemeEnabled -> strings.previewingTapAd
+                                rewardedThemeEnabled -> strings.tapPreviewAd
+                                else -> strings.tapPreviewLocked
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1731,6 +1918,12 @@ fun TableThemeModal(
                                         },
                                         shape = RoundedCornerShape(10.dp),
                                     )
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription =
+                                            "${strings.tableThemeName(theme)}, $statusSub"
+                                        role = Role.Button
+                                        selected = isSelected || isPreviewing
+                                    }
                                     .clickable {
                                         if (previewTableTheme != theme) {
                                             previewTableTheme = theme
@@ -1742,7 +1935,7 @@ fun TableThemeModal(
                                         } else if (themeLimitReached) {
                                             Toast.makeText(
                                                 context,
-                                                "Try again in ${themeRetryMinutes}m",
+                                                strings.adLimitRetryMinutes(themeRetryMinutes),
                                                 Toast.LENGTH_SHORT,
                                             ).show()
                                         } else if (rewardedThemeEnabled) {
@@ -1752,26 +1945,29 @@ fun TableThemeModal(
                                                     onUnlockTableTheme(theme)
                                                     Toast.makeText(
                                                         context,
-                                                        "${theme.displayName} unlocked for 1 hour!",
+                                                        strings.themeUnlockedToast(strings.tableThemeName(theme)),
                                                         Toast.LENGTH_SHORT,
                                                     ).show()
                                                 },
-                                                onUnavailable = {
+                                                onUnavailable = { reason ->
+                                                    Toast.makeText(context, reason.userMessage(strings), Toast.LENGTH_SHORT).show()
+                                                },
+                                                onDismissedWithoutReward = {
                                                     Toast.makeText(
                                                         context,
-                                                        "Rewarded video ad is loading — please try again in a moment.",
+                                                        strings.adClosedNoUnlock,
                                                         Toast.LENGTH_SHORT,
                                                     ).show()
                                                 },
                                             )
                                         }
                                     }
-                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                                    .padding(horizontal = 9.dp, vertical = 10.dp),
                             ) {
                                 MiniTableThemeSwatch(theme = theme)
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = theme.displayName,
+                                        text = strings.tableThemeName(theme),
                                         color = if (isPreviewing || isSelected) DakColors.GoldBright else Color.White,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
@@ -1794,23 +1990,6 @@ fun TableThemeModal(
             }
         }
     }
-}
-
-private fun tableThemeAestheticNote(theme: TableTheme): String = when (theme) {
-    TableTheme.LIQUID_GLASS -> "Frosted glass panels floating over deep emerald felt"
-    TableTheme.CASINO_ROYALE -> "Burgundy velvet and champagne gold in a near-black VIP lounge"
-    TableTheme.MINIMAL_LIGHT -> "Bright paper and pale sage — calm, clear, daytime friendly"
-    TableTheme.NEON_NIGHT -> "Deep navy felt with cyan and magenta neon glow"
-    TableTheme.HERITAGE -> "Deep green and maroon with brass alpana trim"
-    TableTheme.EMERALD -> "Signature emerald tournament felt with warm gold pinstripe"
-    TableTheme.ROYAL_BLUE -> "Deep sapphire casino felt with high-contrast gold stitching"
-    TableTheme.CLASSIC_MAROON -> "Velvet crimson club felt with classic mahogany & gold trim"
-    TableTheme.GOLDEN_VIP -> "Imperial amber-gold felt with luminous VIP gold accents"
-    TableTheme.ROYAL_CRIMSON_VELVET -> "Deep ruby-red velvet felt with a brushed 24K gold rail"
-    TableTheme.MIDNIGHT_SAPPHIRE_VIP -> "Rich royal navy felt with platinum-silver & gold rail"
-    TableTheme.OBSIDIAN_GOLD -> "Matte charcoal-black felt with a glowing champagne-gold rail"
-    TableTheme.IMPERIAL_AMETHYST -> "Deep royal purple felt with an elegant rose-gold rail"
-    TableTheme.EMERALD_GRANDMASTER -> "Vibrant tournament emerald with dark mahogany & brass rail"
 }
 
 @Composable
@@ -1868,6 +2047,7 @@ private fun TableThemeLivePreviewCard(
     val railColors = remember(theme) { tableThemeRailColors(theme) }
     val trimColor = remember(theme) { tableThemeTrimColor(theme) }
     val ctaInteraction = remember { MutableInteractionSource() }
+    val strings = LocalDakStrings.current
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -2003,12 +2183,12 @@ private fun TableThemeLivePreviewCard(
             ) {
                 Text(
                     text = when {
-                        isActive -> "ACTIVE"
-                        isUnlocked -> "UNLOCKED"
-                        else -> "PREVIEW"
+                        isActive -> strings.activePlain.uppercase()
+                        isUnlocked -> strings.unlockedPlain.uppercase()
+                        else -> strings.previewingPlain.uppercase()
                     },
                     color = if (isUnlocked) Color(0xFF86EFAC) else DakColors.GoldBright,
-                    fontSize = 7.5.sp,
+                    fontSize = 9.sp,
                     fontWeight = FontWeight.Black,
                 )
             }
@@ -2024,7 +2204,7 @@ private fun TableThemeLivePreviewCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = theme.displayName,
+                    text = strings.tableThemeName(theme),
                     color = DakColors.GoldBright,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Black,
@@ -2042,7 +2222,7 @@ private fun TableThemeLivePreviewCard(
                         Text(
                             text = "VIP",
                             color = DakColors.GoldBright,
-                            fontSize = 8.sp,
+                            fontSize = 9.5.sp,
                             fontWeight = FontWeight.Black,
                         )
                     }
@@ -2050,7 +2230,7 @@ private fun TableThemeLivePreviewCard(
             }
 
             Text(
-                text = tableThemeAestheticNote(theme),
+                text = strings.themeAestheticNote(theme),
                 color = Color(0xFFC7E0D2),
                 fontSize = 9.5.sp,
                 lineHeight = 12.5.sp,
@@ -2073,8 +2253,9 @@ private fun TableThemeLivePreviewCard(
                     ) {
                         Text(
                             text = when {
-                                theme.isPremium && minutesLeftValue > 0 -> "✓ Active Theme • ${minutesLeftValue}m left"
-                                else -> "✓ Active Theme on Table"
+                                theme.isPremium && minutesLeftValue > 0 ->
+                                    strings.activeThemeRemainingMinutes(minutesLeftValue)
+                                else -> strings.activeThemeOnTable
                             },
                             color = Color(0xFF86EFAC),
                             fontSize = 9.5.sp,
@@ -2087,7 +2268,7 @@ private fun TableThemeLivePreviewCard(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(28.dp)
+                            .height(44.dp)
                             .dakPressScale(ctaInteraction)
                             .clip(RoundedCornerShape(8.dp))
                             .background(DakColors.GoldBright)
@@ -2099,9 +2280,9 @@ private fun TableThemeLivePreviewCard(
                     ) {
                         Text(
                             text = if (theme.isPremium && minutesLeftValue > 0) {
-                                "Apply Theme (${minutesLeftValue}m left)"
+                                strings.applyThemeMinutes(minutesLeftValue)
                             } else {
-                                "Apply Theme"
+                                strings.applyTheme
                             },
                             color = Color(0xFF261403),
                             fontSize = 10.sp,
@@ -2114,7 +2295,7 @@ private fun TableThemeLivePreviewCard(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(28.dp)
+                            .height(44.dp)
                             .dakPressScale(ctaInteraction)
                             .clip(RoundedCornerShape(8.dp))
                             .background(
@@ -2130,7 +2311,7 @@ private fun TableThemeLivePreviewCard(
                             ),
                     ) {
                         Text(
-                            text = "🎬 Watch Ad to Unlock (1h)",
+                            text = strings.watchAdUnlock,
                             color = Color.White,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Black,
@@ -2148,7 +2329,7 @@ private fun TableThemeLivePreviewCard(
                             .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(8.dp)),
                     ) {
                         Text(
-                            text = "Try again in ${retryMinutes}m",
+                            text = strings.adLimitRetryMinutes(retryMinutes),
                             color = Color(0xFF9FB8AA),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Black,
@@ -2166,12 +2347,35 @@ private fun TableThemeLivePreviewCard(
                             .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(8.dp)),
                     ) {
                         Text(
-                            text = "Preview Only • Ad Unlock Unavailable",
+                            text = strings.previewOnlyLocked,
                             color = Color(0xFF9FB8AA),
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                         )
                     }
+                }
+            }
+
+            // Extension: while a premium theme is unlocked, the 2nd ad
+            // inside the per-item hourly cap adds another hour (so a theme
+            // need not expire mid-match) instead of being unusable.
+            if (theme.isPremium && isUnlocked && rewardedThemeEnabled && canWatchAd) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF422006))
+                        .border(0.8.dp, DakColors.GoldWarm, RoundedCornerShape(8.dp))
+                        .clickable(onClick = onWatchAdToUnlock),
+                ) {
+                    Text(
+                        text = strings.extendAdLabel,
+                        color = DakColors.GoldBright,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                    )
                 }
             }
         }
@@ -2181,6 +2385,7 @@ private fun TableThemeLivePreviewCard(
 @Composable
 fun RulesModal(onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val strings = LocalDakStrings.current
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -2198,17 +2403,12 @@ fun RulesModal(onDismiss: () -> Unit) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("DAK — Rules", color = DakColors.GoldSoft, fontSize = 16.sp, fontWeight = FontWeight.Black)
+            Text(strings.rulesTitle, color = DakColors.GoldSoft, fontSize = 16.sp, fontWeight = FontWeight.Black)
             Text(
-                text = "• 52-card 2v2 partnership game (You + Partner vs Bot 1 + Bot 2).\n" +
-                    "• Deal 5 cards each -> Bidding starts from Dealer's right (7–13 or Pass; Auto-7 if first 3 pass).\n" +
-                    "• Highest bidder hides 1 card face-down as Hidden Trump -> Deal remaining 4 + 4 cards.\n" +
-                    "• Trick 1 starts from the highest bidder's right. Must follow lead suit if held.\n" +
-                    "• Void in lead suit while trump is hidden? Tap Show to flip the exact trump card and return it to the bidder.\n" +
-                    "• Bid-vs-5 Scoring: Calling team targets their Bid; opposing team targets 5 tricks.",
+                text = strings.rulesBody,
                 color = Color(0xFFE5F2EB),
-                fontSize = 11.5.sp,
-                lineHeight = 16.sp,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
             )
             PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
             Button(
@@ -2216,7 +2416,7 @@ fun RulesModal(onDismiss: () -> Unit) {
                 colors = ButtonDefaults.buttonColors(containerColor = DakColors.GoldBright, contentColor = Color(0xFF261403)),
                 modifier = Modifier.align(Alignment.End),
             ) {
-                Text("Got It", fontWeight = FontWeight.Black)
+                Text(strings.stepGotIt, fontWeight = FontWeight.Black)
             }
         }
     }
@@ -2252,6 +2452,8 @@ fun PrivateLobbyModal(
     val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
     var copiedFeedback by remember(room.roomCode) { mutableStateOf(false) }
     var pendingNearbyAction by remember { mutableStateOf<String?>(null) }
+    var nearbyRationaleAction by remember { mutableStateOf<String?>(null) }
+    var nearbyPermissionDenied by remember { mutableStateOf(false) }
 
     val nearbyPermissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -2263,6 +2465,7 @@ fun PrivateLobbyModal(
                 "DISCOVER" -> onStartNearbyDiscovery()
             }
         } else {
+            nearbyPermissionDenied = true
             onNearbyPermissionDenied()
         }
         pendingNearbyAction = null
@@ -2274,11 +2477,69 @@ fun PrivateLobbyModal(
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
         if (!missing) {
+            nearbyPermissionDenied = false
             if (action == "HOST") onStartNearbyHost() else onStartNearbyDiscovery()
         } else {
-            pendingNearbyAction = action
-            nearbyPermissionsLauncher.launch(perms)
+            // Rationale first: explain why, incl. that GPS is never used.
+            nearbyRationaleAction = action
         }
+    }
+
+    nearbyRationaleAction?.let { action ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { nearbyRationaleAction = null },
+            title = { Text("Nearby Bluetooth permission") },
+            text = {
+                Text(
+                    "Dak uses Bluetooth / Nearby devices only to find and connect to friends " +
+                        "physically next to you for offline play. Dak does not use your GPS location. " +
+                        "Without this permission, Offline Nearby cannot start (Solo and Online still work)."
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    nearbyRationaleAction = null
+                    pendingNearbyAction = action
+                    nearbyPermissionsLauncher.launch(NearbyBluetoothManager.requiredPermissions())
+                }) { Text("Continue") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { nearbyRationaleAction = null }) {
+                    Text("Not now")
+                }
+            },
+        )
+    }
+
+    if (nearbyPermissionDenied) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { nearbyPermissionDenied = false },
+            title = { Text("Permission denied") },
+            text = {
+                Text(
+                    "Offline Nearby needs the Bluetooth / Nearby devices permission. " +
+                        "Open Settings > Apps > Dak > Permissions, allow Nearby devices / Bluetooth, then come back and try again."
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    nearbyPermissionDenied = false
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + context.packageName),
+                            )
+                        )
+                    }
+                }) { Text("Open Settings") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { nearbyPermissionDenied = false }) {
+                    Text("Close")
+                }
+            },
+        )
     }
 
     Dialog(
@@ -2320,18 +2581,26 @@ fun PrivateLobbyModal(
                             Text(
                                 text = if (room.isHost) "HOST LIVE" else "CONNECTED",
                                 color = Color(0xFF86EFAC),
-                                fontSize = 8.5.sp,
+                                fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Black,
                             )
                         }
                     }
                 }
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = strings.close,
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clickable(onClick = onDismiss)
+                        .semantics { contentDescription = strings.close; role = Role.Button },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
 
             // 2 Equal-Width Segmented Connection Tabs (Online Room & Bluetooth)
@@ -3028,7 +3297,7 @@ fun PrivateLobbyModal(
                         Text(
                             text = if (seat.team == TeamId.X) room.teamXName.ifBlank { "Team X" } else room.teamYName.ifBlank { "Team Y" },
                             color = if (seat.team == TeamId.X) DakColors.GoldSoft else Color(0xFF93C5FD),
-                            fontSize = 8.5.sp,
+                            fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -3077,7 +3346,7 @@ fun PrivateLobbyModal(
                         Text(
                             text = seatSubTag,
                             color = if (isYou) DakColors.GoldSoft else Color(0xFF8FB3A1),
-                            fontSize = 7.5.sp,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -3167,7 +3436,7 @@ fun PrivateLobbyModal(
                 }
             }
 
-            if (!isMatchStarted && remoteConfigLoaded && remoteAd.admobEnabled && remoteAd.bannerEnabled && remoteAd.bannerAdUnitId.isNotBlank()) {
+            if (!isMatchStarted && remoteConfigLoaded && remoteAd.isBannerEnabled) {
                 AdMobBannerBar(
                     adUnitId = remoteAd.bannerAdUnitId,
                     maxWidthDp = 420,
@@ -3353,12 +3622,20 @@ fun OfflineResumeChoiceModal(
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Black,
                 )
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = strings.close,
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clickable(onClick = onDismiss)
+                        .semantics { contentDescription = strings.close; role = Role.Button },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
             Text(
                 text = "You have an unfinished offline match saved on this device.",
@@ -3443,7 +3720,7 @@ fun OnlineRejoinModal(
                     contentColor = Color.White,
                 ),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(38.dp),
+                modifier = Modifier.fillMaxWidth().height(44.dp),
             ) {
                 Text("Leave Match", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
             }
@@ -3546,7 +3823,7 @@ fun MatchDismissedModal(
                     contentColor = Color(0xFF261403),
                 ),
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth().height(38.dp),
+                modifier = Modifier.fillMaxWidth().height(44.dp),
             ) {
                 Text("OK", fontWeight = FontWeight.Black)
             }
@@ -3573,8 +3850,9 @@ fun MatchResultModal(
     val borderAccent = if (localDidWin) DakColors.GoldBright else Color(0xFFEF4444)
     val scoreX = cumulativePoints[TeamId.X] ?: 0
     val scoreY = cumulativePoints[TeamId.Y] ?: 0
-    val teamX = teamNames[TeamId.X] ?: "Team X"
-    val teamY = teamNames[TeamId.Y] ?: "Team Y"
+    val strings = LocalDakStrings.current
+    val teamX = teamNames[TeamId.X] ?: strings.teamXName
+    val teamY = teamNames[TeamId.Y] ?: strings.teamYName
 
     Dialog(
         onDismissRequest = {},
@@ -3704,14 +3982,14 @@ fun MatchResultModal(
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (localDidWin) "VICTORY" else "DEFEAT",
+                        text = if (localDidWin) strings.victoryLabel else strings.defeatLabel,
                         color = if (localDidWin) DakColors.GoldBright else Color(0xFFFCA5A5),
                         fontSize = 21.sp,
                         fontWeight = FontWeight.Black,
                         letterSpacing = 2.sp,
                     )
                     Text(
-                        text = "$winningTeamName Wins!",
+                        text = strings.teamWinsLabel(winningTeamName),
                         color = Color.White,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.Bold,
@@ -3728,7 +4006,7 @@ fun MatchResultModal(
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 ) {
                     Text(
-                        text = "$roundsPlayed Rounds",
+                        text = strings.roundsCount(roundsPlayed),
                         color = Color(0xFFD7EBE0),
                         style = DakTabularStyle,
                         fontSize = 11.sp,
@@ -3756,7 +4034,7 @@ fun MatchResultModal(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "$scoreX",
+                        text = strings.num(scoreX),
                         color = DakColors.GoldBright,
                         style = DakTabularStyle,
                         fontSize = 22.sp,
@@ -3768,7 +4046,7 @@ fun MatchResultModal(
                     modifier = Modifier.align(Alignment.CenterVertically),
                 ) {
                     Text(
-                        text = "VS",
+                        text = strings.vsLabel,
                         color = Color.White.copy(alpha = 0.45f),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Black,
@@ -3784,7 +4062,7 @@ fun MatchResultModal(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "$scoreY",
+                        text = strings.num(scoreY),
                         color = Color.White,
                         style = DakTabularStyle,
                         fontSize = 22.sp,
@@ -3796,9 +4074,9 @@ fun MatchResultModal(
             if (isMultiplayer && !isHost) {
                 Text(
                     text = if (hasRequestedRematch) {
-                        "Rematch requested — waiting for Host to deal..."
+                        strings.rematchRequestedWait
                     } else {
-                        "Tap Request Rematch or wait for Host to start."
+                        strings.tapRequestRematch
                     },
                     color = Color(0xFFA8CCB9),
                     fontSize = 10.5.sp,
@@ -3807,7 +4085,7 @@ fun MatchResultModal(
                 )
             } else if (isMultiplayer && isHost && rematchVoteCount > 0) {
                 Text(
-                    text = "$rematchVoteCount player${if (rematchVoteCount == 1) "" else "s"} ready for Rematch",
+                    text = strings.playersReadyRematch(rematchVoteCount),
                     color = DakColors.GoldSoft,
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold,
@@ -3830,10 +4108,10 @@ fun MatchResultModal(
                         contentColor = Color.White,
                     ),
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f).height(40.dp),
+                    modifier = Modifier.weight(1f).height(44.dp),
                 ) {
                     Text(
-                        text = "Back to Home",
+                        text = strings.backToHomeFull,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -3843,9 +4121,9 @@ fun MatchResultModal(
 
                 val rematchInteraction = remember { MutableInteractionSource() }
                 val rematchLabel = when {
-                    !isMultiplayer || isHost -> "Rematch"
-                    hasRequestedRematch -> "Requested ✓"
-                    else -> "Request Rematch"
+                    !isMultiplayer || isHost -> strings.rematch
+                    hasRequestedRematch -> strings.requestedLabel
+                    else -> strings.requestRematch
                 }
                 val rematchEnabled = !isMultiplayer || isHost || !hasRequestedRematch
                 Button(
@@ -3890,10 +4168,11 @@ fun AppUpdateModal(
     title: String,
     message: String,
     isForceUpdate: Boolean,
-    primaryButtonText: String = "Update App",
+    primaryButtonText: String = "",
     onUpdateNow: () -> Unit,
     onDismiss: () -> Unit = {},
 ) {
+    val strings = LocalDakStrings.current
     val accentColor = if (isForceUpdate) Color(0xFFF59E0B) else DakColors.GoldBright
     // Force update (installed < minRequiredVersionCode) is a major update and
     // must not be dismissed: the player has to update to keep playing.
@@ -3944,7 +4223,7 @@ fun AppUpdateModal(
                 Column {
                     Text(
                         text = title.ifBlank {
-                            if (isForceUpdate) "Required Update Available" else "Update Available"
+                            if (isForceUpdate) strings.requiredUpdate else strings.updateAvailable
                         },
                         color = DakColors.GoldBright,
                         fontSize = 16.sp,
@@ -3953,7 +4232,7 @@ fun AppUpdateModal(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (isForceUpdate) "Mandatory update required to play" else "New version on Google Play",
+                        text = if (isForceUpdate) strings.mandatoryUpdateMsg else strings.newVersionMsg,
                         color = DakColors.GoldSoft.copy(alpha = 0.85f),
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -3985,10 +4264,10 @@ fun AppUpdateModal(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp),
+                            .height(44.dp),
                     ) {
                         Text(
-                            text = "Later",
+                            text = strings.laterLabel,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                         )
@@ -4007,10 +4286,10 @@ fun AppUpdateModal(
                     modifier = Modifier
                         .weight(if (isForceUpdate) 1f else 1.25f)
                         .dakPressScale(updateInteraction)
-                        .height(40.dp),
+                        .height(44.dp),
                 ) {
                     Text(
-                        text = primaryButtonText,
+                        text = primaryButtonText.ifBlank { strings.updateAppLabel },
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Black,
                     )
@@ -4245,7 +4524,7 @@ fun LeaderboardModal(
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                         ) {
                             Text(
-                                text = "$rank",
+                                text = strings.num(rank),
                                 color = rankColor,
                                 style = DakTabularStyle,
                                 fontSize = 12.sp,
@@ -4262,7 +4541,7 @@ fun LeaderboardModal(
                                 modifier = Modifier.weight(1.4f),
                             )
                             Text(
-                                text = "${entry.wins}-${entry.losses}",
+                                text = "${strings.num(entry.wins)}-${strings.num(entry.losses)}",
                                 color = Color(0xFFDCECE3),
                                 style = DakTabularStyle,
                                 fontSize = 11.5.sp,
@@ -4271,7 +4550,7 @@ fun LeaderboardModal(
                                 modifier = Modifier.width(56.dp),
                             )
                             Text(
-                                text = "${entry.winRate}%",
+                                text = "${strings.num(entry.winRate)}%",
                                 color = if (entry.winRate >= 50) DakColors.PositiveGreen else Color(0xFFFCA5A5),
                                 style = DakTabularStyle,
                                 fontSize = 11.5.sp,
@@ -4280,7 +4559,7 @@ fun LeaderboardModal(
                                 modifier = Modifier.width(46.dp),
                             )
                             Text(
-                                text = "🔥${entry.currentWinStreak} / ${entry.bestWinStreak}",
+                                text = "🔥${strings.num(entry.currentWinStreak)} / ${strings.num(entry.bestWinStreak)}",
                                 color = DakColors.GoldSoft,
                                 style = DakTabularStyle,
                                 fontSize = 11.sp,
@@ -4598,7 +4877,7 @@ fun HowToPlayModal(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(38.dp),
+                        .height(44.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ChevronLeft,
@@ -4629,7 +4908,7 @@ fun HowToPlayModal(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .weight(1.3f)
-                        .height(38.dp),
+                        .height(44.dp),
                 ) {
                     Text(
                         text = if (isLastStep) strings.stepGotIt else strings.stepNext,
@@ -4949,7 +5228,7 @@ fun TargetPointsModal(
                     .height(40.dp),
             ) {
                 Text(
-                    text = "${strings.save} (${strings.targetShortLabel}: $draftTarget)",
+                    text = "${strings.save} (${strings.targetShortLabel}: ${strings.num(draftTarget)})",
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Black,
                 )
@@ -5005,12 +5284,20 @@ fun DailyChallengeModal(
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Black,
                 )
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = strings.close,
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp).clickable(onClick = onDismiss),
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clickable(onClick = onDismiss)
+                        .semantics { contentDescription = strings.close; role = Role.Button },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
             Text(text = title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             Text(

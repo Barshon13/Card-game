@@ -54,7 +54,25 @@ class OfflineSaveResumeTest {
         DakSyncCodec.decodeFullOfflineMatch(
             DakSyncCodec.encodeFullOfflineMatch(state, deck),
             DakUiState(),
+        )?.let { it.state to it.deckQueue }
+
+    private fun decodeWithExtras(
+        state: DakUiState,
+        deck: List<Card>,
+        extras: DakSyncCodec.OfflineSaveExtras,
+    ): DakSyncCodec.DecodedOfflineSave? =
+        DakSyncCodec.decodeFullOfflineMatch(
+            DakSyncCodec.encodeFullOfflineMatch(state, deck, extras),
+            DakUiState(),
         )
+
+    /** Complete 4-seat bidding record: SOUTH wins at 9 (order E,N,W,S). */
+    private fun completedBids(): Map<SeatId, BidEntry> = mapOf(
+        SeatId.EAST to BidEntry(SeatId.EAST, BidActionType.PASS),
+        SeatId.NORTH to BidEntry(SeatId.NORTH, BidActionType.PASS),
+        SeatId.WEST to BidEntry(SeatId.WEST, BidActionType.PASS),
+        SeatId.SOUTH to BidEntry(SeatId.SOUTH, BidActionType.BID, 9),
+    )
 
     private fun biddingState(pool: Pool): Pair<DakUiState, List<Card>> {
         val hands = SeatId.entries.associateWith { pool.take(5) }
@@ -134,6 +152,12 @@ class OfflineSaveResumeTest {
             currentBidderIndex = 4,
             currentBidderSeat = null,
             activeTurnSeat = SeatId.NORTH,
+            bids = mapOf(
+                SeatId.EAST to BidEntry(SeatId.EAST, BidActionType.PASS),
+                SeatId.NORTH to BidEntry(SeatId.NORTH, BidActionType.BID, 8),
+                SeatId.WEST to BidEntry(SeatId.WEST, BidActionType.PASS),
+                SeatId.SOUTH to BidEntry(SeatId.SOUTH, BidActionType.PASS),
+            ),
         )
         val (restored, _) = decode(state, deck)!!
         assertEquals(GamePhase.HIDE_TRUMP, restored.phase)
@@ -158,6 +182,7 @@ class OfflineSaveResumeTest {
             hands = hands,
             biddingOrder = listOf(SeatId.EAST, SeatId.NORTH, SeatId.WEST, SeatId.SOUTH),
             currentBidderIndex = 4,
+            bids = completedBids(),
             highestBid = 9,
             highestBidder = SeatId.SOUTH,
             activeTurnSeat = null,
@@ -247,6 +272,7 @@ class OfflineSaveResumeTest {
         hands = SeatId.entries.associateWith { pool.take(handSizes[it] ?: 0) },
         biddingOrder = listOf(SeatId.EAST, SeatId.NORTH, SeatId.WEST, SeatId.SOUTH),
         currentBidderIndex = 4,
+        bids = completedBids(),
         highestBid = 9,
         highestBidder = SeatId.SOUTH,
         activeTurnSeat = activeTurn,
@@ -349,14 +375,14 @@ class OfflineSaveResumeTest {
             activeTurn = null,
         ).copy(
             isTrickResolving = true,
-            cumulativePoints = mapOf(TeamId.X to 20, TeamId.Y to 10),
+            cumulativePoints = mapOf(TeamId.X to 0, TeamId.Y to 0),
         )
         val (restored, _) = decode(state, emptyList())!!
         assertEquals(GamePhase.ROUND_SUMMARY, restored.phase)
         assertNotNull(restored.lastRoundScore)
         // Bid 9 made with 9 tricks; opponents under 5: +9 / -5.
-        assertEquals(29, restored.cumulativePoints[TeamId.X])
-        assertEquals(5, restored.cumulativePoints[TeamId.Y])
+        assertEquals(9, restored.cumulativePoints[TeamId.X])
+        assertEquals(-5, restored.cumulativePoints[TeamId.Y])
         assertEquals(1, restored.roundHistory.size)
         assertNull(restored.activeTurnSeat)
     }
@@ -436,15 +462,21 @@ class OfflineSaveResumeTest {
             phase = GamePhase.ROUND_SUMMARY,
             dealerSeat = SeatId.SOUTH,
             hands = SeatId.entries.associateWith { emptyList() },
+            biddingOrder = listOf(SeatId.EAST, SeatId.NORTH, SeatId.WEST, SeatId.SOUTH),
+            currentBidderIndex = 4,
+            bids = completedBids(),
             highestBid = 9,
             highestBidder = SeatId.SOUTH,
             roundTricksWon = mapOf(TeamId.X to 8, TeamId.Y to 5),
-            cumulativePoints = mapOf(TeamId.X to 29, TeamId.Y to 15),
+            cumulativePoints = mapOf(TeamId.X to -9, TeamId.Y to 5),
+            roundHistory = listOf(
+                com.barshon.dak.engine.RoundHistoryEntry(1, 9, TeamId.X, Suit.SPADES, -9, 5),
+            ),
             lastRoundScore = RoundScoreResult(TeamId.X, TeamId.Y, 9, 8, 5, -9, 5, Suit.SPADES),
         )
         val (restored, _) = decode(state, emptyList())!!
         assertEquals(GamePhase.ROUND_SUMMARY, restored.phase)
-        assertEquals(29, restored.cumulativePoints[TeamId.X])
+        assertEquals(-9, restored.cumulativePoints[TeamId.X])
     }
 
     @Test
@@ -480,22 +512,204 @@ class OfflineSaveResumeTest {
     }
 
     @Test
-    fun `transient states are flagged so autosave keeps the stable snapshot`() {
+    fun `only partial wave 1 is skipped by autosave, other transients persist`() {
         val (bidding, _) = biddingState(Pool())
         assertFalse(DakSyncCodec.isTransientOfflineSaveState(bidding))
+        // Partial wave-1 hands: the complete pre-deal snapshot stays.
         assertTrue(DakSyncCodec.isTransientOfflineSaveState(
-            bidding.copy(phase = GamePhase.DEALING_WAVE_1)))
-        assertTrue(DakSyncCodec.isTransientOfflineSaveState(
-            bidding.copy(isTrickResolving = true)))
-        assertTrue(DakSyncCodec.isTransientOfflineSaveState(
-            bidding.copy(trump = TrumpState(isAnimatingReveal = true))))
-        // Hide-trump is stable while awaiting the choice, transient after it.
+            bidding.copy(
+                phase = GamePhase.DEALING_WAVE_1,
+                hands = bidding.hands + (SeatId.WEST to emptyList()),
+            )))
+        // Trick resolution / trump flip / trump hidden / waves 2-3 are
+        // persisted and repaired on decode — skipping them lost the last
+        // move and reopened replay exploits.
         assertFalse(DakSyncCodec.isTransientOfflineSaveState(
-            bidding.copy(phase = GamePhase.HIDE_TRUMP)))
-        assertTrue(DakSyncCodec.isTransientOfflineSaveState(
+            bidding.copy(isTrickResolving = true)))
+        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
+            bidding.copy(trump = TrumpState(isAnimatingReveal = true))))
+        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
             bidding.copy(
                 phase = GamePhase.HIDE_TRUMP,
                 trump = TrumpState(hiddenCard = card(Suit.SPADES, 2)),
             )))
+        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
+            bidding.copy(phase = GamePhase.DEALING_WAVE_2)))
+        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
+            bidding.copy(phase = GamePhase.DEALING_WAVE_3)))
+    }
+
+    @Test
+    fun `trick 13 summary reaching target is preserved for result and stats`() {
+        // Kill during the final sweep: repair produces the summary with
+        // the target reached. It must decode (not be discarded as
+        // already-won) so the result is shown and stats recorded once.
+        val pool = Pool()
+        val hidden = pool.take(Suit.SPADES, 14)
+        val plays = listOf(
+            TrickPlay(SeatId.EAST, card(Suit.HEARTS, 13)),
+            TrickPlay(SeatId.NORTH, card(Suit.HEARTS, 12)),
+            TrickPlay(SeatId.WEST, card(Suit.HEARTS, 3)),
+            TrickPlay(SeatId.SOUTH, hidden),
+        )
+        plays.dropLast(1).forEach { pool.take(it.card.suit, it.card.rank) }
+        val state = trickPlayState(
+            pool, trickNumber = 13,
+            handSizes = SeatId.entries.associateWith { 0 },
+            plays = plays, tricksX = 9, tricksY = 4,
+            trump = TrumpState(
+                hiddenCard = hidden, hiddenBy = SeatId.SOUTH, isRevealed = true,
+                revealedBy = SeatId.SOUTH, revealedOnTrick = 13,
+                revealStage = RevealStage.RETURNED, cardInCenterSlot = false,
+                suit = Suit.SPADES,
+            ),
+            activeTurn = null,
+        ).copy(
+            isTrickResolving = true,
+            matchTargetScore = 15,
+            roundNumber = 2,
+            cumulativePoints = mapOf(TeamId.X to 10, TeamId.Y to 5),
+            roundHistory = listOf(
+                com.barshon.dak.engine.RoundHistoryEntry(1, 10, TeamId.X, Suit.HEARTS, 10, 5),
+            ),
+        )
+        val decoded = decodeWithExtras(
+            state, emptyList(),
+            DakSyncCodec.OfflineSaveExtras(
+                lostTrumpTrick = true,
+                statsRecordedRound = 1,
+                matchStatsRecorded = false,
+            ),
+        )!!
+        assertEquals(GamePhase.ROUND_SUMMARY, decoded.state.phase)
+        assertEquals(19, decoded.state.cumulativePoints[TeamId.X])
+        assertTrue(decoded.state.cumulativePoints.getValue(TeamId.X) >= 15)
+        assertNotNull(decoded.state.lastRoundScore)
+        // Stats flags: round 2 not yet recorded, match not yet recorded.
+        assertEquals(1, decoded.extras.statsRecordedRound)
+        assertFalse(decoded.extras.matchStatsRecorded)
+        assertTrue(decoded.extras.lostTrumpTrick)
+
+        // Double-resume: re-saving the summary with recorded flags and
+        // decoding again keeps the result and the flags, so stats are
+        // not recorded twice.
+        val resaved = decodeWithExtras(
+            decoded.state, emptyList(),
+            decoded.extras.copy(statsRecordedRound = 2, matchStatsRecorded = true),
+        )!!
+        assertEquals(GamePhase.ROUND_SUMMARY, resaved.state.phase)
+        assertEquals(19, resaved.state.cumulativePoints[TeamId.X])
+        assertEquals(2, resaved.extras.statsRecordedRound)
+        assertTrue(resaved.extras.matchStatsRecorded)
+        assertEquals(2, resaved.state.roundHistory.size)
+    }
+
+    @Test
+    fun `corrupt bidding order and bid history are discarded`() {
+        val (bidding, deck) = biddingState(Pool())
+        // Permutation that is not the dealer's rotation.
+        assertNull(decode(
+            bidding.copy(
+                biddingOrder = listOf(SeatId.NORTH, SeatId.EAST, SeatId.WEST, SeatId.SOUTH),
+            ),
+            deck,
+        ))
+        // Duplicate seat in the order.
+        assertNull(decode(
+            bidding.copy(
+                biddingOrder = listOf(SeatId.EAST, SeatId.EAST, SeatId.WEST, SeatId.SOUTH),
+            ),
+            deck,
+        ))
+        // Bid recorded for a seat that has not acted yet.
+        assertNull(decode(
+            bidding.copy(
+                bids = bidding.bids + (SeatId.WEST to BidEntry(SeatId.WEST, BidActionType.BID, 9)),
+            ),
+            deck,
+        ))
+        // Non-increasing bid amounts.
+        assertNull(decode(
+            bidding.copy(
+                currentBidderIndex = 3,
+                currentBidderSeat = SeatId.SOUTH,
+                activeTurnSeat = SeatId.SOUTH,
+                bids = mapOf(
+                    SeatId.EAST to BidEntry(SeatId.EAST, BidActionType.BID, 8),
+                    SeatId.NORTH to BidEntry(SeatId.NORTH, BidActionType.BID, 8),
+                    SeatId.WEST to BidEntry(SeatId.WEST, BidActionType.PASS),
+                ),
+                highestBid = 8,
+                highestBidder = SeatId.NORTH,
+            ),
+            deck,
+        ))
+        // Cumulative points disagreeing with round history.
+        assertNull(decode(
+            bidding.copy(cumulativePoints = mapOf(TeamId.X to 30, TeamId.Y to 0)),
+            deck,
+        ))
+        // Center cards disagreeing with the play list.
+        val pool = Pool()
+        val hidden = pool.take(Suit.SPADES, 2)
+        val play = TrickPlay(SeatId.EAST, pool.take(Suit.HEARTS, 10))
+        val trickState = trickPlayState(
+            pool, trickNumber = 3,
+            handSizes = mapOf(SeatId.SOUTH to 10, SeatId.EAST to 10, SeatId.NORTH to 11, SeatId.WEST to 11),
+            plays = listOf(play), tricksX = 1, tricksY = 1,
+            trump = hiddenTrump(hidden), activeTurn = SeatId.NORTH,
+        )
+        assertNull(decode(
+            trickState.copy(centerTrickCards = mapOf(SeatId.WEST.seatIndex to play.card)),
+            emptyList(),
+        ))
+    }
+
+    @Test
+    fun `played history extras round-trip and corrupt history is discarded`() {
+        val pool = Pool()
+        val hidden = pool.take(Suit.SPADES, 2)
+        // Trick 2, one card played: history = trick 1 (4) + current (1).
+        val currentPlay = TrickPlay(SeatId.EAST, pool.take(Suit.HEARTS, 10))
+        val state = trickPlayState(
+            pool, trickNumber = 2,
+            handSizes = mapOf(SeatId.SOUTH to 11, SeatId.EAST to 11, SeatId.NORTH to 12, SeatId.WEST to 12),
+            plays = listOf(currentPlay), tricksX = 1, tricksY = 0,
+            trump = hiddenTrump(hidden), activeTurn = SeatId.NORTH,
+        )
+        // The only cards not in a hand / hidden / current trick are the
+        // four high diamonds — exactly the completed first trick.
+        val trick1 = listOf(
+            TrickPlay(SeatId.EAST, card(Suit.DIAMONDS, 14)),
+            TrickPlay(SeatId.NORTH, card(Suit.DIAMONDS, 11)),
+            TrickPlay(SeatId.WEST, card(Suit.DIAMONDS, 12)),
+            TrickPlay(SeatId.SOUTH, card(Suit.DIAMONDS, 13)),
+        )
+        val handIds = state.hands.values.flatten().map { it.id }.toSet()
+        assertTrue(trick1.none { it.card.id in handIds })
+        val extras = DakSyncCodec.OfflineSaveExtras(
+            playedHistory = trick1 + currentPlay,
+            showTrumpVoids = listOf(SeatId.WEST to Suit.HEARTS),
+            lostTrumpTrick = false,
+            statsRecordedRound = 0,
+            hasPlayedHistory = true,
+        )
+        val decoded = decodeWithExtras(state, emptyList(), extras)!!
+        assertEquals(5, decoded.extras.playedHistory.size)
+        assertEquals(listOf(SeatId.WEST to Suit.HEARTS), decoded.extras.showTrumpVoids)
+        // Wrong history count for the trick number is corrupt.
+        assertNull(decodeWithExtras(
+            state, emptyList(),
+            extras.copy(playedHistory = trick1),
+        ))
+        // History card also in a hand is corrupt.
+        val handCard = state.hands.getValue(SeatId.NORTH).first()
+        assertNull(decodeWithExtras(
+            state, emptyList(),
+            extras.copy(
+                playedHistory = listOf(TrickPlay(SeatId.EAST, handCard)) +
+                    trick1.drop(1) + currentPlay,
+            ),
+        ))
     }
 }

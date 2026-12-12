@@ -12,9 +12,11 @@ import com.barshon.dak.BuildConfig
 import com.barshon.dak.audio.SoundHapticsManager
 import com.barshon.dak.data.AvatarStorage
 import com.barshon.dak.data.DakPreferencesRepository
+import com.barshon.dak.network.BluetoothProtocol
 import com.barshon.dak.network.DakSyncCodec
 import com.barshon.dak.network.NearbyBluetoothManager
 import com.barshon.dak.network.OnlineProtocol
+import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.OnlineRoomManager
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
@@ -31,6 +33,8 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -63,8 +67,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     val remoteSponsorAdBitmap: StateFlow<Bitmap?> = _remoteSponsorAdBitmap.asStateFlow()
 
     private val roundCardMemory = RoundCardMemory()
-    private val humanObserver = HumanBehaviorRoundObserver()
-    private var aiLearningProfile: AiLearningProfile = AiLearningProfile()
 
     private var localPlayerId: String = "dak_${Random.nextInt(100000, 999999)}"
 
@@ -79,6 +81,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun onlineId(): String = onlinePlayerId
     private val peerSeatByPlayerId = mutableMapOf<String, SeatId>()
     private val nearbyEndpointBySeat = mutableMapOf<SeatId, String>()
+    // Bluetooth seat-reclaim (audit P1-7/P1-8): host keeps only token
+    // HASHES per seat; a guest keeps its own token (persisted on-device,
+    // excluded from backup) and presents it in JoinHello to reclaim the
+    // exact seat after a disconnect. playerId alone never reclaims.
+    private val bluetoothReclaimHashBySeat = ConcurrentHashMap<SeatId, String>()
+    @Volatile private var myBluetoothReclaimToken: String? = null
+    @Volatile private var nearbyHostEndpointId: String? = null
+    @Volatile private var nearbyHostName: String = ""
+    @Volatile private var awaitingNearbyReconnect: Boolean = false
     private val remoteHumanSeats = mutableSetOf<SeatId>()
     private val disconnectGraceJobs = mutableMapOf<SeatId, Job>()
     // Offline debounce for the "Reconnecting..." pill (see handleOnlineLobbySync
@@ -140,8 +151,38 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private var hostClockOffsetMs: Long = 0L
     private var hasCheckedPendingOnlineSession = false
     private var pausedTurnRemainingMs: Long = 20_000L
+
+    /**
+     * Monotonic anchor for timed-unlock "now": winding the wall clock back
+     * mid-process cannot stretch a 1-hour unlock (see MonotonicClockAnchor).
+     */
+    private val unlockClockAnchor = MonotonicClockAnchor(
+        anchorWallMs = System.currentTimeMillis(),
+        anchorElapsedMs = SystemClock.elapsedRealtime(),
+    )
+
+    private fun unlockNowMs(): Long = unlockClockAnchor.nowMs(
+        wallMs = System.currentTimeMillis(),
+        elapsedMs = SystemClock.elapsedRealtime(),
+    )
+
+    /** Turn-timer state parked while a fullscreen ad covers an offline match. */
+    private var adPausedTurnRemainingMs: Long? = null
+    private var adPausedTurnSeat: SeatId? = null
+    private var adPausedTurnPhase: GamePhase? = null
     private var hasRecordedCurrentMatchStats: Boolean = false
     private var lostTrumpTrickInCurrentMatch: Boolean = false
+    /** Round whose career/daily stats are already recorded (persisted in the save). */
+    private var statsRecordedForRound: Int = 0
+    /**
+     * Serializes every offline save/clear in enqueue order. Without this,
+     * a clear launched on Main and a snapshot launched on the codec
+     * dispatcher could land in either order — resurrecting a dead match
+     * or deleting a fresh snapshot.
+     */
+    private val offlineSaveMutex = Mutex()
+    @Volatile private var offlineSaveFailureToastShown: Boolean = false
+    @Volatile private var validatedSavedMatchJsonHash: Int = 0
     private var lastClientActionElapsedMs: Long = 0L
     private var resumeCheckInFlight: Boolean = false
 
@@ -149,6 +190,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val uiState: DakUiState,
         val pureState: PureGameState,
         val deckQueue: List<Card>,
+        val memoryPlays: List<Pair<SeatId, Card>>,
+        val memoryVoids: List<Pair<SeatId, Suit>>,
+        val lostTrumpTrick: Boolean,
     )
 
     private var offlineUndoSnapshot: OfflineUndoSnapshot? = null
@@ -239,7 +283,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         nearbyBluetoothManager = NearbyBluetoothManager(
             context = application,
             onHostFound = { endpointId, hostName ->
-                _uiState.update { curr ->
+                if (awaitingNearbyReconnect && hostName == nearbyHostName) {
+                    awaitingNearbyReconnect = false
+                    connectToNearbyHost(NearbyDiscoveredHost(endpointId, hostName))
+                } else _uiState.update { curr ->
                     val list = curr.privateRoom.discoveredNearbyHosts
                     val updated = if (list.any { it.endpointId == endpointId }) {
                         list.map { if (it.endpointId == endpointId) NearbyDiscoveredHost(endpointId, hostName) else it }
@@ -263,7 +310,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             },
-            onPeerConnected = { _, peerName ->
+            onPeerConnected = { endpointId, peerName ->
                 val room = _uiState.value.privateRoom
                 if (room.isHost) {
                     val count = nearbyBluetoothManager.connectedCount
@@ -280,6 +327,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     }
                     broadcastPeerLobbySync()
                 } else {
+                    nearbyHostEndpointId = endpointId
+                    nearbyHostName = peerName
+                    awaitingNearbyReconnect = false
+                    if (myBluetoothReclaimToken.isNullOrBlank()) {
+                        prefsRepo.loadBluetoothReclaimSync()
+                            ?.takeIf { it.second == peerName }
+                            ?.let { myBluetoothReclaimToken = it.first }
+                    }
                     val myName = _uiState.value.localPlayerName.ifBlank { "Friend" }
                     val myAvatarB64 = _uiState.value.localAvatarBase64
                     if (!myAvatarB64.isNullOrBlank()) {
@@ -293,13 +348,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 isConnected = true,
                                 isBusy = false,
                                 isNearbyScanning = false,
+                                nearbyReconnectAvailable = false,
                                 statusMessage = "Connected to $peerName! Syncing Lobby...",
                                 errorMessage = null,
                             )
                         )
                     }
                     val helloJson = DakSyncCodec.encodeClientPacket(
-                        DakSyncCodec.ClientPacket.JoinHello(localPlayerId, myName, myAvatarB64)
+                        DakSyncCodec.ClientPacket.JoinHello(localPlayerId, myName, myAvatarB64, reclaimToken = myBluetoothReclaimToken)
                     )
                     nearbyBluetoothManager.broadcastJson(helloJson)
                 }
@@ -341,7 +397,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             val updatedPresence = curr.privateRoom.peerPresence.toMutableMap()
                             if (lostSeat != null) {
                                 updatedPresence[lostSeat] = false
-                                schedulePeerDisconnectGrace(lostSeat, curr.playerNames[lostSeat] ?: "A player")
+                                // Re-advertise so the guest can rediscover
+                                // this table and reclaim its seat (P1-8);
+                                // the match is NOT ended on disconnect.
+                                nearbyBluetoothManager.resumeAdvertisingForRejoin()
+                                schedulePeerDisconnectGrace(
+                                    lostSeat,
+                                    curr.playerNames[lostSeat] ?: "A player",
+                                    graceMs = 120_000L,
+                                )
                             }
                             curr.copy(
                                 peerOnlineStatus = updatedPresence,
@@ -355,18 +419,64 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         broadcastPeerLobbySync()
                     }
                 } else {
+                    nearbyHostEndpointId = null
+                    val inMatch = _uiState.value.phase != GamePhase.TITLE &&
+                        _uiState.value.phase != GamePhase.MATCH_OVER
                     _uiState.update { curr ->
                         curr.copy(
                             privateRoom = curr.privateRoom.copy(
                                 isConnected = false,
                                 isBusy = false,
-                                errorMessage = "Disconnected from Nearby Host",
+                                // Mid-match the table is kept and rejoin is
+                                // offered; disconnect never ends it (P1-8).
+                                nearbyReconnectAvailable = inMatch,
+                                statusMessage = if (inMatch) {
+                                    "Disconnected from host — your seat is held for 2 minutes. Tap Reconnect."
+                                } else {
+                                    curr.privateRoom.statusMessage
+                                },
+                                errorMessage = if (inMatch) null else "Disconnected from Nearby Host",
                             )
                         )
                     }
                 }
             },
             onPacketReceived = { endpointId, json -> handlePeerJson(json, senderEndpointId = endpointId) },
+            onConnectionApprovalRequested = { endpointId, peerName, digits ->
+                _uiState.update { curr ->
+                    curr.copy(
+                        privateRoom = curr.privateRoom.copy(
+                            pendingNearbyApprovalEndpointId = endpointId,
+                            pendingNearbyApprovalName = peerName,
+                            pendingNearbyApprovalDigits = digits,
+                            statusMessage = "$peerName wants to join — check the code matches their phone, then Approve.",
+                        )
+                    )
+                }
+            },
+            onAuthenticationDigits = { peerName, digits ->
+                if (digits.isNotBlank()) {
+                    _uiState.update { curr ->
+                        curr.copy(
+                            privateRoom = curr.privateRoom.copy(
+                                statusMessage = "Connecting to $peerName — code $digits must match the host's screen.",
+                            )
+                        )
+                    }
+                }
+            },
+            onDiscoveryTimeout = {
+                awaitingNearbyReconnect = false
+                _uiState.update { curr ->
+                    curr.copy(
+                        privateRoom = curr.privateRoom.copy(
+                            isBusy = false,
+                            isNearbyScanning = false,
+                            errorMessage = "No nearby Dak host found in 60 seconds. Make sure the host is on the Nearby lobby screen, Bluetooth is ON, and you are close — then scan again.",
+                        )
+                    )
+                }
+            },
             onLatencyMeasured = { endpointId, rttMs ->
                 val state = _uiState.value
                 val seat = if (state.privateRoom.isHost) {
@@ -384,6 +494,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         privateRoom = curr.privateRoom.copy(
                             isBusy = false,
                             isNearbyScanning = false,
+                            // Approval timeout/reject must not leave a
+                            // stale approval dialog on screen.
+                            pendingNearbyApprovalEndpointId =
+                                if (err.contains("timed out")) null
+                                else curr.privateRoom.pendingNearbyApprovalEndpointId,
+                            pendingNearbyApprovalName =
+                                if (err.contains("timed out")) ""
+                                else curr.privateRoom.pendingNearbyApprovalName,
+                            pendingNearbyApprovalDigits =
+                                if (err.contains("timed out")) ""
+                                else curr.privateRoom.pendingNearbyApprovalDigits,
                             errorMessage = err,
                         )
                     )
@@ -392,6 +513,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         )
 
         logAnalyticsEvent(FirebaseAnalytics.Event.APP_OPEN)
+
+        // Timed-unlock expiry enforcement: a premium song/theme whose hour
+        // runs out (incl. while playing / mid-match) falls back gracefully
+        // instead of playing/applying forever.
+        viewModelScope.launch {
+            while (isActive) {
+                delay(30_000L)
+                enforceTimedUnlockExpiry()
+            }
+        }
+
+        // A fullscreen ad over an offline match parks the turn timer (and
+        // bot jobs); dismissing it resumes with the remaining time, so a
+        // 30s rewarded ad cannot burn the player's 20s turn.
+        viewModelScope.launch {
+            AdManager.isFullscreenAdShowing.collect { showing ->
+                if (showing) parkOfflineTurnTimerForAd() else resumeOfflineTurnTimerAfterAd()
+            }
+        }
 
         // Remote Sponsor Ad loader (fails silently offline)
         viewModelScope.launch {
@@ -439,11 +579,35 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 sfx.vibrationEnabled = prefs.vibrationEnabled
                 sfx.audioTheme = prefs.audioTheme
                 sfx.updateMusicSettings(prefs.musicEnabled, prefs.musicVolume)
-                if (prefs.selectedBackgroundSong != lastAppliedBackgroundSong) {
-                    lastAppliedBackgroundSong = prefs.selectedBackgroundSong
-                    sfx.setBackgroundSong(prefs.selectedBackgroundSong)
+                // Premium song expiry is enforced on restart too: an expired
+                // selected song never reaches the sound engine.
+                val unlockNow = unlockNowMs()
+                val effectiveSong = if (
+                    prefs.selectedBackgroundSong.isPremium &&
+                    !isTimedUnlockActive(
+                        prefs.timedSongUnlocks[prefs.selectedBackgroundSong] ?: 0L,
+                        unlockNow,
+                    )
+                ) {
+                    BackgroundSong.CLASSIC_LOUNGE
+                } else {
+                    prefs.selectedBackgroundSong
                 }
-                aiLearningProfile = prefs.aiLearningProfile
+                val effectiveTheme = if (
+                    prefs.selectedTableTheme.isPremium &&
+                    !isTimedUnlockActive(
+                        prefs.unlockedThemeExpiresAtEpochMs[prefs.selectedTableTheme] ?: 0L,
+                        unlockNow,
+                    )
+                ) {
+                    TableTheme.LIQUID_GLASS
+                } else {
+                    prefs.selectedTableTheme
+                }
+                if (effectiveSong != lastAppliedBackgroundSong) {
+                    lastAppliedBackgroundSong = effectiveSong
+                    sfx.setBackgroundSong(effectiveSong)
+                }
                 _uiState.update { curr ->
                     val realName = prefs.playerName.trim()
                     val mySeat = if (curr.matchMode == MatchMode.PRIVATE && curr.privateRoom.isConnected) {
@@ -504,12 +668,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         careerRoundsCompleted = prefs.careerRoundsCompleted,
                         careerTricksWon = prefs.careerTricksWon,
                         partnerMatchCounts = prefs.partnerMatchCounts,
-                        selectedTableTheme = prefs.selectedTableTheme,
+                        selectedTableTheme = effectiveTheme,
                         unlockedThemeExpiresAtEpochMs = prefs.unlockedThemeExpiresAtEpochMs,
                         timedSongUnlocks = prefs.timedSongUnlocks,
                         themeAdViews = prefs.themeAdViews,
                         songAdViews = prefs.songAdViews,
-                        selectedBackgroundSong = prefs.selectedBackgroundSong,
+                        selectedBackgroundSong = effectiveSong,
                         cumulativePoints = updatedPoints,
                         privateRoom = curr.privateRoom.copy(
                             lastOnlineRoomCode = prefs.lastOnlineRoomCode,
@@ -518,6 +682,20 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
 
+                // Persist the expiry fallback selection once; the
+                // resulting prefs emission then matches and is stable.
+                if (effectiveSong != prefs.selectedBackgroundSong) {
+                    viewModelScope.launch {
+                        prefsRepo.saveSelectedBackgroundSong(effectiveSong)
+                    }
+                }
+                if (effectiveTheme != prefs.selectedTableTheme) {
+                    viewModelScope.launch {
+                        prefsRepo.saveSelectedTableTheme(effectiveTheme)
+                    }
+                }
+
+                maybeValidateSavedOfflineMatch(prefs.hasSavedOfflineMatch)
                 if (!hasCheckedPendingOnlineSession && prefs.playerName.isNotBlank()) {
                     hasCheckedPendingOnlineSession = true
                     val pending = prefsRepo.getActiveOnlineSessionSync() ?: prefs.activeOnlineSession
@@ -614,6 +792,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * (`status == "PLAYING"`), automatically bypasses Lobby/Home and jumps straight onto the live Game Table!
      */
     fun onAppResumed() {
+        enforceTimedUnlockExpiry()
         sfx.resumeMusic()
         val curr = _uiState.value
         if (curr.localPlayerName.isBlank() || curr.phase != GamePhase.TITLE || resumeCheckInFlight) return
@@ -802,7 +981,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         if (room.isHost) {
                             broadcastPeerLobbySync()
                         } else {
-                            sendClientPacket(DakSyncCodec.ClientPacket.JoinHello(localPlayerId, cleanName, newAvatarBase64))
+                            sendClientPacket(DakSyncCodec.ClientPacket.JoinHello(localPlayerId, cleanName, newAvatarBase64, reclaimToken = myBluetoothReclaimToken))
                         }
                     }
                 }
@@ -921,9 +1100,74 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Falls back from an expired premium song/theme selection (state,
+     * sound engine, and persistence) so expiry is enforced on restart,
+     * on the 30s tick during playback/match, and on resume — not only at
+     * selection time. No-op until prefs have loaded.
+     */
+    private fun enforceTimedUnlockExpiry() {
+        val curr = _uiState.value
+        if (!curr.isPrefsLoaded) return
+        val now = unlockNowMs()
+        if (curr.selectedBackgroundSong.isPremium &&
+            !curr.isBackgroundSongUnlocked(curr.selectedBackgroundSong, now)
+        ) {
+            lastAppliedBackgroundSong = BackgroundSong.CLASSIC_LOUNGE
+            sfx.setBackgroundSong(BackgroundSong.CLASSIC_LOUNGE)
+            _uiState.update { it.copy(selectedBackgroundSong = BackgroundSong.CLASSIC_LOUNGE) }
+            viewModelScope.launch {
+                prefsRepo.saveSelectedBackgroundSong(BackgroundSong.CLASSIC_LOUNGE)
+            }
+        }
+        val afterSong = _uiState.value
+        if (afterSong.selectedTableTheme.isPremium &&
+            !afterSong.isThemeUnlocked(afterSong.selectedTableTheme, now)
+        ) {
+            _uiState.update { it.copy(selectedTableTheme = TableTheme.LIQUID_GLASS) }
+            viewModelScope.launch { prefsRepo.saveSelectedTableTheme(TableTheme.LIQUID_GLASS) }
+        }
+    }
+
+    /** Parks the offline turn timer while a fullscreen ad is showing. */
+    private fun parkOfflineTurnTimerForAd() {
+        val curr = _uiState.value
+        if (curr.matchMode != MatchMode.OFFLINE || curr.isPaused) return
+        if (curr.phase !in setOf(GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY)) return
+        if (adPausedTurnRemainingMs != null) return
+        val elapsed = if (curr.turnStartTimestamp > 0L) {
+            (System.currentTimeMillis() - curr.turnStartTimestamp).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        adPausedTurnRemainingMs = (20_000L - elapsed).coerceIn(1_500L, 20_000L)
+        adPausedTurnSeat = curr.activeTurnSeat
+        adPausedTurnPhase = curr.phase
+        autoPlayJob?.cancel()
+        countdownTickJob?.cancel()
+        botTurnJob?.cancel()
+        _uiState.update { it.copy(turnTimer = null) }
+    }
+
+    /** Resumes a turn timer parked for a fullscreen ad, if still the same turn. */
+    private fun resumeOfflineTurnTimerAfterAd() {
+        val remaining = adPausedTurnRemainingMs ?: return
+        val seat = adPausedTurnSeat
+        val phase = adPausedTurnPhase
+        adPausedTurnRemainingMs = null
+        adPausedTurnSeat = null
+        adPausedTurnPhase = null
+        val curr = _uiState.value
+        if (curr.matchMode != MatchMode.OFFLINE || curr.isPaused) return
+        if (curr.phase != phase || curr.activeTurnSeat != seat) return
+        // The reward path (undo) already restarted the timer; don't stomp it.
+        if (curr.turnTimer != null) return
+        activateTurnTimerAndAi(durationMs = remaining)
+    }
+
     fun selectTableTheme(theme: TableTheme) {
         val curr = _uiState.value
-        if (!curr.isThemeUnlocked(theme)) return
+        if (!curr.isThemeUnlocked(theme, unlockNowMs())) return
         sfx.haptic(10)
         _uiState.update { it.copy(selectedTableTheme = theme) }
         viewModelScope.launch {
@@ -934,10 +1178,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     /** Unlocks a premium Table Theme for 1 hour after a Rewarded Ad (max 2 ads per hour per theme). */
     fun unlockTableThemeForOneHour(theme: TableTheme) {
         val curr = _uiState.value
-        if (!curr.canWatchAdForTheme(theme)) return
+        val now = unlockNowMs()
+        if (!curr.canWatchAdForTheme(theme, now)) return
         sfx.hapticTurnOrReveal()
-        val now = System.currentTimeMillis()
-        val expiresAt = now + TIMED_UNLOCK_DURATION_MS
+        // Extension-aware: re-unlocking a live theme adds an hour (cap 2h).
+        val expiresAt = extendedUnlockExpiry(curr.unlockedThemeExpiresAtEpochMs[theme] ?: 0L, now)
         _uiState.update {
             it.copy(
                 selectedTableTheme = theme,
@@ -946,7 +1191,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         viewModelScope.launch {
-            prefsRepo.unlockTableThemeForOneHour(theme)
+            prefsRepo.unlockTableThemeForOneHour(theme, now)
         }
     }
 
@@ -962,7 +1207,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectBackgroundSong(song: BackgroundSong) {
         val curr = _uiState.value
-        if (!curr.isBackgroundSongUnlocked(song)) return
+        if (!curr.isBackgroundSongUnlocked(song, unlockNowMs())) return
         sfx.haptic(10)
         applyBackgroundSong(song)
     }
@@ -970,10 +1215,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     /** Unlocks a premium background song for 1 hour after a Rewarded Ad (max 2 ads per hour per song) and plays it at once. */
     fun unlockBackgroundSongForOneHour(song: BackgroundSong) {
         val curr = _uiState.value
-        if (!curr.canWatchAdForSong(song)) return
+        val now = unlockNowMs()
+        if (!curr.canWatchAdForSong(song, now)) return
         sfx.hapticTurnOrReveal()
-        val now = System.currentTimeMillis()
-        val expiresAt = now + TIMED_UNLOCK_DURATION_MS
+        val expiresAt = extendedUnlockExpiry(curr.timedSongUnlocks[song] ?: 0L, now)
         _uiState.update {
             it.copy(
                 timedSongUnlocks = it.timedSongUnlocks + (song to expiresAt),
@@ -982,7 +1227,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
         applyBackgroundSong(song)
         viewModelScope.launch {
-            prefsRepo.unlockBackgroundSongForOneHour(song)
+            prefsRepo.unlockBackgroundSongForOneHour(song, now)
         }
     }
 
@@ -995,6 +1240,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         offlineUndoSnapshot = null
         _pureState.value = snap.pureState
         deckQueue = snap.deckQueue.toMutableList()
+        roundCardMemory.restore(snap.memoryPlays, snap.memoryVoids)
+        lostTrumpTrickInCurrentMatch = snap.lostTrumpTrick
         _uiState.value = snap.uiState.copy(
             selectedCardId = null,
             isPaused = false,
@@ -1636,6 +1883,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val hostName = curr.localPlayerName.ifBlank { "DAK Host" }
         val format = curr.privateRoom.format
         peerSeatByPlayerId.clear()
+        bluetoothReclaimHashBySeat.clear()
         peerSeatByPlayerId[localPlayerId] = SeatId.SOUTH
         playerIdBySeat[SeatId.SOUTH] = localPlayerId
         curr.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { avatarCache[localPlayerId] = it }
@@ -1735,6 +1983,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      */
     fun connectToNearbyHost(host: NearbyDiscoveredHost) {
         sfx.haptic(14)
+        nearbyHostName = host.hostName
         val playerName = _uiState.value.localPlayerName.ifBlank { "Friend" }
         _uiState.update { state ->
             state.copy(
@@ -1748,6 +1997,59 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         nearbyBluetoothManager.connectToHost(playerName = playerName, endpointId = host.endpointId)
     }
 
+    /** Host approves/rejects a pending Bluetooth guest (P1-7). */
+    fun respondNearbyApproval(approved: Boolean) {
+        val endpointId = _uiState.value.privateRoom.pendingNearbyApprovalEndpointId ?: return
+        nearbyBluetoothManager.respondToConnectionApproval(endpointId, approved)
+        _uiState.update { curr ->
+            curr.copy(
+                privateRoom = curr.privateRoom.copy(
+                    pendingNearbyApprovalEndpointId = null,
+                    pendingNearbyApprovalName = "",
+                    pendingNearbyApprovalDigits = "",
+                    statusMessage = if (approved) {
+                        "Approved — connecting guest..."
+                    } else {
+                        "Connection request rejected."
+                    },
+                )
+            )
+        }
+    }
+
+    /**
+     * Guest mid-match rejoin (P1-8): rediscover the same host (it
+     * re-advertises on disconnect) and auto-connect; JoinHello then
+     * presents the reclaim token so the host restores the exact seat.
+     */
+    fun reconnectNearbyHost() {
+        val room = _uiState.value.privateRoom
+        if (room.channel != PrivateChannel.BLUETOOTH_NEARBY || room.isHost) return
+        if (room.isNearbyScanning) return
+        sfx.haptic(12)
+        awaitingNearbyReconnect = true
+        _uiState.update { curr ->
+            curr.copy(
+                privateRoom = curr.privateRoom.copy(
+                    isBusy = true,
+                    isNearbyScanning = true,
+                    errorMessage = null,
+                    statusMessage = "Searching for host $nearbyHostName to rejoin your seat...",
+                )
+            )
+        }
+        nearbyBluetoothManager.startDiscoveryForRejoin {
+            _uiState.update { state ->
+                state.copy(
+                    privateRoom = state.privateRoom.copy(
+                        isBusy = false,
+                        isNearbyScanning = true,
+                    )
+                )
+            }
+        }
+    }
+
     fun onNearbyPermissionsDenied() {
         _uiState.update { state ->
             state.copy(
@@ -1755,7 +2057,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     isBusy = false,
                     isNearbyHosting = false,
                     isNearbyScanning = false,
-                    errorMessage = "Bluetooth & Nearby permissions are required for Offline Nearby play.",
+                    errorMessage = "Bluetooth & Nearby permissions are required for Offline Nearby play. Dak never uses your GPS location for this. If you tapped Don't allow, open Settings > Apps > Dak > Permissions and allow Nearby devices / Bluetooth, then try again.",
                 )
             )
         }
@@ -1774,6 +2076,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         onlineRoomManager.disconnect()
         nearbyBluetoothManager.stopAll()
         peerSeatByPlayerId.clear()
+        bluetoothReclaimHashBySeat.clear()
+        nearbyHostEndpointId = null
+        awaitingNearbyReconnect = false
         nearbyEndpointBySeat.clear()
         remoteHumanSeats.clear()
         playerIdBySeat.clear()
@@ -1882,12 +2187,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun schedulePeerDisconnectGrace(seat: SeatId, peerName: String) {
+    private fun schedulePeerDisconnectGrace(seat: SeatId, peerName: String, graceMs: Long = 45_000L) {
         val stateNow = _uiState.value
         if (!isActiveMultiplayerHost() || stateNow.phase == GamePhase.TITLE || stateNow.phase == GamePhase.MATCH_OVER) return
         if (seat in stateNow.privateRoom.botSeats) return
         if (disconnectGraceJobs[seat]?.isActive == true) return
-        val deadlineMs = System.currentTimeMillis() + 45_000L
+        val deadlineMs = System.currentTimeMillis() + graceMs
         _uiState.update { curr ->
             curr.copy(
                 peerOnlineStatus = curr.peerOnlineStatus + (seat to false),
@@ -1896,7 +2201,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
         broadcastAuthoritativeStateIfNeeded()
         disconnectGraceJobs[seat] = viewModelScope.launch {
-            delay(45_000L)
+            delay(graceMs)
             val curr = _uiState.value
             val room = curr.privateRoom
             if (!isActiveMultiplayerHost() || curr.phase == GamePhase.TITLE || curr.phase == GamePhase.MATCH_OVER) return@launch
@@ -2188,6 +2493,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
                 var foldAfterSeq = stateMoveSeq
                 if (escrow != null) {
+                    if (escrow.extras.hasPlayedHistory) {
+                        roundCardMemory.restore(
+                            plays = escrow.extras.playedHistory.map { it.seat to it.card },
+                            voids = escrow.extras.showTrumpVoids,
+                        )
+                    }
                     deckQueue = escrow.deckQueue.toMutableList()
                     workingState = escrow.state.copy(
                         matchMode = MatchMode.PRIVATE,
@@ -2629,15 +2940,31 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     private fun handlePeerJson(json: String, senderEndpointId: String?) {
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
-        // Fast path: AuthorityMove compact packet uses `"t"` field
+        // Packet role-gate (audit P1-7): a guest can never inject host-only
+        // state/private-hand/dismiss packets, and a host never treats
+        // guest packets as authority. Unknown types fail closed.
+        val roomNow = _uiState.value.privateRoom
         val moveType = obj.optString("t")
+        val type = obj.optString("type")
+        if (!BluetoothProtocol.isPacketAllowedForRole(roomNow.isHost, type, moveType)) return
+        // Sender must be an endpoint we actually seated (host side) or the
+        // host endpoint we connected to (guest side). JoinHello is the one
+        // exception: it is how a guest gets seated, after host approval.
+        if (senderEndpointId != null && type != "JOIN_HELLO" && type != "JOIN") {
+            val knownSender = if (roomNow.isHost) {
+                senderEndpointId in nearbyEndpointBySeat.values
+            } else {
+                nearbyHostEndpointId == null || senderEndpointId == nearbyHostEndpointId
+            }
+            if (!knownSender) return
+        }
+        // Fast path: AuthorityMove compact packet uses `"t"` field
         if (moveType.isNotBlank()) {
             val seq = obj.optLong("seq", 0L)
             handleAuthorityMoveJson(seq, json)
             return
         }
 
-        val type = obj.optString("type")
         when (type) {
             "VERSION_MISMATCH" -> {
                 val msg = DakSyncCodec.decodeVersionMismatch(json)
@@ -2707,6 +3034,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val curr = _uiState.value
                 if (curr.phase != GamePhase.TITLE) return
                 if (curr.privateRoom.isHost) {
+                    val senderSeat = senderEndpointId?.let { ep ->
+                        nearbyEndpointBySeat.entries.firstOrNull { it.value == ep }?.key
+                    }
+                    if (senderSeat == null || senderSeat != reqPacket.fromSeat) return
                     if (reqPacket.toSeat == curr.localSeat) {
                         _uiState.update {
                             it.copy(
@@ -2748,8 +3079,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 if (curr.privateRoom.isHost) {
                     val expectedSeat = senderEndpointId?.let { ep ->
                         nearbyEndpointBySeat.entries.firstOrNull { it.value == ep }?.key
-                    }
-                    val verifiedSeat = expectedSeat ?: qc.seat
+                    } ?: return
+                    val verifiedSeat = expectedSeat
                     if (verifiedSeat != curr.localSeat) {
                         showSeatReaction(verifiedSeat, qc.text)
                     }
@@ -2761,6 +3092,27 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         .forEach { ep -> nearbyBluetoothManager.sendJsonTo(ep, forwardJson) }
                 } else if (qc.seat != curr.localSeat) {
                     showSeatReaction(qc.seat, qc.text)
+                }
+            }
+            "SEAT_TOKEN" -> {
+                val (seat, token) = DakSyncCodec.decodeSeatToken(json) ?: return
+                if (seat == _uiState.value.localSeat || _uiState.value.phase == GamePhase.TITLE) {
+                    myBluetoothReclaimToken = token
+                    prefsRepo.saveBluetoothReclaimSync(token, nearbyHostName)
+                }
+            }
+            "JOIN_REJECTED" -> {
+                val reason = DakSyncCodec.decodeJoinRejected(json) ?: "Join rejected by host"
+                nearbyHostEndpointId = null
+                _uiState.update { curr ->
+                    curr.copy(
+                        privateRoom = curr.privateRoom.copy(
+                            isConnected = false,
+                            isBusy = false,
+                            nearbyReconnectAvailable = false,
+                            errorMessage = reason,
+                        )
+                    )
                 }
             }
             "MATCH_DISMISSED" -> {
@@ -2918,7 +3270,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
             if (merged.phase == GamePhase.DEALING_WAVE_1 && prevSnapshot.phase != GamePhase.DEALING_WAVE_1) {
                 roundCardMemory.reset()
-                humanObserver.resetForNewRound()
                 if (merged.roundNumber == 1) {
                     hasRecordedCurrentMatchStats = false
                     lostTrumpTrickInCurrentMatch = false
@@ -2938,33 +3289,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 merged.highestBidder != null &&
                 merged.highestBid != null
             ) {
-                humanObserver.observeWinningBid(
-                    bidderSeat = merged.highestBidder,
-                    bidAmount = merged.highestBid,
-                    isHumanSeat = isHumanSeat(merged.highestBidder, merged),
-                )
             }
             if (merged.trump.isRevealed && !prevSnapshot.trump.isRevealed) {
                 val revealer = merged.trump.revealedBy
                 if (revealer != null) {
                     roundCardMemory.recordShowTrumpVoid(revealer, merged.leadSuit)
-                    humanObserver.observeTrumpReveal(
-                        revealerSeat = revealer,
-                        trickNumber = merged.trickNumber.coerceAtLeast(1),
-                        isHumanSeat = isHumanSeat(revealer, merged),
-                    )
                 }
             }
             val prevPlayedIds = prevSnapshot.currentTrickPlays.map { it.card.id }.toSet()
             merged.currentTrickPlays.forEachIndexed { idx, play ->
                 if (play.card.id !in prevPlayedIds) {
                     if (idx == 0 && prevSnapshot.currentTrickPlays.isEmpty()) {
-                        humanObserver.observeLeadCard(
-                            leaderSeat = play.seat,
-                            leadCard = play.card,
-                            isHumanSeat = isHumanSeat(play.seat, merged),
-                            wasMasterOrHigh = play.card.rank >= 13,
-                        )
                     }
                     roundCardMemory.recordPlay(play.seat, play.card, merged.leadSuit)
                 }
@@ -2980,7 +3315,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 sfx.hapticTurnOrReveal()
             }
             if (merged.trickResolution != null && prevSnapshot.trickResolution == null) {
-                humanObserver.observeTrickWon(merged.trickResolution.winningTeam)
                 sfx.playTrickWin()
                 countdownTickJob?.cancel()
                 viewModelScope.launch {
@@ -3000,15 +3334,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val lastHist = merged.roundHistory.lastOrNull()
                 if (lastHist != null) {
                     val callingDelta = if (lastHist.callingTeam == TeamId.X) lastHist.deltaX else lastHist.deltaY
-                    val updatedProfile = humanObserver.applyRoundLearning(
-                        current = aiLearningProfile,
-                        callingTeam = lastHist.callingTeam,
-                        bidMade = callingDelta > 0,
-                        callingDelta = callingDelta,
-                        incrementMatchCount = merged.phase == GamePhase.MATCH_OVER,
-                    )
-                    aiLearningProfile = updatedProfile
-                    prefsRepo.saveAiLearningProfile(updatedProfile)
                 }
                 val myTeamTricks = prevSnapshot.roundTricksWon[localSeat.team]
                     ?.takeIf { it > 0 }
@@ -3017,19 +3342,20 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     }
                     ?: merged.roundTricksWon[localSeat.team]
                     ?: 0
-                prefsRepo.recordCareerRoundTricks(
-                    tricksWonByMyTeam = myTeamTricks,
+                val scoreForStats = merged.lastRoundScore
+                val callingTeamForStats = scoreForStats?.callingTeam
+                    ?: lastHist?.callingTeam ?: localSeat.team
+                recordRoundStatsOnce(
+                    roundNumber = merged.roundNumber,
+                    callingTeam = callingTeamForStats,
+                    bid = scoreForStats?.bid ?: lastHist?.bid ?: 7,
+                    callingTricks = scoreForStats?.callingTricks
+                        ?: if (localSeat.team == callingTeamForStats) myTeamTricks else 13 - myTeamTricks,
+                    oppositeTricks = scoreForStats?.oppositeTricks
+                        ?: if (localSeat.team == callingTeamForStats) 13 - myTeamTricks else myTeamTricks,
+                    localSeat = localSeat,
                     partnerName = resolvePartnerDisplayName(merged),
                 )
-                if (lastHist != null) {
-                    val callingDelta = if (lastHist.callingTeam == TeamId.X) lastHist.deltaX else lastHist.deltaY
-                    if (lastHist.callingTeam == localSeat.team && lastHist.bid >= 9 && callingDelta > 0) {
-                        prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_BID_9_PLUS, 1)
-                    }
-                }
-                if (myTeamTricks >= 8) {
-                    prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_EIGHT_TRICKS_ROUND, 1)
-                }
             }
             if (merged.phase == GamePhase.MATCH_OVER && prevSnapshot.phase != GamePhase.MATCH_OVER) {
                 val won = merged.matchWinnerTeam == localSeat.team
@@ -3120,7 +3446,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val wave1BySeat = move.wave1BySeatIndex.mapKeys { SeatId.fromIndex(it.key) }
 
                 roundCardMemory.reset()
-                humanObserver.resetForNewRound()
                 if (!move.keepHistory) {
                     hasRecordedCurrentMatchStats = false
                     lostTrumpTrickInCurrentMatch = false
@@ -3259,7 +3584,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val entry = BidEntry(seat = seat, action = BidActionType.BID, amount = move.bid, isAutoSeven = isAuto)
                 sfx.playBidPop()
                 if (nextIdx >= 4) {
-                    humanObserver.observeWinningBid(seat, move.bid, isHumanSeat(seat, curr))
                     val timer = buildClientTurnTimer(seat, GamePhase.HIDE_TRUMP, "r${curr.roundNumber}")
                     _uiState.update { prev ->
                         prev.copy(
@@ -3313,7 +3637,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 if (nextIdx >= 4) {
                     val winnerSeat = curr.highestBidder ?: curr.dealerSeat
                     val finalBid = curr.highestBid ?: 7
-                    humanObserver.observeWinningBid(winnerSeat, finalBid, isHumanSeat(winnerSeat, curr))
                     val timer = buildClientTurnTimer(winnerSeat, GamePhase.HIDE_TRUMP, "r${curr.roundNumber}")
                     _uiState.update { prev ->
                         prev.copy(
@@ -3452,7 +3775,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val isTrick13AutoReveal = curr.trickNumber == 13 && curr.leadSuit == null
                 if (!isTrick13AutoReveal) {
                     roundCardMemory.recordShowTrumpVoid(revealer, curr.leadSuit)
-                    humanObserver.observeTrumpReveal(revealer, curr.trickNumber.coerceAtLeast(1), isHumanSeat(revealer, curr))
                 }
                 sfx.playTrumpReveal()
                 sfx.hapticTurnOrReveal()
@@ -3524,7 +3846,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
                 if (curr.currentTrickPlays.isEmpty() || (alreadyOptimistic && curr.currentTrickPlays.size == 1)) {
                     val wasMaster = roundCardMemory.snapshot().isMasterCard(card, curr.hands[seat].orEmpty())
-                    humanObserver.observeLeadCard(seat, card, isHumanSeat(seat, curr), wasMaster)
                 }
                 roundCardMemory.recordPlay(seat, card, curr.leadSuit)
 
@@ -3564,7 +3885,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     val activeTrumpSuit = if (curr.trump.isRevealed) (curr.trump.suit ?: curr.trump.hiddenCard?.suit) else null
                     val winnerPlay = DakRulesAndAi.determineTrickWinner(nextPlays, activeTrumpSuit) ?: nextPlays.first()
                     val winningTeam = winnerPlay.seat.team
-                    humanObserver.observeTrickWon(winningTeam)
                     sfx.playTrickWin()
 
                     _uiState.update { prev ->
@@ -4153,7 +4473,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val wave1BySeat = started.wave1Hands.mapKeys { SeatId.fromIndex(it.key) }
 
                 roundCardMemory.reset()
-                humanObserver.resetForNewRound()
                 if (!action.keepHistory) {
                     hasRecordedCurrentMatchStats = false
                     lostTrumpTrickInCurrentMatch = false
@@ -4497,6 +4816,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     )
                 var foldAfterSeq = lastAppliedMoveSeq
                 if (escrow != null) {
+                    if (escrow.extras.hasPlayedHistory) {
+                        roundCardMemory.restore(
+                            plays = escrow.extras.playedHistory.map { it.seat to it.card },
+                            voids = escrow.extras.showTrumpVoids,
+                        )
+                    }
                     deckQueue = escrow.deckQueue.toMutableList()
                     workingState = escrow.state.copy(
                         matchMode = MatchMode.PRIVATE,
@@ -4752,11 +5077,54 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             return@withContext
                         }
 
+                        // A guest can never claim the host's own identity/seat.
+                        if (packet.playerId.isBlank() || packet.playerId == localPlayerId) {
+                            if (senderEndpointId != null) {
+                                nearbyBluetoothManager.sendJsonTo(
+                                    senderEndpointId,
+                                    DakSyncCodec.encodeJoinRejected("Invalid player identity."),
+                                )
+                                viewModelScope.launch {
+                                    delay(250L)
+                                    nearbyBluetoothManager.disconnectEndpoint(senderEndpointId)
+                                }
+                            }
+                            return@withContext
+                        }
                         if (!packet.avatarBase64.isNullOrBlank()) {
                             avatarCache[packet.playerId] = packet.avatarBase64
                         }
 
                         val existingSeat = peerSeatByPlayerId[packet.playerId]
+                        // Seat reclaim (P1-7/P1-8): playerId is visible to
+                        // the room, so it alone never reclaims a seat. If
+                        // the seat exists and this is a new endpoint (or a
+                        // match is running), the host-issued reclaim token
+                        // must match. Same-endpoint re-hello (profile
+                        // update) is the only token-free path.
+                        if (existingSeat != null) {
+                            val sameEndpoint = senderEndpointId != null &&
+                                nearbyEndpointBySeat[existingSeat] == senderEndpointId
+                            val tokenOk = BluetoothProtocol.reclaimTokenMatches(
+                                packet.reclaimToken,
+                                bluetoothReclaimHashBySeat[existingSeat],
+                            )
+                            if (!sameEndpoint && !tokenOk) {
+                                if (senderEndpointId != null) {
+                                    nearbyBluetoothManager.sendJsonTo(
+                                        senderEndpointId,
+                                        DakSyncCodec.encodeJoinRejected(
+                                            "That seat is held for its original player. Rejoin from the same phone that held the seat.",
+                                        ),
+                                    )
+                                    viewModelScope.launch {
+                                        delay(250L)
+                                        nearbyBluetoothManager.disconnectEndpoint(senderEndpointId)
+                                    }
+                                }
+                                return@withContext
+                            }
+                        }
                         val seatToAssign = existingSeat ?: run {
                             val candidates = listOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST, SeatId.SOUTH)
                                 .filter { it != room.localSeat && it !in room.botSeats && it !in remoteHumanSeats }
@@ -4771,9 +5139,24 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         playerIdBySeat[seatToAssign] = packet.playerId
                         if (senderEndpointId != null) {
                             nearbyEndpointBySeat[seatToAssign] = senderEndpointId
+                            // Issue (or rotate) the reclaim token, unicast
+                            // to this endpoint only — never broadcast.
+                            val freshToken = BluetoothProtocol.generateReclaimToken()
+                            bluetoothReclaimHashBySeat[seatToAssign] =
+                                BluetoothProtocol.reclaimTokenHash(freshToken)
+                            nearbyBluetoothManager.sendJsonTo(
+                                senderEndpointId,
+                                DakSyncCodec.encodeSeatToken(seatToAssign, freshToken),
+                            )
                         }
                         remoteHumanSeats.add(seatToAssign)
                         cancelPeerDisconnectGrace(seatToAssign)
+                        // All human seats present again: stop re-advertising.
+                        if (_uiState.value.phase != GamePhase.TITLE &&
+                            remoteHumanSeats.all { it in nearbyEndpointBySeat }
+                        ) {
+                            nearbyBluetoothManager.stopLobbyDiscoveryAndAdvertising()
+                        }
 
                         _uiState.update { state ->
                             val updatedSeats = state.privateRoom.joinedSeats + (seatToAssign to cleanPeerName)
@@ -4812,7 +5195,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     is DakSyncCodec.ClientPacket.MoveSeat -> {
                         val curr = _uiState.value
                         if (!curr.privateRoom.isHost || curr.phase != GamePhase.TITLE) return@withContext
-                        val verifiedFrom = peerSeatByPlayerId[packet.playerId] ?: packet.fromSeat
+                        val verifiedFrom = senderEndpointId?.let { ep ->
+                            nearbyEndpointBySeat.entries.firstOrNull { it.value == ep }?.key
+                        } ?: return@withContext
+                        if (packet.fromSeat != verifiedFrom) return@withContext
                         val targetOccupiedByHuman = packet.toSeat in curr.privateRoom.joinedSeats &&
                             packet.toSeat !in curr.privateRoom.botSeats
                         if (!targetOccupiedByHuman && verifiedFrom != packet.toSeat) {
@@ -4823,6 +5209,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     is DakSyncCodec.ClientPacket.SwapRequest -> {
                         val curr = _uiState.value
                         if (!curr.privateRoom.isHost || curr.phase != GamePhase.TITLE) return@withContext
+                        val senderSeat = senderEndpointId?.let { ep ->
+                            nearbyEndpointBySeat.entries.firstOrNull { it.value == ep }?.key
+                        }
+                        if (senderSeat == null || senderSeat != packet.fromSeat) return@withContext
                         if (packet.toSeat == curr.localSeat) {
                             _uiState.update {
                                 it.copy(
@@ -4847,6 +5237,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     is DakSyncCodec.ClientPacket.SwapResponse -> {
                         val curr = _uiState.value
                         if (!curr.privateRoom.isHost || curr.phase != GamePhase.TITLE) return@withContext
+                        val senderSeat = senderEndpointId?.let { ep ->
+                            nearbyEndpointBySeat.entries.firstOrNull { it.value == ep }?.key
+                        }
+                        if (senderSeat == null || senderSeat != packet.toSeat) return@withContext
                         if (packet.accepted) {
                             swapNearbySeatsAsHost(packet.fromSeat, packet.toSeat)
                             broadcastPeerLobbySync()
@@ -4878,17 +5272,28 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     is DakSyncCodec.ClientPacket.QuickChat -> {
-                        if (packet.seat != _uiState.value.localSeat) {
-                            showSeatReaction(packet.seat, packet.text)
+                        val senderSeat = if (senderEndpointId != null) {
+                            nearbyEndpointBySeat.entries.firstOrNull { it.value == senderEndpointId }?.key
+                        } else {
+                            packet.seat
+                        }
+                        if (senderSeat != null && senderSeat != _uiState.value.localSeat) {
+                            showSeatReaction(senderSeat, packet.text)
                         }
                     }
                     is DakSyncCodec.ClientPacket.RematchVote -> {
                         val curr = _uiState.value
                         if (!curr.privateRoom.isHost || curr.phase != GamePhase.MATCH_OVER) return@withContext
-                        _uiState.update { state ->
-                            state.copy(rematchRequestedBySeats = state.rematchRequestedBySeats + packet.seat)
+                        val senderSeat = if (senderEndpointId != null) {
+                            nearbyEndpointBySeat.entries.firstOrNull { it.value == senderEndpointId }?.key
+                                ?: return@withContext
+                        } else {
+                            packet.seat
                         }
-                        showSeatReaction(packet.seat, "Rematch! 🔥")
+                        _uiState.update { state ->
+                            state.copy(rematchRequestedBySeats = state.rematchRequestedBySeats + senderSeat)
+                        }
+                        showSeatReaction(senderSeat, "Rematch! 🔥")
                         broadcastAuthoritativeStateIfNeeded()
                     }
                 }
@@ -4925,9 +5330,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         // Bluetooth: the sender endpoint must be the one the host seated there.
         if (senderEndpointId != null) {
             val expectedEndpoint = nearbyEndpointBySeat[seat]
-            if (expectedEndpoint != null && expectedEndpoint != senderEndpointId) {
+            if (expectedEndpoint == null || expectedEndpoint != senderEndpointId) {
                 return "Move not from your seat"
             }
+        } else if (room.channel == PrivateChannel.BLUETOOTH_NEARBY) {
+            return "Move not from your seat"
         }
         // Online: sender identity is the uid from the lastAction/{uid}
         // path and must be exactly the uid seated here. An empty or
@@ -4936,9 +5343,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (!OnlineProtocol.isPacketFromSeat(playerIdBySeat.toMap(), senderPlayerId, seat)) {
                 return "Move not from your seat"
             }
-        } else if (!senderPlayerId.isNullOrBlank()) {
+        } else {
             val expectedPlayerId = playerIdBySeat[seat]
-            if (expectedPlayerId != null && expectedPlayerId != senderPlayerId) {
+            if (expectedPlayerId == null || senderPlayerId.isNullOrBlank() ||
+                expectedPlayerId != senderPlayerId
+            ) {
                 return "Move not from your seat"
             }
         }
@@ -5091,25 +5500,35 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val avatars = room.joinedAvatarBase64.toMutableMap().apply {
             stateNow.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { put(mySeat, it) }
         }
-        val assigned = peerSeatByPlayerId.toMutableMap().apply {
-            put(localPlayerId, mySeat)
-        }
-        val payload = DakSyncCodec.LobbySyncPayload(
-            format = room.format,
-            teamXName = room.teamXName,
-            teamYName = room.teamYName,
-            joinedSeats = room.joinedSeats,
-            presence = room.peerPresence,
-            assignedSeatsByPlayerId = assigned,
-            seatAvatars = avatars,
-            botSeats = room.botSeats,
-            hostSeat = mySeat,
-            hostId = localPlayerId,
-        )
+        // Unicast per guest (P1-7): each guest learns only its OWN
+        // playerId->seat assignment (plus the host's), never every
+        // guest's playerId. No endpoint = no send (fail closed).
+        val endpointSnapshot = nearbyEndpointBySeat.toMap()
+        val playerIdSnapshot = playerIdBySeat.toMap()
         viewModelScope.launch(bgCodecDispatcher) {
-            val encoded = DakSyncCodec.encodeLobbySync(payload)
             when (room.channel) {
-                PrivateChannel.BLUETOOTH_NEARBY -> nearbyBluetoothManager.broadcastJson(encoded)
+                PrivateChannel.BLUETOOTH_NEARBY -> {
+                    endpointSnapshot.forEach { (seat, endpointId) ->
+                        val assigned = mutableMapOf(localPlayerId to mySeat)
+                        playerIdSnapshot[seat]?.let { assigned[it] = seat }
+                        val payload = DakSyncCodec.LobbySyncPayload(
+                            format = room.format,
+                            teamXName = room.teamXName,
+                            teamYName = room.teamYName,
+                            joinedSeats = room.joinedSeats,
+                            presence = room.peerPresence,
+                            assignedSeatsByPlayerId = assigned,
+                            seatAvatars = avatars,
+                            botSeats = room.botSeats,
+                            hostSeat = mySeat,
+                            hostId = localPlayerId,
+                        )
+                        nearbyBluetoothManager.sendJsonTo(
+                            endpointId,
+                            DakSyncCodec.encodeLobbySync(payload),
+                        )
+                    }
+                }
                 PrivateChannel.ONLINE_ROOM -> Unit
             }
         }
@@ -5235,12 +5654,39 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun currentEscrowJson(state: DakUiState, moveSeq: Long, stateSeq: Long): String {
         if (state.phase == GamePhase.TITLE || state.phase == GamePhase.MATCH_OVER) return ""
         val pure = _pureState.value
-        val escrowState = applyPureStateToUiStateInstant(state, pure, state.localSeat)
+        val escrowState = applyPureStateToUiStateInstant(state, pure, state.localSeat).copy(
+            // History/score from the authoritative pure state so the
+            // escrow snapshot passes the same consistency validation as
+            // an offline save on decode.
+            roundHistory = pure.roundHistory.map { h ->
+                RoundHistoryEntry(
+                    roundNumber = h.roundNumber,
+                    bid = h.bid,
+                    callingTeam = if (h.callingTeam == 0) TeamId.X else TeamId.Y,
+                    trumpSuit = h.trumpSuit,
+                    deltaX = h.deltaTeam0,
+                    deltaY = h.deltaTeam1,
+                )
+            },
+            lastRoundScore = pure.lastRoundSummary?.let { sum ->
+                RoundScoreResult(
+                    callingTeam = if (sum.callingTeam == 0) TeamId.X else TeamId.Y,
+                    oppositeTeam = if (sum.oppositeTeam == 0) TeamId.X else TeamId.Y,
+                    bid = sum.bid,
+                    callingTricks = sum.callingTricks,
+                    oppositeTricks = sum.oppositeTricks,
+                    deltaX = sum.deltaTeam0,
+                    deltaY = sum.deltaTeam1,
+                    trumpSuit = sum.trumpSuit,
+                )
+            } ?: state.lastRoundScore,
+        )
         return DakSyncCodec.encodeHostEscrow(
             state = escrowState,
             deckQueue = pure.deckQueue,
             moveSeq = moveSeq,
             stateSeq = stateSeq,
+            extras = currentSaveExtras(escrowState),
         )
     }
 
@@ -5354,7 +5800,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         if (endpointId != null) {
                             nearbyBluetoothManager.sendJsonTo(endpointId, handJson)
                         } else {
-                            nearbyBluetoothManager.broadcastJson(handJson)
+                            // Fail closed (P1-7): a private hand is NEVER
+                            // broadcast as a fallback. Forget the sent
+                            // signature so it is re-sent unicast when the
+                            // guest reconnects and reclaims its seat.
+                            lastBroadcastHandSigBySeat.remove(seat)
                         }
                     }
                 }
@@ -5393,6 +5843,48 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * The resume prompt must be honest: a saved match that no longer
+     * decodes (corrupt-but-plausible save) is cleared and reported here,
+     * on the home screen, instead of offering a resume that silently
+     * starts a new match when tapped.
+     */
+    private fun maybeValidateSavedOfflineMatch(hasSaved: Boolean) {
+        if (!hasSaved || _uiState.value.phase != GamePhase.TITLE) return
+        viewModelScope.launch(bgCodecDispatcher) {
+            val json = prefsRepo.loadOfflineMatchJson() ?: return@launch
+            val hash = json.hashCode()
+            if (hash == validatedSavedMatchJsonHash) return@launch
+            validatedSavedMatchJsonHash = hash
+            val decoded = DakSyncCodec.decodeFullOfflineMatch(json, _uiState.value)
+            if (decoded == null) {
+                // Clear only if the save on disk is still the corrupt one
+                // (a fresh match may have written a new snapshot since).
+                enqueueOfflineSaveOp {
+                    val current = prefsRepo.loadOfflineMatchJson()
+                    if (current?.hashCode() == hash) {
+                        prefsRepo.clearOfflineMatch()
+                    } else {
+                        true
+                    }
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    if (_uiState.value.phase == GamePhase.TITLE) {
+                        _uiState.update { curr ->
+                            curr.copy(
+                                hasSavedOfflineMatch = false,
+                                offlineResumePromptOpen = false,
+                                privateRoom = curr.privateRoom.copy(
+                                    errorMessage = "The saved match was damaged and could not be resumed.",
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun onHomeOfflineClicked() {
         sfx.haptic(12)
         if (_uiState.value.hasSavedOfflineMatch) {
@@ -5415,10 +5907,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 roundHistory = emptyList(),
             )
         }
-        viewModelScope.launch {
-            prefsRepo.clearOfflineMatch()
-            prefsRepo.resetMatchProgress()
-        }
+        enqueueClearOfflineMatch(alsoResetProgress = true)
         startOfflineMatch(forceFresh = true)
     }
 
@@ -5427,39 +5916,56 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(offlineResumePromptOpen = false) }
         viewModelScope.launch(bgCodecDispatcher) {
             val json = prefsRepo.loadOfflineMatchJson()
-            if (json.isNullOrBlank()) {
-                prefsRepo.clearOfflineMatch()
-                withContext(Dispatchers.Main.immediate) { startOfflineMatch(forceFresh = true) }
-                return@launch
-            }
-            val restored = DakSyncCodec.decodeFullOfflineMatch(json, _uiState.value)
+            val restored = json?.takeIf { it.isNotBlank() }
+                ?.let { DakSyncCodec.decodeFullOfflineMatch(it, _uiState.value) }
             if (restored == null) {
-                prefsRepo.clearOfflineMatch()
-                withContext(Dispatchers.Main.immediate) { startOfflineMatch(forceFresh = true) }
+                // Honest failure: tell the player the save was damaged
+                // instead of silently starting a new match.
+                enqueueClearOfflineMatch()
+                withContext(Dispatchers.Main.immediate) {
+                    _uiState.update { curr ->
+                        curr.copy(
+                            hasSavedOfflineMatch = false,
+                            privateRoom = curr.privateRoom.copy(
+                                errorMessage = "The saved match was damaged and could not be resumed. Starting a new match.",
+                            ),
+                        )
+                    }
+                    startOfflineMatch(forceFresh = true)
+                }
                 return@launch
             }
-            // Never restore an already-won match (e.g. 21 | 5 with Target 15):
-            // a snapshot whose scores already reached the target, whose winner
-            // is set, or whose phase is MATCH_OVER belongs in the bin, not on
-            // the table. Start a fresh match instead.
-            val decodedState = restored.first
-            val restoredTarget = decodedState.matchTargetScore.coerceIn(15, 500)
-            val restoredScoreX = decodedState.cumulativePoints[TeamId.X] ?: 0
-            val restoredScoreY = decodedState.cumulativePoints[TeamId.Y] ?: 0
-            val alreadyWon = decodedState.phase == GamePhase.MATCH_OVER ||
-                decodedState.matchWinnerTeam != null ||
-                restoredScoreX >= restoredTarget ||
-                restoredScoreY >= restoredTarget
-            if (alreadyWon) {
-                prefsRepo.clearOfflineMatch()
-                withContext(Dispatchers.Main.immediate) { startOfflineMatch(forceFresh = true) }
+            val decodedState = restored.state
+            val extras = restored.extras
+            val target = decodedState.matchTargetScore
+            val scoreX = decodedState.cumulativePoints[TeamId.X] ?: 0
+            val scoreY = decodedState.cumulativePoints[TeamId.Y] ?: 0
+            val targetReached = (scoreX >= target || scoreY >= target) && scoreX != scoreY
+            // A repaired trick-13 summary that reached the target is a
+            // finished match whose result was never shown: show it (as
+            // MATCH_OVER) and record stats exactly once — never silently
+            // discard it into a fresh match. Any other already-won
+            // snapshot is stale and is cleared.
+            val finishedSummary = decodedState.phase == GamePhase.ROUND_SUMMARY && targetReached
+            if (targetReached && !finishedSummary) {
+                enqueueClearOfflineMatch(alsoResetProgress = true)
+                withContext(Dispatchers.Main.immediate) {
+                    startOfflineMatch(forceFresh = true)
+                }
                 return@launch
             }
             withContext(Dispatchers.Main.immediate) {
                 cancelActiveJobs()
                 disconnectPrivateRoom(keepInputs = true)
-                deckQueue = restored.second.toMutableList()
-                val restoredState = restored.first.copy(
+                deckQueue = restored.deckQueue.toMutableList()
+                val winnerTeam = if (finishedSummary) {
+                    if (scoreX > scoreY) TeamId.X else TeamId.Y
+                } else {
+                    null
+                }
+                val restoredState = decodedState.copy(
+                    phase = if (finishedSummary) GamePhase.MATCH_OVER else decodedState.phase,
+                    matchWinnerTeam = winnerTeam,
                     hasSavedOfflineMatch = true,
                     isPaused = false,
                     offlinePauseMenuOpen = false,
@@ -5467,20 +5973,75 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 )
                 _uiState.value = restoredState
                 _pureState.value = syncPureStateFromUiState(restoredState, deckQueue)
-                roundCardMemory.reset()
-                humanObserver.resetForNewRound()
-                restoredState.currentTrickPlays.forEach { play ->
-                    roundCardMemory.recordPlay(play.seat, play.card, restoredState.leadSuit)
+                // Restore card memory exactly (solver + void inference
+                // keep working after resume); legacy saves without a
+                // persisted history rebuild from the last/current trick.
+                if (extras.hasPlayedHistory) {
+                    roundCardMemory.restore(
+                        plays = extras.playedHistory.map { it.seat to it.card },
+                        voids = extras.showTrumpVoids,
+                    )
+                } else {
+                    roundCardMemory.reset()
+                    val lastTrickPlays = restoredState.lastCompletedTrick?.plays.orEmpty()
+                    lastTrickPlays.forEachIndexed { index, play ->
+                        roundCardMemory.recordPlay(
+                            play.seat,
+                            play.card,
+                            if (index == 0) null else lastTrickPlays.first().card.suit,
+                        )
+                    }
+                    restoredState.currentTrickPlays.forEachIndexed { index, play ->
+                        roundCardMemory.recordPlay(
+                            play.seat,
+                            play.card,
+                            if (index == 0) null else restoredState.leadSuit,
+                        )
+                    }
                 }
+                // Daily Clean-Trump flag survives kill/resume, including a
+                // trump trick lost in the very trick that was repaired.
+                lostTrumpTrickInCurrentMatch = extras.lostTrumpTrick ||
+                    run {
+                        val lt = restoredState.lastCompletedTrick
+                        val trumpSuit = restoredState.trump.suit
+                        lt != null && restoredState.trump.isRevealed && trumpSuit != null &&
+                            lt.winningTeam != restoredState.localSeat.team &&
+                            lt.plays.any { it.card.suit == trumpSuit }
+                    }
+                statsRecordedForRound = extras.statsRecordedRound
+                hasRecordedCurrentMatchStats = extras.matchStatsRecorded
                 pausedTurnRemainingMs = 20_000L
-                // decodeFullOfflineMatch repairs/validates the save
-                // (P0-6): a resumable state is always BIDDING, HIDE_TRUMP,
-                // TRICK_PLAY or ROUND_SUMMARY with a consistent turn.
-                // Dealing phases never reach here, so a seen deal can no
-                // longer be re-rolled by killing the app mid-deal (P1-13).
+                if (finishedSummary && winnerTeam != null) {
+                    val score = restoredState.lastRoundScore
+                    if (score != null) {
+                        recordRoundStatsOnce(
+                            roundNumber = restoredState.roundNumber,
+                            callingTeam = score.callingTeam,
+                            bid = score.bid,
+                            callingTricks = score.callingTricks,
+                            oppositeTricks = score.oppositeTricks,
+                            localSeat = restoredState.localSeat,
+                            partnerName = resolvePartnerDisplayName(restoredState),
+                        )
+                    }
+                    recordMatchStatsOnce(
+                        didWin = winnerTeam == restoredState.localSeat.team,
+                        pointsEarned = if (restoredState.localSeat.team == TeamId.X) scoreX else scoreY,
+                        partnerName = resolvePartnerDisplayName(restoredState),
+                    )
+                    // Persist the recorded-flags summary so a second kill /
+                    // resume shows the result again without double-counting.
+                    val summaryState = decodedState.copy(hasSavedOfflineMatch = true)
+                    val deckSnap = deckQueue.toList()
+                    enqueueOfflineSaveOp {
+                        prefsRepo.saveOfflineMatchJson(encodeOfflineSave(summaryState, deckSnap))
+                    }
+                }
                 when (restoredState.phase) {
-                    GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY -> activateTurnTimerAndAi()
-                    else -> Unit // ROUND_SUMMARY: Next Round button drives on
+                    GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY ->
+                        activateTurnTimerAndAi()
+                    else -> Unit // ROUND_SUMMARY / MATCH_OVER: buttons drive on
                 }
             }
         }
@@ -5522,27 +6083,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val curr = _uiState.value.copy(isPaused = false, offlinePauseMenuOpen = false)
         val deckSnap = deckQueue.toList()
         cancelActiveJobs()
-        // Mid-animation (trick sweep / trump flip / deal waves) the last
-        // stable autosave already on disk is the resumable state; writing
-        // the transient snapshot over it is what soft-locked resume (P0-6).
         if (curr.matchMode == MatchMode.OFFLINE && curr.phase != GamePhase.TITLE &&
             !DakSyncCodec.isTransientOfflineSaveState(curr)
         ) {
-            // A finished match must never be saved: if it is already won, the
-            // snapshot is stale the moment it is written — clear it instead.
+            // Transient states (trick resolution, deal waves 2-3, trump
+            // flip) are persisted too — decode repair completes them, so
+            // the last move / trump choice cannot be replayed. Only a
+            // finished match is cleared instead of saved.
             val target = curr.matchTargetScore.coerceIn(15, 500)
             val scoreX = curr.cumulativePoints[TeamId.X] ?: 0
             val scoreY = curr.cumulativePoints[TeamId.Y] ?: 0
             val alreadyWon = curr.phase == GamePhase.MATCH_OVER ||
                 curr.matchWinnerTeam != null ||
-                scoreX >= target ||
-                scoreY >= target
-            viewModelScope.launch(bgCodecDispatcher) {
-                if (alreadyWon) {
-                    prefsRepo.clearOfflineMatch()
-                } else {
-                    prefsRepo.saveOfflineMatchJson(DakSyncCodec.encodeFullOfflineMatch(curr, deckSnap))
-                }
+                ((scoreX >= target || scoreY >= target) && scoreX != scoreY &&
+                    curr.phase != GamePhase.ROUND_SUMMARY)
+            if (alreadyWon) {
+                enqueueClearOfflineMatch(alsoResetProgress = true)
+            } else {
+                val json = encodeOfflineSave(curr, deckSnap)
+                enqueueOfflineSaveOp { prefsRepo.saveOfflineMatchJson(json) }
             }
         }
         returnToHome()
@@ -5551,10 +6110,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     fun restartOfflineMatch() {
         sfx.haptic(16)
         cancelActiveJobs()
-        viewModelScope.launch {
-            prefsRepo.clearOfflineMatch()
-            prefsRepo.resetMatchProgress()
-        }
+        enqueueClearOfflineMatch(alsoResetProgress = true)
         _uiState.update {
             it.copy(
                 isPaused = false,
@@ -5577,16 +6133,80 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun autoSaveOfflineMatchAsync() {
         val curr = _uiState.value
         if (curr.matchMode != MatchMode.OFFLINE || curr.phase == GamePhase.TITLE || curr.phase == GamePhase.MATCH_OVER) return
-        // P0-6: onPause/onStop can fire mid-animation (call, background).
-        // Never persist a transient state over the last stable snapshot —
-        // resume then replays from a consistent turn instead of soft-locking
-        // with 4 cards on the table / a missing trump card / a dead phase.
-        // (Decode-side repair also heals any transient save that does land.)
+        // Only mid wave-1 (partial hands, complete snapshot already on
+        // disk) is skipped. Trick resolution / deal waves 2-3 / trump
+        // flip snapshots are persisted and repaired deterministically on
+        // decode, closing the last-move and trump-repick replay exploits.
         if (DakSyncCodec.isTransientOfflineSaveState(curr)) return
         val deckSnap = deckQueue.toList()
+        val json = encodeOfflineSave(curr, deckSnap)
+        enqueueOfflineSaveOp { prefsRepo.saveOfflineMatchJson(json) }
+    }
+
+    /**
+     * Extras persisted alongside every offline snapshot / host escrow.
+     * The play history is only attached when its count exactly matches
+     * the state being saved; a mismatch (some path missed a recordPlay)
+     * degrades to a legacy-style save instead of an invalid one.
+     */
+    private fun currentSaveExtras(state: DakUiState): DakSyncCodec.OfflineSaveExtras {
+        val plays = roundCardMemory.exportPlays()
+        val expectedPlays = when (state.phase) {
+            GamePhase.TRICK_PLAY ->
+                if (state.trickNumber in 1..13) {
+                    4 * (state.trickNumber - 1) + state.currentTrickPlays.size
+                } else {
+                    -1
+                }
+            GamePhase.ROUND_SUMMARY -> 52
+            else -> 0
+        }
+        val historyMatches = plays.size == expectedPlays
+        return DakSyncCodec.OfflineSaveExtras(
+            playedHistory = if (historyMatches) {
+                plays.map { (seat, card) -> TrickPlay(seat, card) }
+            } else {
+                emptyList()
+            },
+            showTrumpVoids = roundCardMemory.exportShowTrumpVoids(),
+            lostTrumpTrick = lostTrumpTrickInCurrentMatch,
+            statsRecordedRound = statsRecordedForRound,
+            matchStatsRecorded = hasRecordedCurrentMatchStats,
+            hasPlayedHistory = historyMatches,
+        )
+    }
+
+    private fun encodeOfflineSave(state: DakUiState, deck: List<Card>): String =
+        DakSyncCodec.encodeFullOfflineMatch(state, deck, currentSaveExtras(state))
+
+    /**
+     * Runs an offline save/clear operation in strict enqueue order and
+     * surfaces write failures once instead of silently dropping them.
+     */
+    private fun enqueueOfflineSaveOp(op: suspend () -> Boolean) {
         viewModelScope.launch(bgCodecDispatcher) {
-            val json = DakSyncCodec.encodeFullOfflineMatch(curr, deckSnap)
-            prefsRepo.saveOfflineMatchJson(json)
+            val ok = offlineSaveMutex.withLock { op() }
+            if (!ok && !offlineSaveFailureToastShown) {
+                offlineSaveFailureToastShown = true
+                withContext(Dispatchers.Main.immediate) {
+                    _uiState.update { curr ->
+                        curr.copy(
+                            privateRoom = curr.privateRoom.copy(
+                                errorMessage = "Could not save the match on this device. " +
+                                    "Progress may not resume after closing the app.",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enqueueClearOfflineMatch(alsoResetProgress: Boolean = false) {
+        enqueueOfflineSaveOp {
+            val cleared = prefsRepo.clearOfflineMatch()
+            if (alsoResetProgress) prefsRepo.resetMatchProgress()
+            cleared
         }
     }
 
@@ -5679,6 +6299,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (isRemoteClient() || _uiState.value.phase != GamePhase.ROUND_SUMMARY) return
         sfx.haptic(14)
         val curr = _uiState.value
+        // A summary that reached the target is a finished match, never a
+        // next round (repaired trick-13 summaries land here).
+        val scoreX = curr.cumulativePoints[TeamId.X] ?: 0
+        val scoreY = curr.cumulativePoints[TeamId.Y] ?: 0
+        if ((scoreX >= curr.matchTargetScore || scoreY >= curr.matchTargetScore) &&
+            scoreX != scoreY
+        ) {
+            _uiState.update {
+                it.copy(
+                    phase = GamePhase.MATCH_OVER,
+                    matchWinnerTeam = if (scoreX > scoreY) TeamId.X else TeamId.Y,
+                )
+            }
+            return
+        }
         startRound(
             roundNumber = curr.roundNumber + 1,
             dealerSeat = curr.dealerSeat.nextRightSeat(),
@@ -5699,12 +6334,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         cancelActiveJobs()
         hasRecordedCurrentMatchStats = false
         lostTrumpTrickInCurrentMatch = false
+        statsRecordedForRound = 0
         val curr = _uiState.value
         if (curr.matchMode == MatchMode.OFFLINE) {
-            viewModelScope.launch {
-                prefsRepo.resetMatchProgress()
-                prefsRepo.clearOfflineMatch()
-            }
+            enqueueClearOfflineMatch(alsoResetProgress = true)
         } else if (curr.privateRoom.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(curr.privateRoom.roomCode)) {
             prefsRepo.saveActiveOnlineSessionSync(
                 roomCode = curr.privateRoom.roomCode,
@@ -5748,10 +6381,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         cancelActiveJobs()
         hasRecordedCurrentMatchStats = false
         lostTrumpTrickInCurrentMatch = false
-        viewModelScope.launch {
-            prefsRepo.resetMatchProgress()
-            prefsRepo.clearOfflineMatch()
-        }
+        statsRecordedForRound = 0
+        enqueueClearOfflineMatch(alsoResetProgress = true)
 
         val curr = _uiState.value
         if (curr.phase == GamePhase.TITLE) {
@@ -5912,12 +6543,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         cancelActiveJobs()
         lastBroadcastHandSigBySeat.clear()
         roundCardMemory.reset()
-        humanObserver.resetForNewRound()
         offlineUndoSnapshot = null
         if (!keepHistory) {
             previousRoundHands = emptyMap()
             hasRecordedCurrentMatchStats = false
             lostTrumpTrickInCurrentMatch = false
+            statsRecordedForRound = 0
             val analyticsMode = when (mode) {
                 MatchMode.OFFLINE -> "offline"
                 MatchMode.PRIVATE -> if (_uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM) {
@@ -6064,9 +6695,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 dealFlights = emptyList(),
             )
             val deckSnap = deckQueue.toList()
-            viewModelScope.launch(bgCodecDispatcher) {
-                prefsRepo.saveOfflineMatchJson(DakSyncCodec.encodeFullOfflineMatch(snapshot, deckSnap))
-            }
+            val snapshotJson = encodeOfflineSave(snapshot, deckSnap)
+            enqueueOfflineSaveOp { prefsRepo.saveOfflineMatchJson(snapshotJson) }
         }
 
         // Phase 1: Animate dealing 5 cards per player starting to the right of Dealer
@@ -6275,11 +6905,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (biddingCompleted != null) {
             val winnerSeat = SeatId.fromIndex(biddingCompleted.highestBidderSeat)
             val finalBid = biddingCompleted.highestBid
-            humanObserver.observeWinningBid(
-                bidderSeat = winnerSeat,
-                bidAmount = finalBid,
-                isHumanSeat = isHumanSeat(winnerSeat, curr),
-            )
             _uiState.update {
                 it.copy(
                     bids = it.bids + (seat to entry),
@@ -6422,6 +7047,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
+        // Persist the trump choice + guarded deck order immediately:
+        // killing the app during deal waves 2-3 must resume with this
+        // trump and this exact deal, never a re-pick after seeing cards.
+        autoSaveOfflineMatchAsync()
         dealJob?.cancel()
         dealJob = viewModelScope.launch {
             if (!isActive || !isOnGameTable()) return@launch
@@ -6510,11 +7139,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             _pureState.value = (res as EngineResult.Success).newState
 
             roundCardMemory.recordShowTrumpVoid(triggeredBy, curr.leadSuit)
-            humanObserver.observeTrumpReveal(
-                revealerSeat = triggeredBy,
-                trickNumber = curr.trickNumber.coerceAtLeast(1),
-                isHumanSeat = isHumanSeat(triggeredBy, curr),
-            )
             // Emit compact < 60B SHOW packet BEFORE 620ms flip + 360ms glide-back animations
             if (isActiveMultiplayerHost()) {
                 emitEngineActionMove(revealAction)
@@ -6553,6 +7177,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
+        // Persist the reveal before the flip animation; decode repair
+        // returns the hidden card to the bidder if killed mid-flip.
+        autoSaveOfflineMatchAsync()
         // Trump-reveal flip/glide animation — tracked on dealJob (it never
         // overlaps a deal wave) so leaving for Home cancels it too.
         dealJob = viewModelScope.launch {
@@ -6694,6 +7321,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 ),
                 pureState = prePlayPureSnapshot,
                 deckQueue = deckQueue.toList(),
+                // Memory as it was before this play (recordPlay happens
+                // below), so undo does not leave the undone card counted.
+                memoryPlays = roundCardMemory.exportPlays(),
+                memoryVoids = roundCardMemory.exportShowTrumpVoids(),
+                lostTrumpTrick = lostTrumpTrickInCurrentMatch,
             )
             _uiState.update { it.copy(canOfferOfflineRewardedUndo = true) }
         }
@@ -6713,12 +7345,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         if (curr.currentTrickPlays.isEmpty()) {
             val wasMaster = roundCardMemory.snapshot().isMasterCard(card, seatHand)
-            humanObserver.observeLeadCard(
-                leaderSeat = seat,
-                leadCard = card,
-                isHumanSeat = isHumanSeat(seat, curr),
-                wasMasterOrHigh = wasMaster,
-            )
         }
         roundCardMemory.recordPlay(seat, card, curr.leadSuit)
 
@@ -6751,7 +7377,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val winningTeam = if (trickCompletedEvent.winningTeam == 0) TeamId.X else TeamId.Y
             val winningCardId = trickCompletedEvent.trickCards
                 .firstOrNull { it.seat == trickCompletedEvent.winnerSeat }?.card?.id ?: card.id
-            humanObserver.observeTrickWon(winningTeam)
 
             sfx.playTrickWin()
             _uiState.update { prev ->
@@ -6781,6 +7406,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
 
+            // Clean-Trump flag + snapshot land NOW, before the sweep:
+            // killing the app during resolution resumes with this trick
+            // collected (decode repair), the 4th card cannot be replayed,
+            // and a lost trump trick is not forgotten.
+            if (curr.trump.isRevealed && curr.trump.suit != null &&
+                winningTeam != curr.localSeat.team &&
+                nextPlays.any { it.card.suit == curr.trump.suit }
+            ) {
+                lostTrumpTrickInCurrentMatch = true
+            }
+            autoSaveOfflineMatchAsync()
             maybeTriggerBotReaction(winnerSeat)
 
             trickResolutionJob = viewModelScope.launch {
@@ -6894,6 +7530,38 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         return true
     }
 
+    /**
+     * Records career/daily round stats exactly once per round. The flag is
+     * persisted in the offline save, so a repaired trick-13 summary (kill
+     * during the final sweep) records stats on resume, and a second resume
+     * does not double-count.
+     */
+    private fun recordRoundStatsOnce(
+        roundNumber: Int,
+        callingTeam: TeamId,
+        bid: Int,
+        callingTricks: Int,
+        oppositeTricks: Int,
+        localSeat: SeatId,
+        partnerName: String,
+    ) {
+        if (statsRecordedForRound >= roundNumber) return
+        statsRecordedForRound = roundNumber
+        val myTeamTricks = if (localSeat.team == callingTeam) callingTricks else oppositeTricks
+        viewModelScope.launch {
+            prefsRepo.recordCareerRoundTricks(
+                tricksWonByMyTeam = myTeamTricks,
+                partnerName = partnerName,
+            )
+            if (localSeat.team == callingTeam && bid >= 9 && callingTricks >= bid) {
+                prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_BID_9_PLUS, 1)
+            }
+            if (myTeamTricks >= 8) {
+                prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_EIGHT_TRICKS_ROUND, 1)
+            }
+        }
+    }
+
     private fun finishRound(
         lastTrick: LastCompletedTrick,
         pureRoundEnded: DomainEvent.RoundEnded? = null,
@@ -6947,40 +7615,23 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val winnerTeam = if (isMatchOver) (if (newPointsX > newPointsY) TeamId.X else TeamId.Y) else null
         val deadline = if (isPrivate && !isMatchOver) System.currentTimeMillis() + 8_000L else 0L
 
-        val callingDelta = if (callingTeam == TeamId.X) result.deltaX else result.deltaY
-        val updatedProfile = humanObserver.applyRoundLearning(
-            current = aiLearningProfile,
-            callingTeam = callingTeam,
-            bidMade = result.callingTricks >= bid,
-            callingDelta = callingDelta,
-            incrementMatchCount = isMatchOver,
-        )
-        aiLearningProfile = updatedProfile
-        val myTeamTricks = if (snap.localSeat.team == callingTeam) {
-            result.callingTricks
-        } else {
-            result.oppositeTricks
-        }
         val partnerDisplayName = resolvePartnerDisplayName(snap)
-        viewModelScope.launch {
-            prefsRepo.saveAiLearningProfile(updatedProfile)
-            prefsRepo.recordCareerRoundTricks(
-                tricksWonByMyTeam = myTeamTricks,
-                partnerName = partnerDisplayName,
-            )
-            if (snap.localSeat.team == callingTeam && bid >= 9 && result.callingTricks >= bid) {
-                prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_BID_9_PLUS, 1)
-            }
-            if (myTeamTricks >= 8) {
-                prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_EIGHT_TRICKS_ROUND, 1)
-            }
-        }
+        recordRoundStatsOnce(
+            roundNumber = snap.roundNumber,
+            callingTeam = callingTeam,
+            bid = bid,
+            callingTricks = result.callingTricks,
+            oppositeTricks = result.oppositeTricks,
+            localSeat = snap.localSeat,
+            partnerName = partnerDisplayName,
+        )
 
         _uiState.update { prev ->
             prev.copy(
                 phase = if (isMatchOver) GamePhase.MATCH_OVER else GamePhase.ROUND_SUMMARY,
                 centerTrickCards = emptyMap(),
                 currentTrickPlays = emptyList(),
+                leadSuit = null,
                 lastCompletedTrick = lastTrick,
                 trickResolution = null,
                 isTrickResolving = false,
@@ -7029,10 +7680,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 },
             )
             if (snap.matchMode == MatchMode.OFFLINE) {
-                viewModelScope.launch {
-                    prefsRepo.resetMatchProgress()
-                    prefsRepo.clearOfflineMatch()
-                }
+                enqueueClearOfflineMatch(alsoResetProgress = true)
             } else if (snap.privateRoom.channel == PrivateChannel.ONLINE_ROOM) {
                 viewModelScope.launch { prefsRepo.clearActiveOnlineSession() }
             }
@@ -7082,6 +7730,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 pointsEarned = pointsEarned,
                 partnerName = resolvedPartner,
                 playerName = resolvedPlayer,
+                matchTargetScore = _uiState.value.matchTargetScore,
+                playerKey = localPlayerId,
             )
             if (didWin) {
                 prefsRepo.recordDailyChallengeProgress(DailyChallengeType.WIN_TWO_MATCHES, 1)
@@ -7202,13 +7852,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val pureSnap = syncPureStateFromUiState(snap, deckQueue)
             _pureState.value = pureSnap
             val memSnap = roundCardMemory.snapshot()
-            val profile = aiLearningProfile
             val action = withContext(Dispatchers.Default) {
                 DakBotAi.chooseEngineAction(
                     state = pureSnap,
                     botSeat = activeSeat.seatIndex,
                     memory = memSnap,
-                    profile = profile,
                 )
             }
             // Bot thought while the user left for Home / paused: drop the move.
@@ -7266,13 +7914,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val memSnap = roundCardMemory.snapshot()
-                val profile = aiLearningProfile
                 val chosenAction = withContext(Dispatchers.Default) {
                     DakBotAi.chooseEngineAction(
                         state = pureSnap,
                         botSeat = activeSeat.seatIndex,
                         memory = memSnap,
-                        profile = profile,
                     )
                 }
                 // Bot thought while the user left for Home / paused: drop the move.

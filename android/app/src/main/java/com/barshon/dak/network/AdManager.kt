@@ -21,8 +21,58 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** Why a rewarded ad cannot be shown right now (honest UI, no eternal "loading"). */
+enum class RewardedUnavailableReason {
+    ADS_DISABLED,
+    BLANK_UNIT_ID,
+    CONSENT_DENIED,
+    NOT_LOADED_YET,
+    LOAD_FAILED,
+    SHOW_FAILED,
+    NO_ACTIVITY,
+}
+
+/** Honest, specific toast text for each unavailable reason, in the app language. */
+fun RewardedUnavailableReason.userMessage(
+    strings: com.barshon.dak.ui.theme.DakStrings,
+): String = when (this) {
+    RewardedUnavailableReason.ADS_DISABLED,
+    RewardedUnavailableReason.BLANK_UNIT_ID,
+    RewardedUnavailableReason.NO_ACTIVITY,
+    -> strings.adUnavailable
+    RewardedUnavailableReason.CONSENT_DENIED -> strings.adConsentToast
+    RewardedUnavailableReason.NOT_LOADED_YET -> strings.adNotReadyToast
+    RewardedUnavailableReason.LOAD_FAILED,
+    RewardedUnavailableReason.SHOW_FAILED,
+    -> strings.adLoadFailToast
+}
+
 /**
- * Upgraded AdMob & Unity Mediation Manager (`AdManager`):
+ * Milliseconds left of the interstitial cooldown. Prefers the monotonic
+ * (elapsed-realtime) delta when it is usable — same boot, so it survives
+ * process death — and falls back to the wall-clock delta clamped into
+ * `[0, cooldown]`, so clock manipulation can neither stretch the cooldown
+ * beyond its length nor (same boot) skip it.
+ */
+fun interstitialCooldownRemainingMs(
+    lastShownWallMs: Long,
+    lastShownElapsedMs: Long,
+    nowWallMs: Long,
+    nowElapsedMs: Long,
+    cooldownSec: Int,
+): Long {
+    val cooldownMs = cooldownSec.coerceAtLeast(0) * 1000L
+    if (cooldownMs == 0L || lastShownWallMs <= 0L) return 0L
+    val deltaMs = if (lastShownElapsedMs > 0L && nowElapsedMs >= lastShownElapsedMs) {
+        nowElapsedMs - lastShownElapsedMs
+    } else {
+        (nowWallMs - lastShownWallMs).coerceIn(0L, cooldownMs)
+    }
+    return (cooldownMs - deltaMs).coerceAtLeast(0L)
+}
+
+/**
+ * AdMob Manager (`AdManager`):
  * - Initializes `MobileAds` ONLY when the remote config has loaded
  *   (`RemoteAdsManager.configLoaded`, cache or fetch — P0-5 fail-closed),
  *   `ConsentManager.canRequestAds(context)` and `admobEnabled` are all true.
@@ -53,6 +103,19 @@ object AdManager {
     private var lastInterstitialShownElapsedMs: Long = 0L
 
     @Volatile
+    private var lastInterstitialShownWallMs: Long = 0L
+
+    @Volatile
+    private var cooldownLoadedFromPrefs: Boolean = false
+
+    @Volatile
+    private var appContextRef: Context? = null
+
+    private const val PREFS_NAME = "dak_ad_state"
+    private const val PREF_KEY_LAST_INTERSTITIAL_WALL_MS = "last_interstitial_shown_wall_ms"
+    private const val PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS = "last_interstitial_shown_elapsed_ms"
+
+    @Volatile
     private var rewardedAd: RewardedAd? = null
 
     @Volatile
@@ -61,14 +124,27 @@ object AdManager {
     private val _isRewardedAdReady = MutableStateFlow(false)
     val isRewardedAdReady: StateFlow<Boolean> = _isRewardedAdReady.asStateFlow()
 
+    /** True while a fullscreen ad (rewarded/interstitial) is on screen. */
+    private val _isFullscreenAdShowing = MutableStateFlow(false)
+    val isFullscreenAdShowing: StateFlow<Boolean> = _isFullscreenAdShowing.asStateFlow()
+
+    /** True after a rewarded load failure until a load succeeds again. */
+    @Volatile
+    private var rewardedLoadFailed: Boolean = false
+
+    @Volatile
+    private var rewardedRetryAttempt: Int = 0
+
     /**
      * Initializes `MobileAds` ONLY when both `ConsentManager.canRequestAds(context)` and `cfg.admobEnabled` are true.
      */
     fun initializeIfAllowed(context: Context) {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
+        appContextRef = appContext
+        loadPersistedInterstitialCooldown(appContext)
         if (!RemoteAdsManager.configLoaded.value ||
-            (!cfg.enabled || !cfg.admobEnabled) || !ConsentManager.canRequestAds(appContext)
+            !cfg.anyAdMobPlacementEnabled || !ConsentManager.canRequestAds(appContext)
         ) {
             return
         }
@@ -112,11 +188,39 @@ object AdManager {
 
     fun isInterstitialCooldownElapsed(
         cooldownSec: Int = RemoteAdsManager.config.value.interstitialCooldownSec,
-    ): Boolean {
-        val lastShown = lastInterstitialShownElapsedMs
-        if (lastShown <= 0L) return true
-        val elapsedMs = SystemClock.elapsedRealtime() - lastShown
-        return elapsedMs >= cooldownSec.coerceAtLeast(0) * 1000L
+    ): Boolean = interstitialCooldownRemainingMs(
+        lastShownWallMs = lastInterstitialShownWallMs,
+        lastShownElapsedMs = lastInterstitialShownElapsedMs,
+        nowWallMs = System.currentTimeMillis(),
+        nowElapsedMs = SystemClock.elapsedRealtime(),
+        cooldownSec = cooldownSec,
+    ) == 0L
+
+    /** Restores the persisted cooldown once, so restarting the app cannot skip it. */
+    private fun loadPersistedInterstitialCooldown(context: Context) {
+        if (cooldownLoadedFromPrefs) return
+        cooldownLoadedFromPrefs = true
+        runCatching {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            lastInterstitialShownWallMs =
+                prefs.getLong(PREF_KEY_LAST_INTERSTITIAL_WALL_MS, 0L)
+            lastInterstitialShownElapsedMs =
+                prefs.getLong(PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS, 0L)
+        }
+    }
+
+    private fun persistInterstitialShown(context: Context) {
+        lastInterstitialShownWallMs = System.currentTimeMillis()
+        lastInterstitialShownElapsedMs = SystemClock.elapsedRealtime()
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(PREF_KEY_LAST_INTERSTITIAL_WALL_MS, lastInterstitialShownWallMs)
+                .putLong(PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS, lastInterstitialShownElapsedMs)
+                .apply()
+        }
     }
 
     fun preloadInterstitial(
@@ -125,9 +229,9 @@ object AdManager {
     ) {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
-        if (!RemoteAdsManager.configLoaded.value ||
-            (!cfg.enabled || !cfg.admobEnabled) || !cfg.showInterstitialAfterMatch || adUnitId.isBlank()
-        ) {
+        appContextRef = appContext
+        loadPersistedInterstitialCooldown(appContext)
+        if (!RemoteAdsManager.configLoaded.value || !cfg.isInterstitialEnabled) {
             return
         }
         if (!ConsentManager.canRequestAds(appContext)) {
@@ -186,14 +290,15 @@ object AdManager {
     ) {
         val cfg = RemoteAdsManager.config.value
         val ad = interstitialAd
+        if (activity != null) loadPersistedInterstitialCooldown(activity)
         if (activity == null || activity.isFinishing || activity.isDestroyed ||
             !RemoteAdsManager.configLoaded.value ||
-            (!cfg.enabled || !cfg.admobEnabled) || !cfg.showInterstitialAfterMatch ||
+            !cfg.isInterstitialEnabled ||
             !ConsentManager.canRequestAds(activity) ||
             !isInterstitialCooldownElapsed(cfg.interstitialCooldownSec) ||
             ad == null
         ) {
-            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.enabled && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
+            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.isInterstitialEnabled && ConsentManager.canRequestAds(activity)) {
                 preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
             }
             onContinue()
@@ -211,17 +316,20 @@ object AdManager {
 
         ad.fullScreenContentCallback = object : FullScreenContentCallback() {
             override fun onAdShowedFullScreenContent() {
-                lastInterstitialShownElapsedMs = SystemClock.elapsedRealtime()
+                _isFullscreenAdShowing.value = true
+                persistInterstitialShown(activity.applicationContext)
             }
 
             override fun onAdDismissedFullScreenContent() {
                 Log.d(TAG, "Interstitial dismissed")
+                _isFullscreenAdShowing.value = false
                 finishOnce()
                 preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
             }
 
             override fun onAdFailedToShowFullScreenContent(adError: AdError) {
                 Log.w(TAG, "Interstitial failed to show: code=${adError.code}, msg=${adError.message}")
+                _isFullscreenAdShowing.value = false
                 finishOnce()
                 preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
             }
@@ -245,9 +353,8 @@ object AdManager {
     ) {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
-        if (!RemoteAdsManager.configLoaded.value ||
-            (!cfg.enabled || !cfg.admobEnabled) || !cfg.rewardedThemeEnabled || adUnitId.isBlank()
-        ) {
+        appContextRef = appContext
+        if (!RemoteAdsManager.configLoaded.value || !cfg.isRewardedEnabled) {
             return
         }
         if (!ConsentManager.canRequestAds(appContext)) {
@@ -273,6 +380,8 @@ object AdManager {
                         override fun onAdLoaded(ad: RewardedAd) {
                             rewardedAd = ad
                             isLoadingRewarded = false
+                            rewardedLoadFailed = false
+                            rewardedRetryAttempt = 0
                             _isRewardedAdReady.value = true
                             Log.d(TAG, "Rewarded video ad preloaded for $adUnitId")
                         }
@@ -280,11 +389,13 @@ object AdManager {
                         override fun onAdFailedToLoad(loadAdError: LoadAdError) {
                             rewardedAd = null
                             isLoadingRewarded = false
+                            rewardedLoadFailed = true
                             _isRewardedAdReady.value = false
                             Log.w(
                                 TAG,
                                 "Rewarded ad failed to load: code=${loadAdError.code}, msg=${loadAdError.message}",
                             )
+                            scheduleRewardedRetry()
                         }
                     },
                 )
@@ -298,6 +409,44 @@ object AdManager {
         }
     }
 
+    /** Bounded backoff retry after a rewarded load failure (30s → 60s → 120s). */
+    private fun scheduleRewardedRetry() {
+        val context = appContextRef ?: return
+        val delayMs = when (rewardedRetryAttempt) {
+            0 -> 30_000L
+            1 -> 60_000L
+            else -> 120_000L
+        }
+        rewardedRetryAttempt = (rewardedRetryAttempt + 1).coerceAtMost(3)
+        mainHandler.postDelayed({
+            val cfg = RemoteAdsManager.config.value
+            if (RemoteAdsManager.configLoaded.value && cfg.isRewardedEnabled &&
+                ConsentManager.canRequestAds(context)
+            ) {
+                preloadRewardedAd(context, cfg.rewardedAdUnitId)
+            }
+        }, delayMs)
+    }
+
+    /**
+     * Why a rewarded ad cannot show right now, or null when one is ready.
+     * Lets the UI say "ads unavailable" / "consent needed" / "couldn't load,
+     * tap to retry" instead of promising a watch that can never happen.
+     */
+    fun rewardedUnavailableReason(context: Context?): RewardedUnavailableReason? {
+        val cfg = RemoteAdsManager.config.value
+        return when {
+            !RemoteAdsManager.configLoaded.value || !cfg.isAdMobEnabled ||
+                !cfg.rewardedThemeEnabled -> RewardedUnavailableReason.ADS_DISABLED
+            cfg.rewardedAdUnitId.isBlank() -> RewardedUnavailableReason.BLANK_UNIT_ID
+            context != null && !ConsentManager.canRequestAds(context) ->
+                RewardedUnavailableReason.CONSENT_DENIED
+            rewardedAd != null -> null
+            rewardedLoadFailed -> RewardedUnavailableReason.LOAD_FAILED
+            else -> RewardedUnavailableReason.NOT_LOADED_YET
+        }
+    }
+
     /**
      * Displays the preloaded Rewarded Video Ad to unlock a premium Table Theme / background song for 1 hour
      * or trigger the 1-time Offline single-player "Undo".
@@ -305,38 +454,57 @@ object AdManager {
     fun showRewardedAd(
         activity: Activity?,
         onRewardEarned: () -> Unit,
-        onUnavailable: () -> Unit = {},
+        onUnavailable: (RewardedUnavailableReason) -> Unit = {},
+        onDismissedWithoutReward: () -> Unit = {},
     ) {
         val cfg = RemoteAdsManager.config.value
         val ad = rewardedAd
-        if (activity == null || activity.isFinishing || activity.isDestroyed ||
-            !RemoteAdsManager.configLoaded.value ||
-            (!cfg.enabled || !cfg.admobEnabled) || !cfg.rewardedThemeEnabled ||
-            !ConsentManager.canRequestAds(activity) || ad == null
-        ) {
-            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.enabled && cfg.admobEnabled && ConsentManager.canRequestAds(activity)) {
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            onUnavailable(RewardedUnavailableReason.NO_ACTIVITY)
+            return
+        }
+        val reason = rewardedUnavailableReason(activity)
+        if (reason != null || ad == null) {
+            // A tap after a load failure (or before the first load lands)
+            // kicks an immediate retry instead of only saying "loading".
+            if (cfg.isRewardedEnabled && ConsentManager.canRequestAds(activity)) {
+                rewardedRetryAttempt = 0
                 preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
             }
-            onUnavailable()
+            onUnavailable(reason ?: RewardedUnavailableReason.NOT_LOADED_YET)
             return
         }
 
         rewardedAd = null
         _isRewardedAdReady.value = false
         var rewardGranted = false
+        var settled = false
 
         ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+            override fun onAdShowedFullScreenContent() {
+                _isFullscreenAdShowing.value = true
+            }
+
             override fun onAdDismissedFullScreenContent() {
+                _isFullscreenAdShowing.value = false
                 preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
+                if (settled) return
+                settled = true
                 if (rewardGranted) {
                     onRewardEarned()
+                } else {
+                    // Closed early: say so instead of silent nothing.
+                    onDismissedWithoutReward()
                 }
             }
 
             override fun onAdFailedToShowFullScreenContent(adError: AdError) {
                 Log.w(TAG, "Rewarded ad failed to show: code=${adError.code}, msg=${adError.message}")
+                _isFullscreenAdShowing.value = false
                 preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
-                onUnavailable()
+                if (settled) return
+                settled = true
+                onUnavailable(RewardedUnavailableReason.SHOW_FAILED)
             }
         }
 
@@ -349,8 +517,12 @@ object AdManager {
             )
         }.onFailure { err ->
             Log.w(TAG, "Exception showing Rewarded ad: ${err.message}")
+            _isFullscreenAdShowing.value = false
             preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
-            onUnavailable()
+            if (!settled) {
+                settled = true
+                onUnavailable(RewardedUnavailableReason.SHOW_FAILED)
+            }
         }
     }
 }

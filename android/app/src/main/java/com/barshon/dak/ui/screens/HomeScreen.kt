@@ -1,11 +1,6 @@
 package com.barshon.dak.ui.screens
 
-import android.Manifest
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -19,6 +14,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +27,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -54,7 +52,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,7 +71,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.DailyChallengeState
 import com.barshon.dak.engine.SeatId
@@ -139,37 +135,18 @@ fun HomeScreen(
         activeTableTheme == TableTheme.MINIMAL_LIGHT ||
         activeTableTheme == TableTheme.NEON_NIGHT ||
         activeTableTheme == TableTheme.HERITAGE
-    var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { _ ->
-        hasRequestedNotificationPermission = true
-        DakMessagingService.subscribeToAllPlayersTopic(context)
-    }
-
+    // Notification permission is contextual (Settings opt-in), never
+    // auto-asked on Home (audit P1-28). Topic subscription is harmless
+    // without the permission; notifications simply do not display.
     LaunchedEffect(Unit) {
         DakMessagingService.subscribeToAllPlayersTopic(context)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasRequestedNotificationPermission) {
-            val isGranted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!isGranted) {
-                delay(650L)
-                runCatching {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }.onSuccess { hasRequestedNotificationPermission = true }
-            }
-        }
     }
 
     val profileInteraction = remember { MutableInteractionSource() }
     val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
     val showAdMobBanner = remoteConfigLoaded &&
-        remoteAd.admobEnabled &&
-        remoteAd.bannerEnabled &&
-        remoteAd.showBannerOnHome &&
-        remoteAd.bannerAdUnitId.isNotBlank()
+        remoteAd.isBannerEnabled &&
+        remoteAd.showBannerOnHome
     val showSponsorFallback = !showAdMobBanner && remoteAd.isDisplayable && remoteAd.showOnHome
     val showHomeAd = showAdMobBanner || showSponsorFallback
 
@@ -259,9 +236,12 @@ fun HomeScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
             val isCompactHeight = maxHeight < 340.dp
-            val availableRowWidth = (maxWidth - 36.dp).coerceAtLeast(360.dp)
-            val cardWidth = ((availableRowWidth - 28.dp) * 0.355f).coerceIn(124.dp, 186.dp)
-            val themeCardWidth = ((availableRowWidth - 28.dp) * 0.29f).coerceIn(114.dp, 162.dp)
+            // Small-window guard: the three cards always fit the actual
+            // width (2 x 35.5% + 29% + gaps = 100%) instead of forcing a
+            // 360dp row that overlaps/clips in split-screen.
+            val availableRowWidth = (maxWidth - 36.dp).coerceAtLeast(240.dp)
+            val cardWidth = ((availableRowWidth - 28.dp) * 0.355f).coerceAtMost(186.dp)
+            val themeCardWidth = ((availableRowWidth - 28.dp) * 0.29f).coerceAtMost(162.dp)
             val cardHeight = if (showHomeAd || isCompactHeight) {
                 (maxHeight * 0.255f).coerceIn(84.dp, 102.dp)
             } else {
@@ -297,6 +277,7 @@ fun HomeScreen(
                             indication = null,
                             onClick = onOpenProfile,
                         )
+                        .heightIn(min = 44.dp)
                         .padding(start = 4.dp, end = 14.dp, top = 3.dp, bottom = 3.dp),
                 ) {
                     AvatarPortrait(
@@ -318,7 +299,7 @@ fun HomeScreen(
                             modifier = Modifier.widthIn(max = 120.dp),
                         )
                         Text(
-                            text = "${strings.scorePrefix}: $savedScore",
+                            text = "${strings.scorePrefix}: ${strings.num(savedScore)}",
                             color = panelColors.muted,
                             style = DakTabularStyle,
                             fontSize = 10.sp,
@@ -336,7 +317,7 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .dakPressScale(targetInteraction, pressedScale = 0.96f)
-                        .height(36.dp)
+                        .height(44.dp)
                         .shadow(6.dp, RoundedCornerShape(50))
                         .clip(RoundedCornerShape(50))
                         .background(panelColors.fill)
@@ -355,7 +336,7 @@ fun HomeScreen(
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = "${strings.targetShortLabel}: ${matchTargetScore.coerceIn(15, 500)}",
+                        text = "${strings.targetShortLabel}: ${strings.num(matchTargetScore.coerceIn(15, 500))}",
                         color = panelColors.ink,
                         style = DakTabularStyle,
                         fontSize = 11.sp,
@@ -379,7 +360,7 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .dakPressScale(guideInteraction, pressedScale = 0.96f)
-                        .height(36.dp)
+                        .height(44.dp)
                         .shadow(6.dp, RoundedCornerShape(50))
                         .clip(RoundedCornerShape(50))
                         .background(panelColors.fill)
@@ -425,13 +406,23 @@ fun HomeScreen(
                 )
             }
 
-            // Center Content: Animated Welcome Back Banner + Vector 4-Suit Crest + Golden DAK Wordmark + Staggered Mode Cards
+            // Center Content: Animated Welcome Back Banner + Vector 4-Suit Crest + Golden DAK Wordmark + Staggered Mode Cards.
+            // Small-height / split-screen guard: the column scrolls between
+            // the top HUD row and the bottom ad instead of overlapping them;
+            // the inner min-height keeps it optically centred when it fits.
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(top = 58.dp, bottom = if (showHomeAd) 64.dp else 12.dp),
+            ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(bottom = if (showHomeAd) 56.dp else 0.dp),
+                    .fillMaxWidth()
+                    .heightIn(min = (maxHeight - 70.dp - (if (showHomeAd) 64.dp else 12.dp)).coerceAtLeast(0.dp)),
             ) {
                 if (playerName.isNotBlank()) {
                     Row(
@@ -644,6 +635,7 @@ fun HomeScreen(
                     onClick = onOpenDailyChallenge,
                 )
             }
+            }
 
             if (showAdMobBanner) {
                 AdMobBannerBar(
@@ -678,7 +670,7 @@ fun HudCircleButton(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .dakPressScale(interactionSource, pressedScale = 0.96f)
-            .size(36.dp)
+            .size(44.dp)
             .shadow(6.dp, CircleShape)
             .clip(CircleShape)
             .background(panelColors.fill)
@@ -764,7 +756,7 @@ private fun ModeSelectCard(
                 text = subtitle,
                 color = panelColors.muted,
                 fontFamily = FontFamily.SansSerif,
-                fontSize = 11.sp,
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -786,7 +778,7 @@ private fun TableThemeQuickCard(
     val compactCard = cardHeight < 112.dp
     val isVipActive = activeTheme.isPremium && activeVipMinutesLeft > 0
     val badgeLabel = when {
-        isVipActive -> "VIP • ${activeVipMinutesLeft}m"
+        isVipActive -> "VIP • ${strings.num(activeVipMinutesLeft)}m"
         else -> "VIP 🎬"
     }
 
@@ -836,7 +828,7 @@ private fun TableThemeQuickCard(
             Text(
                 text = badgeLabel,
                 color = if (isVipActive) Color(0xFF86EFAC) else DakColors.GoldBright,
-                fontSize = 8.5.sp,
+                fontSize = 9.5.sp,
                 fontWeight = FontWeight.Black,
                 maxLines = 1,
             )
@@ -913,7 +905,7 @@ private fun DailyChallengeHomeCard(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .dakPressScale(interactionSource, pressedScale = 0.98f)
-            .widthIn(min = 300.dp, max = maxWidthDp.coerceAtLeast(320.dp))
+            .widthIn(min = minOf(300.dp, maxWidthDp), max = maxWidthDp.coerceAtLeast(240.dp))
             .shadow(8.dp, RoundedCornerShape(14.dp))
             .clip(RoundedCornerShape(14.dp))
             .background(panelColors.fill)
@@ -931,6 +923,7 @@ private fun DailyChallengeHomeCard(
                 indication = null,
                 onClick = onClick,
             )
+            .heightIn(min = 48.dp)
             .padding(horizontal = 12.dp, vertical = 7.dp),
     ) {
         Box(
@@ -954,7 +947,7 @@ private fun DailyChallengeHomeCard(
             Icon(
                 imageVector = if (dailyChallenge.isCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.EmojiEvents,
                 contentDescription = strings.dailyChallengeLabel,
-                tint = if (dailyChallenge.isCompleted) Color(0xFF86EFAC) else DakColors.GoldBright,
+                tint = if (dailyChallenge.isCompleted) panelColors.positive else panelColors.accent,
                 modifier = Modifier.size(16.dp),
             )
         }
@@ -969,8 +962,8 @@ private fun DailyChallengeHomeCard(
             ) {
                 Text(
                     text = strings.dailyChallengeLabel,
-                    color = if (dailyChallenge.isCompleted) Color(0xFF86EFAC) else panelColors.accent,
-                    fontSize = 9.sp,
+                    color = if (dailyChallenge.isCompleted) panelColors.positive else panelColors.accent,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Black,
                     letterSpacing = 0.8.sp,
                     maxLines = 1,
@@ -984,8 +977,8 @@ private fun DailyChallengeHomeCard(
                     ) {
                         Text(
                             text = strings.dailyStreakLabel(dailyChallenge.completedStreak),
-                            color = Color(0xFFFDE68A),
-                            fontSize = 8.5.sp,
+                            color = panelColors.accent,
+                            fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                         )
@@ -994,8 +987,8 @@ private fun DailyChallengeHomeCard(
             }
             Text(
                 text = challengeTitle,
-                color = Color(0xFFFFF6DC),
-                fontSize = 11.5.sp,
+                color = panelColors.ink,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1013,16 +1006,16 @@ private fun DailyChallengeHomeCard(
                 ) {
                     Text(
                         text = "✓ ${strings.dailyCompletedBadge}",
-                        color = Color(0xFF86EFAC),
-                        fontSize = 9.5.sp,
+                        color = panelColors.positive,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Black,
                         maxLines = 1,
                     )
                 }
                 Text(
                     text = "🏅 $rewardTitle",
-                    color = DakColors.GoldSoft,
-                    fontSize = 9.sp,
+                    color = panelColors.muted,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
@@ -1034,8 +1027,8 @@ private fun DailyChallengeHomeCard(
                 modifier = Modifier.width(68.dp),
             ) {
                 Text(
-                    text = "${dailyChallenge.clampedProgress}/${dailyChallenge.target}",
-                    color = DakColors.GoldBright,
+                    text = "${strings.num(dailyChallenge.clampedProgress)}/${strings.num(dailyChallenge.target)}",
+                    color = panelColors.accent,
                     style = DakTabularStyle,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Black,

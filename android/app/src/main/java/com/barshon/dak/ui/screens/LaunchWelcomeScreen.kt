@@ -87,7 +87,8 @@ import kotlinx.coroutines.withContext
 import java.util.Calendar
 
 private const val WELCOME_MAX_USERNAME_LENGTH = 32
-private val WELCOME_ENGLISH_USERNAME_REGEX = Regex("^[A-Za-z0-9 _-]*$")
+// Any-script letters (incl. Bengali) + combining marks + digits; see DakModals.
+private val WELCOME_USERNAME_REGEX = Regex("^[\\p{L}\\p{M}\\p{N} _\\-\\u200C\\u200D]*$")
 
 @Composable
 fun LaunchWelcomeScreen(
@@ -110,7 +111,7 @@ fun LaunchWelcomeScreen(
 
     // First-time setup state
     var nameDraft by remember { mutableStateOf("") }
-    var rejectedNonEnglish by remember { mutableStateOf(false) }
+    var rejectedInvalidChars by remember { mutableStateOf(false) }
     var avatarDraft by remember(avatarIndex) { mutableIntStateOf(avatarIndex) }
     var pickedBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isProcessingPhoto by remember { mutableStateOf(false) }
@@ -211,7 +212,7 @@ fun LaunchWelcomeScreen(
     val isFirstTimeValid = trimmedName.isNotEmpty() &&
         !trimmedName.equals("You", ignoreCase = true) &&
         nameDraft.length <= WELCOME_MAX_USERNAME_LENGTH &&
-        WELCOME_ENGLISH_USERNAME_REGEX.matches(nameDraft)
+        WELCOME_USERNAME_REGEX.matches(nameDraft)
 
     val ctaInteraction = remember { MutableInteractionSource() }
     val avatarInteraction = remember { MutableInteractionSource() }
@@ -533,7 +534,7 @@ fun LaunchWelcomeScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.PhotoCamera,
-                                        contentDescription = "Pick Photo",
+                                        contentDescription = strings.uploadPhoto,
                                         tint = Color(0xFF261403),
                                         modifier = Modifier.size(11.dp),
                                     )
@@ -548,24 +549,24 @@ fun LaunchWelcomeScreen(
                                     value = nameDraft,
                                     onValueChange = { incoming ->
                                         if (incoming.length <= WELCOME_MAX_USERNAME_LENGTH &&
-                                            WELCOME_ENGLISH_USERNAME_REGEX.matches(incoming)
+                                            WELCOME_USERNAME_REGEX.matches(incoming)
                                         ) {
                                             nameDraft = incoming
-                                            rejectedNonEnglish = false
-                                        } else if (!WELCOME_ENGLISH_USERNAME_REGEX.matches(incoming)) {
-                                            rejectedNonEnglish = true
+                                            rejectedInvalidChars = false
+                                        } else if (!WELCOME_USERNAME_REGEX.matches(incoming)) {
+                                            rejectedInvalidChars = true
                                         }
                                     },
                                     singleLine = true,
                                     shape = RoundedCornerShape(50),
                                     placeholder = {
                                         Text(
-                                            text = "Your table nickname",
+                                            text = strings.nicknameLabel,
                                             color = Color.White.copy(alpha = 0.45f),
                                             fontSize = 12.sp,
                                         )
                                     },
-                                    isError = rejectedNonEnglish,
+                                    isError = rejectedInvalidChars,
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = DakColors.GoldBright,
                                         unfocusedBorderColor = Color.White.copy(alpha = 0.28f),
@@ -583,18 +584,18 @@ fun LaunchWelcomeScreen(
                                 ) {
                                     Text(
                                         text = when {
-                                            rejectedNonEnglish -> "English letters, numbers, spaces, _ or - only"
+                                            rejectedInvalidChars -> strings.nameCharsHint
                                             trimmedName.equals("You", ignoreCase = true) -> "\"You\" is reserved — pick another name"
                                             isProcessingPhoto -> "Preparing photo preview..."
                                             else -> "Tap avatar to add a photo (optional)"
                                         },
-                                        color = if (rejectedNonEnglish) Color(0xFFFCA5A5) else Color(0xFF9ED0B6),
+                                        color = if (rejectedInvalidChars) Color(0xFFFCA5A5) else Color(0xFF9ED0B6),
                                         fontSize = 9.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = "${nameDraft.length}/$WELCOME_MAX_USERNAME_LENGTH",
+                                        text = "${strings.num(nameDraft.length)}/${strings.num(WELCOME_MAX_USERNAME_LENGTH)}",
                                         color = Color(0xFF9ED0B6),
                                         style = DakTabularStyle,
                                         fontSize = 9.5.sp,
@@ -610,7 +611,7 @@ fun LaunchWelcomeScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "Badge:",
+                                text = strings.badgeLabel,
                                 color = Color(0xFF9ED0B6),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -660,7 +661,7 @@ fun LaunchWelcomeScreen(
                                 .dakPressScale(ctaInteraction, enabled = isFirstTimeValid && !isSweepingOut, pressedScale = 0.96f),
                         ) {
                             Text(
-                                text = "Take Your Seat",
+                                text = strings.takeYourSeat,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Black,
                             )

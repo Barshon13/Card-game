@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Backup decision (audit platform P1-27): allowBackup stays TRUE so
+  non-sensitive state may restore, but identity/session/avatar material
+  NEVER leaves the device via cloud backup or device transfer:
+  - DataStore (dak_prefs) holds player_id + active online session keys in
+    one file, so the whole file is excluded (stats/profile in the same
+    file therefore do not restore either — accepted tradeoff; a restored
+    player_id/session would weaken seat reclaim on another device).
+  - dak_online_session_prefs holds the online session + Bluetooth
+    reclaim token; dak_prefs_backup mirrors player_id.
+  - custom_avatar.jpg is the player's photo.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="datastore/dak_prefs.preferences_pb" />
+        <exclude domain="file" path="custom_avatar.jpg" />
+        <exclude domain="file" path="custom_avatar.jpg.tmp" />
+        <exclude domain="file" path="dak_crash_report.txt" />
+        <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
+        <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="datastore/dak_prefs.preferences_pb" />
+        <exclude domain="file" path="custom_avatar.jpg" />
+        <exclude domain="file" path="custom_avatar.jpg.tmp" />
+        <exclude domain="file" path="dak_crash_report.txt" />
+        <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
+        <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
+    </device-transfer>
+</data-extraction-rules>

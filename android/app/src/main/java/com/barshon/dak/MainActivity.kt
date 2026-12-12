@@ -21,6 +21,9 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -37,11 +40,11 @@ import androidx.compose.ui.unit.Density
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.barshon.dak.engine.BidActionType
 import com.barshon.dak.engine.Card
 import com.barshon.dak.engine.DakGameViewModel
@@ -134,10 +137,16 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val baseDensity = LocalDensity.current
+            // Font-scale clamp relaxed (was 0.85-1.10, which silently
+            // defeated the system large-text setting): up to 1.30 now.
+            // Layout reasoning: hand cards are Canvas/dp-sized (unaffected),
+            // HUD pills ellipsize, modals scroll, Home scrolls — so 1.30
+            // grows text without breaking the landscape table; beyond that
+            // the fixed 48dp HUD row and bid panel would clip.
             val clampedDensity = remember(baseDensity.density, baseDensity.fontScale) {
                 Density(
                     density = baseDensity.density,
-                    fontScale = baseDensity.fontScale.coerceIn(0.85f, 1.10f),
+                    fontScale = baseDensity.fontScale.coerceIn(0.85f, 1.30f),
                 )
             }
             CompositionLocalProvider(LocalDensity provides clampedDensity) {
@@ -150,20 +159,11 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // UMP may show a form from an async callback. Starting it before
-        // setContent/resume can crash on some OEM ROMs when the SDK touches
-        // the activity decor view (getChildAt NPE), outside our runCatching.
-        // Wait for the first resume, exactly once for this activity instance;
-        // cached consent still initializes ads immediately at that point.
-        lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onResume(owner: LifecycleOwner) {
-                owner.lifecycle.removeObserver(this)
-                if (!isFinishing && !isDestroyed) {
-                    runCatching { ConsentManager.gatherConsent(this@MainActivity) }
-                        .onFailure { Log.w("DakMain", "gatherConsent failed: ${it.message}") }
-                }
-            }
-        })
+        // UMP consent is gathered from DakGameRoot only once a loaded
+        // remote config actually enables an AdMob placement — no consent
+        // form for ads that are disabled. That also keeps the form after
+        // setContent/resume (starting UMP earlier can crash on some OEM
+        // ROMs when the SDK touches the activity decor view).
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
@@ -229,6 +229,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Refetch remote config on foreground (process start fetches via
+        // DakGameRoot); fetchConfig's reuse window keeps this cheap, and a
+        // long-lived process can no longer sit on a stale ads/force-update
+        // config forever.
+        lifecycleScope.launch {
+            runCatching { UpdateManager.fetchUpdateConfig(this@MainActivity) }
+                .onFailure { Log.w("DakMain", "foreground config refetch failed: ${it.message}") }
+        }
         runCatching { UpdateManager.onActivityResumed(this) }
             .onFailure { Log.w("DakMain", "onActivityResumed failed: ${it.message}") }
         if (::gameViewModel.isInitialized) {
@@ -313,8 +321,12 @@ fun DakGameRoot(
     // Rewarded unlocks are only offered when a loaded config explicitly
     // enables AdMob + rewarded; otherwise the UI shows them as unavailable
     // instead of promising a "Watch Ad" that can never load (P0-5).
+    // Includes the master `enabled` switch, a non-blank unit ID, and UMP
+    // consent: blank ID / consent denied / ads off all read as honestly
+    // locked/unavailable in the unlock UI, never as a loadable "Watch Ad".
     val rewardedAdsEnabled = remoteConfigLoaded &&
-        remoteAd.admobEnabled && remoteAd.rewardedThemeEnabled
+        remoteAd.isRewardedEnabled && canRequestAds
+    val adConsentEnabled = remoteConfigLoaded && remoteAd.anyAdMobPlacementEnabled
 
     // Remote config fetch must never crash or black-screen first launch: the
     // fetch itself is guarded internally, and this outer guard is belt & braces.
@@ -323,9 +335,22 @@ fun DakGameRoot(
             .onFailure { Log.w("DakMain", "fetchUpdateConfig failed: ${it.message}") }
     }
 
+    // Consent form only when ads are actually enabled; gatherConsent
+    // itself re-checks and latches after one real gather.
+    LaunchedEffect(adConsentEnabled) {
+        if (adConsentEnabled) {
+            val hostActivity = context as? Activity
+            if (hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
+                runCatching { ConsentManager.gatherConsent(hostActivity) }
+                    .onFailure { Log.w("DakMain", "gatherConsent failed: ${it.message}") }
+            }
+        }
+    }
+
     LaunchedEffect(
         canRequestAds,
         remoteConfigLoaded,
+        remoteAd.enabled,
         remoteAd.admobEnabled,
         remoteAd.showInterstitialAfterMatch,
         remoteAd.interstitialAdUnitId,
@@ -333,12 +358,12 @@ fun DakGameRoot(
         remoteAd.rewardedAdUnitId,
     ) {
         runCatching {
-            if (canRequestAds && remoteConfigLoaded && remoteAd.admobEnabled) {
+            if (canRequestAds && remoteConfigLoaded && remoteAd.anyAdMobPlacementEnabled) {
                 AdManager.initializeIfAllowed(context)
-                if (remoteAd.showInterstitialAfterMatch) {
+                if (remoteAd.isInterstitialEnabled) {
                     AdManager.preloadInterstitial(context, remoteAd.interstitialAdUnitId)
                 }
-                if (remoteAd.rewardedThemeEnabled) {
+                if (remoteAd.isRewardedEnabled) {
                     AdManager.preloadRewardedAd(context, remoteAd.rewardedAdUnitId)
                 }
             }
@@ -372,6 +397,10 @@ fun DakGameRoot(
         if (state.phase == GamePhase.TITLE && state.isPrefsLoaded && !showLaunchWelcome) {
             delay(3000)
             updatePromptReady = true
+        } else {
+            // Phase-gate: leaving Home (match start) disarms the prompt so
+            // it can never pop over an active match; it re-arms on return.
+            updatePromptReady = false
         }
     }
 
@@ -409,7 +438,8 @@ fun DakGameRoot(
     LaunchedEffect(state.privateRoom.errorMessage) {
         val err = state.privateRoom.errorMessage
         if (!err.isNullOrBlank()) {
-            runCatching { Toast.makeText(context, err, Toast.LENGTH_LONG).show() }
+            val localized = dakStringsFor(state.appLanguage).localizeErrorMessage(err)
+            runCatching { Toast.makeText(context, localized, Toast.LENGTH_LONG).show() }
         }
     }
 
@@ -573,6 +603,7 @@ fun DakGameRoot(
                     timedSongUnlocks = state.timedSongUnlocks,
                     songAdViews = state.songAdViews,
                     rewardedThemeEnabled = rewardedAdsEnabled,
+                    adConsentEnabled = adConsentEnabled,
                     onSelectLanguage = { lang -> viewModel.updateAppLanguage(lang) },
                     onMusicSettingsChange = { enabled, vol -> viewModel.updateMusicSettings(enabled, vol) },
                     onSelectAudioTheme = { theme -> viewModel.updateAudioTheme(theme) },
@@ -705,6 +736,57 @@ fun DakGameRoot(
                     onOk = { viewModel.clearDismissedMatchReason() },
                 )
             }
+
+            // Bluetooth host approval (audit P1-7): shown in lobby AND
+            // mid-match (rejoin), so a guest is never auto-accepted.
+            if (state.privateRoom.pendingNearbyApprovalEndpointId != null) {
+                val digits = state.privateRoom.pendingNearbyApprovalDigits
+                AlertDialog(
+                    onDismissRequest = { viewModel.respondNearbyApproval(false) },
+                    title = { Text("Allow ${state.privateRoom.pendingNearbyApprovalName} to join?") },
+                    text = {
+                        Text(
+                            if (digits.isNotBlank()) {
+                                "Code $digits must match the code on their phone. Approve only if it matches."
+                            } else {
+                                "Approve only if this is the friend next to you trying to join."
+                            }
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { viewModel.respondNearbyApproval(true) }) {
+                            Text("Approve")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.respondNearbyApproval(false) }) {
+                            Text("Reject")
+                        }
+                    },
+                )
+            }
+
+            // Bluetooth guest lost the host mid-match (P1-8): seat is held
+            // for 2 minutes; rejoin instead of ending the match.
+            if (state.privateRoom.nearbyReconnectAvailable && !state.privateRoom.isConnected) {
+                AlertDialog(
+                    onDismissRequest = {},
+                    title = { Text("Disconnected from host") },
+                    text = {
+                        Text("Your seat is held for 2 minutes. Stay close to the host phone and tap Reconnect to return to the same seat.")
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { viewModel.reconnectNearbyHost() }) {
+                            Text("Reconnect")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.returnToHome() }) {
+                            Text("Leave match")
+                        }
+                    },
+                )
+            }
         }
 
         if (profileOpen) {
@@ -747,6 +829,10 @@ fun DakGameRoot(
                     viewModel.startNextRound()
                 },
                 onDismiss = { scoreboardOpen = false },
+                onLeaveMatch = {
+                    scoreboardOpen = false
+                    viewModel.onTableBackPressed()
+                },
             )
         }
 
@@ -755,7 +841,7 @@ fun DakGameRoot(
             val isHost = !isMultiplayer || state.privateRoom.isHost
             val winnerTeam = state.matchWinnerTeam ?: TeamId.X
             val localDidWin = winnerTeam == state.localSeat.team
-            val winningTeamName = state.teamNames[winnerTeam] ?: if (winnerTeam == TeamId.X) "Team X" else "Team Y"
+            val winningTeamName = state.teamNames[winnerTeam] ?: if (winnerTeam == TeamId.X) activeStrings.teamXName else activeStrings.teamYName
             val hostActivity = context as? Activity
             MatchResultModal(
                 localDidWin = localDidWin,
@@ -785,16 +871,18 @@ fun DakGameRoot(
         val versionMismatchMsg = state.versionMismatchPrompt
         val showForceUpdate = updateConfig.isForceUpdateRequired
         val showSoftUpdate = updateConfig.isSoftUpdateAvailable && !softUpdateDismissed
-        if (updatePromptReady &&
+        // Never over an active match: Home (TITLE) only, even for force
+        // updates — the prompt waits until the player is back on Home.
+        if (updatePromptReady && state.phase == GamePhase.TITLE &&
             (showForceUpdate || (!updatePromptSnoozed && (showSoftUpdate || !versionMismatchMsg.isNullOrBlank())))
         ) {
             val hostActivity = context as? Activity
             val isVersionMismatchOnly = !showForceUpdate && !showSoftUpdate && !versionMismatchMsg.isNullOrBlank()
             AppUpdateModal(
-                title = if (isVersionMismatchOnly) "Update App" else updateConfig.updateTitle,
+                title = if (isVersionMismatchOnly) activeStrings.updateAppLabel else updateConfig.updateTitle,
                 message = if (isVersionMismatchOnly) versionMismatchMsg.orEmpty() else updateConfig.updateMessage,
                 isForceUpdate = showForceUpdate,
-                primaryButtonText = "Update App",
+                primaryButtonText = activeStrings.updateAppLabel,
                 onUpdateNow = {
                     if (isVersionMismatchOnly) {
                         viewModel.clearVersionMismatchPrompt()

@@ -46,6 +46,19 @@ object ConsentManager {
         return required
     }
 
+    /** True once a consent gather ran while ads were actually enabled. */
+    @Volatile
+    private var gatherAttemptedForEnabledAds: Boolean = false
+
+    /**
+     * True only when a loaded config enables at least one AdMob placement.
+     * No UMP form (consent or privacy options) may show while ads are
+     * disabled — there is nothing to consent to.
+     */
+    fun adsActuallyEnabled(): Boolean =
+        RemoteAdsManager.configLoaded.value &&
+            RemoteAdsManager.config.value.anyAdMobPlacementEnabled
+
     private fun refreshStates(context: Context) {
         val appContext = context.applicationContext
         val canRequest = canRequestAds(appContext)
@@ -54,7 +67,7 @@ object ConsentManager {
         // remote config (cache or fetch) has resolved and enabled ads.
         if (canRequest &&
             RemoteAdsManager.configLoaded.value &&
-            RemoteAdsManager.config.value.admobEnabled
+            RemoteAdsManager.config.value.anyAdMobPlacementEnabled
         ) {
             AdManager.initializeIfAllowed(appContext)
         }
@@ -70,6 +83,20 @@ object ConsentManager {
         onConsentGathered: (canRequestAds: Boolean) -> Unit = {},
     ) {
         val appContext = activity.applicationContext
+        // Ads disabled (or config not resolved yet): never show a consent
+        // form for ads that will not load. Callers re-invoke this when the
+        // config resolves with ads enabled; the flag below only latches
+        // after a gather that actually ran for enabled ads.
+        if (!adsActuallyEnabled() || activity.isFinishing || activity.isDestroyed) {
+            onConsentGathered(_canRequestAdsState.value)
+            return
+        }
+        if (gatherAttemptedForEnabledAds) {
+            refreshStates(appContext)
+            onConsentGathered(_canRequestAdsState.value)
+            return
+        }
+        gatherAttemptedForEnabledAds = true
         refreshStates(appContext)
 
         runCatching {
@@ -123,6 +150,10 @@ object ConsentManager {
         activity: Activity,
         onDismissed: () -> Unit = {},
     ) {
+        if (!adsActuallyEnabled() || activity.isFinishing || activity.isDestroyed) {
+            onDismissed()
+            return
+        }
         runCatching {
             UserMessagingPlatform.showPrivacyOptionsForm(activity) { formError ->
                 if (formError != null) {

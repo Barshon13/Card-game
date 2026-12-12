@@ -1,0 +1,103 @@
+package com.barshon.dak.network
+
+import java.net.URI
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+/**
+ * Pure (JVM-testable) Bluetooth/Nearby hardening rules (audit P1-7/P1-8):
+ * packet role-gate, seat-reclaim tokens and the FCM click-URL allowlist.
+ * No Android types here so unit tests can cover every branch.
+ */
+object BluetoothProtocol {
+
+    /** Packets only the host may send; a guest sending one is forged. */
+    val HOST_ONLY_TYPES = setOf(
+        "LOBBY_SYNC", "PUBLIC_STATE", "PRIVATE_HAND", "ACTION_REJECTED",
+        "VERSION_MISMATCH", "MATCH_DISMISSED", "SEAT_TOKEN", "JOIN_REJECTED",
+    )
+
+    /** Packets only a guest may send to the host. */
+    val GUEST_ONLY_TYPES = setOf(
+        "JOIN_HELLO", "JOIN", "BID", "PASS", "HIDE_TRUMP", "PLAY_CARD",
+        "SHOW_TRUMP", "REMATCH_VOTE", "MOVE_SEAT", "SWAP_RESPONSE",
+    )
+
+    /** Either side may send these (host forwards guest quick-chat/swap). */
+    val SHARED_TYPES = setOf("QUICK_CHAT", "SWAP_REQUEST")
+
+    /**
+     * Role-gate one inbound Bluetooth packet. [isHost] is OUR role.
+     * Authority-move packets carry a compact `t` field instead of `type`
+     * and are host-only. Unknown types are dropped (fail closed).
+     */
+    fun isPacketAllowedForRole(isHost: Boolean, type: String, authorityMoveType: String = ""): Boolean {
+        if (authorityMoveType.isNotBlank()) return !isHost
+        return when (type) {
+            in HOST_ONLY_TYPES -> !isHost
+            in GUEST_ONLY_TYPES -> isHost
+            in SHARED_TYPES -> true
+            else -> false
+        }
+    }
+
+    private val secureRandom = SecureRandom()
+
+    /** 128-bit reclaim token, hex. Issued unicast to one guest seat only. */
+    fun generateReclaimToken(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    /** Host stores only this hash, never the token itself. */
+    fun reclaimTokenHash(token: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(token.trim().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    fun reclaimTokenMatches(presentedToken: String?, storedHash: String?): Boolean {
+        if (presentedToken.isNullOrBlank() || storedHash.isNullOrBlank()) return false
+        val presentedHash = reclaimTokenHash(presentedToken)
+        return MessageDigest.isEqual(
+            presentedHash.toByteArray(Charsets.UTF_8),
+            storedHash.toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    /**
+     * FCM / remote click URLs may only open Dak's own destinations:
+     * `dak://join|room` deep links, the Play Store listing, the privacy
+     * page and barshon.me. Anything else (incl. plain http and lookalike
+     * hosts) is rejected and the caller falls back to the Play Store.
+     */
+    fun isAllowedClickUrl(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.length > 512) return false
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase()
+        return when (scheme) {
+            "dak" -> host == "join" || host == "room"
+            "market" -> host == "details" &&
+                uri.rawQuery.orEmpty().split('&').any { it == "id=com.barshon.dak" }
+            "https" -> when (host) {
+                "play.google.com" -> uri.path.orEmpty().startsWith("/store/apps/details")
+                "sites.google.com" -> uri.path.orEmpty().startsWith("/view/dak-2v2cardgame")
+                "barshon.me", "www.barshon.me" -> true
+                else -> false
+            }
+            else -> false
+        }
+    }
+
+    /**
+     * Leaderboard points normalized to the default 50-point target so a
+     * 500-point match cannot inflate the board tenfold vs a 50-point one.
+     */
+    fun normalizedLeaderboardPoints(pointsEarned: Int, matchTargetScore: Int): Int {
+        val safePoints = pointsEarned.coerceAtLeast(0)
+        val target = matchTargetScore.coerceIn(15, 500)
+        return ((safePoints.toLong() * 50L) / target).toInt().coerceAtLeast(0)
+    }
+}

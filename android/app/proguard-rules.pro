@@ -49,22 +49,19 @@
 -keepclassmembers class com.google.firebase.** { *; }
 -dontwarn com.google.firebase.**
 
-# Keep Google Play Services Nearby Connections, Ads, UMP, Unity Mediation, Play Core In-App Updates & GMS Base
+# Keep Google Play Services Nearby Connections, Ads, UMP, Play Core In-App Updates & GMS Base
+# NOTE (v28): broad com.barshon.dak.** keep intentionally NOT narrowed yet —
+# Firebase RTDB reflection + no local device/R8 test makes narrowing unsafe
+# to ship blind. Narrow only with a release-build device test (audit P1-29).
 -keep class com.google.android.gms.nearby.** { *; }
 -keepclassmembers class com.google.android.gms.nearby.** { *; }
 -keep class com.google.android.gms.ads.** { *; }
 -keepclassmembers class com.google.android.gms.ads.** { *; }
 -keep class com.google.android.ump.** { *; }
 -keepclassmembers class com.google.android.ump.** { *; }
--keep class com.google.ads.mediation.** { *; }
--keepclassmembers class com.google.ads.mediation.** { *; }
--keep class com.unity3d.** { *; }
--keepclassmembers class com.unity3d.** { *; }
 -keep class com.google.android.gms.common.** { *; }
 -keep class com.google.android.play.core.** { *; }
 -keepclassmembers class com.google.android.play.core.** { *; }
 -dontwarn com.google.android.gms.**
 -dontwarn com.google.android.ump.**
--dontwarn com.google.ads.mediation.**
--dontwarn com.unity3d.**
 -dontwarn com.google.android.play.core.**

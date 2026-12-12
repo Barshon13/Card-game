@@ -14,7 +14,6 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.barshon.dak.engine.AiLearningProfile
 import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.AudioTheme
 import com.barshon.dak.engine.BackgroundSong
@@ -23,12 +22,17 @@ import com.barshon.dak.engine.DailyChallengeType
 import com.barshon.dak.engine.LeaderboardEntry
 import com.barshon.dak.engine.SavedOnlineSession
 import com.barshon.dak.engine.SeatId
-import com.barshon.dak.engine.TIMED_UNLOCK_DURATION_MS
+import com.barshon.dak.engine.extendedUnlockExpiry
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.engine.recordTimedUnlockAdView
+import com.barshon.dak.network.BluetoothProtocol
 import com.barshon.dak.network.OnlineProtocol
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
@@ -89,7 +93,6 @@ data class DakUserPrefs(
     val themeAdViews: Map<TableTheme, List<Long>> = emptyMap(),
     /** Rewarded Ad view timestamps per song, for the 2-ads-per-hour limit. */
     val songAdViews: Map<BackgroundSong, List<Long>> = emptyMap(),
-    val aiLearningProfile: AiLearningProfile = AiLearningProfile(),
 ) {
     val winRate: Int
         get() = if (matchesPlayed <= 0) 0 else kotlin.math.round((matchesWon * 100f) / matchesPlayed).toInt().coerceIn(0, 100)
@@ -101,6 +104,27 @@ class DakPreferencesRepository(private val context: Context) {
         context.getSharedPreferences("dak_online_session_prefs", Context.MODE_PRIVATE)
     }
 
+    /**
+     * Mirror of the identity/stats/unlock fields in plain
+     * SharedPreferences. If the DataStore file is ever corrupted, its
+     * ReplaceFileCorruptionHandler heals to empty preferences — without
+     * this mirror that would silently wipe stats, profile, unlocks and
+     * the player ID. The mirror is refreshed on every prefs emission and
+     * restored (and re-written into DataStore) when a wiped store is
+     * detected. An intentional stats reset keeps name/player ID, so it
+     * never triggers a restore.
+     */
+    private val backupPrefs: SharedPreferences by lazy {
+        context.getSharedPreferences("dak_prefs_backup", Context.MODE_PRIVATE)
+    }
+    private val backupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var backupRestoreAttempted: Boolean = false
+    @Volatile private var lastBackupJson: String? = null
+
+    /** Type-safe read: a stale value stored with the wrong type reads as absent, not a crash/reset. */
+    private inline fun <reified T> Preferences.safe(key: Preferences.Key<T>): T? =
+        asMap()[key] as? T
+
     private object SyncKeys {
         const val ACTIVE_ROOM_CODE = "activeRoomCode"
         const val MY_PLAYER_ID = "myPlayerId"
@@ -108,6 +132,8 @@ class DakPreferencesRepository(private val context: Context) {
         const val MY_TEAM_ID = "myTeamId"
         const val IS_HOST = "isHost"
         const val HOST_DECK_JSON = "hostDeckJson"
+        const val BT_RECLAIM_TOKEN = "btReclaimToken"
+        const val BT_HOST_NAME = "btHostName"
     }
 
     private object Keys {
@@ -153,7 +179,6 @@ class DakPreferencesRepository(private val context: Context) {
         val SELECTED_BACKGROUND_SONG = stringPreferencesKey("selected_background_song")
         val TIMED_SONG_UNLOCKS_JSON = stringPreferencesKey("timed_song_unlocks_json")
         val SONG_AD_VIEWS_JSON = stringPreferencesKey("song_ad_views_json")
-        val AI_LEARNING_PROFILE_JSON = stringPreferencesKey("ai_learning_profile_json")
     }
 
     val prefsFlow: Flow<DakUserPrefs> = context.dakDataStore.data
@@ -165,20 +190,27 @@ class DakPreferencesRepository(private val context: Context) {
             Log.w("DakPrefs", "prefs read failed, using defaults: ${e.message}")
             emit(emptyPreferences())
         }
-        .map { p -> safeMapPrefs(p) }
+        .map { p -> healWipedPrefs(safeMapPrefs(p)) }
 
     /**
      * Every prefs write goes through here: a corrupt/full/failing DataStore
      * must never crash the caller (autosave runs on every backgrounding).
      * The write is simply dropped; reads fall back to defaults/no-save.
      */
-    private suspend fun safeEdit(block: (MutablePreferences) -> Unit) {
-        try {
+    /**
+     * Returns false when the write failed (corrupt/full store) so callers
+     * that care — offline autosave above all — can surface it instead of
+     * silently believing the match was saved.
+     */
+    private suspend fun safeEdit(block: (MutablePreferences) -> Unit): Boolean {
+        return try {
             context.dakDataStore.edit { prefs -> block(prefs) }
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w("DakPrefs", "prefs write failed, dropped: ${e.message}")
+            Log.w("DakPrefs", "prefs write failed: ${e.message}")
+            false
         }
     }
 
@@ -189,13 +221,13 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     private fun mapPrefs(p: Preferences): DakUserPrefs {
-        val rawName = p[Keys.PLAYER_NAME]?.trim().orEmpty()
+        val rawName = p.safe(Keys.PLAYER_NAME)?.trim().orEmpty()
         val sanitized = if (rawName == "You") "" else rawName.take(32)
         val syncSession = getActiveOnlineSessionSync()
-        val activeCode = p[Keys.ACTIVE_ROOM_CODE].orEmpty().trim()
-        val activePlayerId = p[Keys.ACTIVE_PLAYER_ID].orEmpty().trim()
-        val activeSeat = p[Keys.ACTIVE_SEAT]?.let { runCatching { SeatId.valueOf(it) }.getOrNull() } ?: SeatId.SOUTH
-        val activeIsHost = p[Keys.ACTIVE_IS_HOST] ?: false
+        val activeCode = p.safe(Keys.ACTIVE_ROOM_CODE).orEmpty().trim()
+        val activePlayerId = p.safe(Keys.ACTIVE_PLAYER_ID).orEmpty().trim()
+        val activeSeat = p.safe(Keys.ACTIVE_SEAT)?.let { runCatching { SeatId.valueOf(it) }.getOrNull() } ?: SeatId.SOUTH
+        val activeIsHost = p.safe(Keys.ACTIVE_IS_HOST) ?: false
         val session = syncSession ?: if (OnlineProtocol.isValidRoomCode(activeCode) && activePlayerId.isNotBlank()) {
             SavedOnlineSession(
                 roomCode = activeCode,
@@ -207,42 +239,38 @@ class DakPreferencesRepository(private val context: Context) {
         } else {
             null
         }
-        val savedOffline = p[Keys.SAVED_OFFLINE_MATCH_JSON].orEmpty()
+        val savedOffline = p.safe(Keys.SAVED_OFFLINE_MATCH_JSON).orEmpty()
 
-        // v21: Liquid Glass is the new default look. Until the one-time
-        // migration flag is written, an absent/EMERALD stored theme (the old
-        // default) reads as LIQUID_GLASS; a deliberately picked theme —
-        // premium or EMERALD after migration — is always kept.
-        val storedTheme = p[Keys.SELECTED_TABLE_THEME]
+        // v21: Liquid Glass is the new default look. Only a TRUE default
+        // migrates: an absent stored theme reads as LIQUID_GLASS. A stored
+        // EMERALD is an explicit Classic Emerald pick (the old default was
+        // never written to prefs) and is always kept — it must not be
+        // silently migrated away.
+        val storedTheme = p.safe(Keys.SELECTED_TABLE_THEME)
             ?.let { runCatching { TableTheme.valueOf(it) }.getOrNull() }
-        val savedTheme = when {
-            storedTheme == null -> TableTheme.LIQUID_GLASS
-            storedTheme == TableTheme.EMERALD && p[Keys.V21_THEME_MIGRATED] != true ->
-                TableTheme.LIQUID_GLASS
-            else -> storedTheme
-        }
-        val savedAudioTheme = p[Keys.AUDIO_THEME]
+        val savedTheme = storedTheme ?: TableTheme.LIQUID_GLASS
+        val savedAudioTheme = p.safe(Keys.AUDIO_THEME)
             ?.let { runCatching { AudioTheme.valueOf(it) }.getOrNull() }
             ?: AudioTheme.CLASSIC_CASINO
-        val savedLanguage = p[Keys.APP_LANGUAGE]
+        val savedLanguage = p.safe(Keys.APP_LANGUAGE)
             ?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
             ?: AppLanguage.ENGLISH
-        val savedMusicVolume = (p[Keys.MUSIC_VOLUME] ?: 0.40f).coerceIn(0f, 1f)
-        val unlockedThemes = parseTimedThemeUnlocksJson(p[Keys.TIMED_THEME_UNLOCKS_JSON])
-        val selectedBackgroundSong = p[Keys.SELECTED_BACKGROUND_SONG]
+        val savedMusicVolume = (p.safe(Keys.MUSIC_VOLUME) ?: 0.40f).coerceIn(0f, 1f)
+        val unlockedThemes = parseTimedThemeUnlocksJson(p.safe(Keys.TIMED_THEME_UNLOCKS_JSON))
+        val selectedBackgroundSong = p.safe(Keys.SELECTED_BACKGROUND_SONG)
             ?.let { runCatching { BackgroundSong.valueOf(it) }.getOrNull() }
             ?: BackgroundSong.CLASSIC_LOUNGE
-        val timedSongUnlocks = parseTimedSongUnlocksJson(p[Keys.TIMED_SONG_UNLOCKS_JSON])
-        val themeAdViews = parseAdViewsJson<TableTheme>(p[Keys.THEME_AD_VIEWS_JSON])
-        val songAdViews = parseAdViewsJson<BackgroundSong>(p[Keys.SONG_AD_VIEWS_JSON])
-        val partnerCounts = parsePartnerMatchCountsJson(p[Keys.PARTNER_MATCH_COUNTS_JSON])
-        val leaderboard = parseLeaderboardJson(p[Keys.LEADERBOARD_ENTRIES_JSON])
+        val timedSongUnlocks = parseTimedSongUnlocksJson(p.safe(Keys.TIMED_SONG_UNLOCKS_JSON))
+        val themeAdViews = parseAdViewsJson<TableTheme>(p.safe(Keys.THEME_AD_VIEWS_JSON))
+        val songAdViews = parseAdViewsJson<BackgroundSong>(p.safe(Keys.SONG_AD_VIEWS_JSON))
+        val partnerCounts = parsePartnerMatchCountsJson(p.safe(Keys.PARTNER_MATCH_COUNTS_JSON))
+        val leaderboard = parseLeaderboardJson(p.safe(Keys.LEADERBOARD_ENTRIES_JSON))
         val todayKey = currentCalendarDayKey()
-        val storedDayKey = p[Keys.DAILY_CHALLENGE_DAY_KEY].orEmpty()
+        val storedDayKey = p.safe(Keys.DAILY_CHALLENGE_DAY_KEY).orEmpty()
         val todayChallenge = DailyChallengeType.forDayKey(todayKey)
-        val todayProgress = if (storedDayKey == todayKey) (p[Keys.DAILY_CHALLENGE_PROGRESS] ?: 0) else 0
-        val lastCompletedDay = p[Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY].orEmpty()
-        val rawStreak = p[Keys.DAILY_CHALLENGE_STREAK] ?: 0
+        val todayProgress = if (storedDayKey == todayKey) (p.safe(Keys.DAILY_CHALLENGE_PROGRESS) ?: 0) else 0
+        val lastCompletedDay = p.safe(Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY).orEmpty()
+        val rawStreak = p.safe(Keys.DAILY_CHALLENGE_STREAK) ?: 0
         val activeDailyStreak = if (lastCompletedDay == todayKey || lastCompletedDay == previousCalendarDayKey()) {
             rawStreak
         } else {
@@ -253,37 +281,37 @@ class DakPreferencesRepository(private val context: Context) {
             challenge = todayChallenge,
             progress = todayProgress,
             completedStreak = activeDailyStreak,
-            totalCompletedDays = p[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] ?: 0,
+            totalCompletedDays = p.safe(Keys.DAILY_CHALLENGE_TOTAL_COMPLETED) ?: 0,
         )
 
         return DakUserPrefs(
-            playerId = p[Keys.PLAYER_ID].orEmpty(),
+            playerId = p.safe(Keys.PLAYER_ID).orEmpty(),
             playerName = sanitized,
-            avatarIndex = (p[Keys.AVATAR_INDEX] ?: 0).coerceIn(0, 5),
-            savedScoreX = p[Keys.SAVED_SCORE_X] ?: 0,
-            savedScoreY = p[Keys.SAVED_SCORE_Y] ?: 0,
-            roundsPlayed = p[Keys.ROUNDS_PLAYED] ?: 0,
-            soundEnabled = p[Keys.SOUND_ENABLED] ?: true,
-            vibrationEnabled = p[Keys.VIBRATION_ENABLED] ?: true,
-            musicEnabled = p[Keys.MUSIC_ENABLED] ?: true,
+            avatarIndex = (p.safe(Keys.AVATAR_INDEX) ?: 0).coerceIn(0, 5),
+            savedScoreX = p.safe(Keys.SAVED_SCORE_X) ?: 0,
+            savedScoreY = p.safe(Keys.SAVED_SCORE_Y) ?: 0,
+            roundsPlayed = p.safe(Keys.ROUNDS_PLAYED) ?: 0,
+            soundEnabled = p.safe(Keys.SOUND_ENABLED) ?: true,
+            vibrationEnabled = p.safe(Keys.VIBRATION_ENABLED) ?: true,
+            musicEnabled = p.safe(Keys.MUSIC_ENABLED) ?: true,
             musicVolume = savedMusicVolume,
             appLanguage = savedLanguage,
             audioTheme = savedAudioTheme,
-            matchTargetScore = (p[Keys.MATCH_TARGET] ?: 50).let {
+            matchTargetScore = (p.safe(Keys.MATCH_TARGET) ?: 50).let {
                 normalizeMatchTargetScore(if (it <= 0) 50 else it)
             },
-            teamXName = p[Keys.TEAM_X_NAME]?.takeIf { it.isNotBlank() } ?: "Team X",
-            teamYName = p[Keys.TEAM_Y_NAME]?.takeIf { it.isNotBlank() } ?: "Team Y",
-            lastOnlineRoomCode = p[Keys.LAST_ONLINE_ROOM_CODE].orEmpty(),
+            teamXName = p.safe(Keys.TEAM_X_NAME)?.takeIf { it.isNotBlank() } ?: "Team X",
+            teamYName = p.safe(Keys.TEAM_Y_NAME)?.takeIf { it.isNotBlank() } ?: "Team Y",
+            lastOnlineRoomCode = p.safe(Keys.LAST_ONLINE_ROOM_CODE).orEmpty(),
             activeOnlineSession = session,
             hasSavedOfflineMatch = savedOffline.isNotBlank(),
-            matchesPlayed = p[Keys.MATCHES_PLAYED] ?: 0,
-            matchesWon = p[Keys.MATCHES_WON] ?: 0,
-            currentWinStreak = p[Keys.CURRENT_WIN_STREAK] ?: 0,
-            bestWinStreak = p[Keys.BEST_WIN_STREAK] ?: 0,
-            totalPoints = p[Keys.TOTAL_POINTS] ?: 0,
-            careerRoundsCompleted = p[Keys.CAREER_ROUNDS_COMPLETED] ?: 0,
-            careerTricksWon = p[Keys.CAREER_TRICKS_WON] ?: 0,
+            matchesPlayed = p.safe(Keys.MATCHES_PLAYED) ?: 0,
+            matchesWon = p.safe(Keys.MATCHES_WON) ?: 0,
+            currentWinStreak = p.safe(Keys.CURRENT_WIN_STREAK) ?: 0,
+            bestWinStreak = p.safe(Keys.BEST_WIN_STREAK) ?: 0,
+            totalPoints = p.safe(Keys.TOTAL_POINTS) ?: 0,
+            careerRoundsCompleted = p.safe(Keys.CAREER_ROUNDS_COMPLETED) ?: 0,
+            careerTricksWon = p.safe(Keys.CAREER_TRICKS_WON) ?: 0,
             partnerMatchCounts = partnerCounts,
             dailyChallenge = dailyChallengeState,
             leaderboardEntries = leaderboard,
@@ -293,7 +321,6 @@ class DakPreferencesRepository(private val context: Context) {
             timedSongUnlocks = timedSongUnlocks,
             themeAdViews = themeAdViews,
             songAdViews = songAdViews,
-            aiLearningProfile = AiLearningProfile.fromJson(p[Keys.AI_LEARNING_PROFILE_JSON]),
         )
     }
 
@@ -360,9 +387,42 @@ class DakPreferencesRepository(private val context: Context) {
         }.getOrNull()
     }
 
+    /** Bluetooth seat-reclaim token (host-issued). Stored only on-device,
+     *  excluded from backup (see res/xml/backup_rules.xml). */
+    fun saveBluetoothReclaimSync(token: String, hostName: String) {
+        runCatching {
+            syncSessionPrefs.edit()
+                .putString(SyncKeys.BT_RECLAIM_TOKEN, token)
+                .putString(SyncKeys.BT_HOST_NAME, hostName)
+                .apply()
+        }
+    }
+
+    fun loadBluetoothReclaimSync(): Pair<String, String>? = runCatching {
+        val token = syncSessionPrefs.getString(SyncKeys.BT_RECLAIM_TOKEN, "")?.trim().orEmpty()
+        val host = syncSessionPrefs.getString(SyncKeys.BT_HOST_NAME, "")?.trim().orEmpty()
+        if (token.isBlank()) null else token to host
+    }.getOrNull()
+
+    fun clearBluetoothReclaimSync() {
+        runCatching {
+            syncSessionPrefs.edit()
+                .remove(SyncKeys.BT_RECLAIM_TOKEN)
+                .remove(SyncKeys.BT_HOST_NAME)
+                .apply()
+        }
+    }
+
     suspend fun getOrCreatePlayerId(): String {
-        val current = runCatching { context.dakDataStore.data.first()[Keys.PLAYER_ID] }.getOrNull()
+        val current = runCatching { context.dakDataStore.data.first().safe(Keys.PLAYER_ID) }.getOrNull()
         if (!current.isNullOrBlank()) return current
+        // Wiped/corrupt store: restore the mirrored identity instead of
+        // minting a new player ID over the old stats/profile.
+        val backup = readBackupPrefs()
+        if (backup != null && backup.playerId.isNotBlank()) {
+            restoreBackupIntoDataStore(backup)
+            return backup.playerId
+        }
         val generated = "dak_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         runCatching {
             safeEdit { prefs ->
@@ -410,16 +470,15 @@ class DakPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun saveOfflineMatchJson(json: String) {
+    suspend fun saveOfflineMatchJson(json: String): Boolean =
         safeEdit { prefs ->
             prefs[Keys.SAVED_OFFLINE_MATCH_JSON] = json
         }
-    }
 
     suspend fun loadOfflineMatchJson(): String? {
         // Corrupt store reads as "no save", never a crash on Resume (P1-15).
         return try {
-            context.dakDataStore.data.first()[Keys.SAVED_OFFLINE_MATCH_JSON]?.takeIf { it.isNotBlank() }
+            context.dakDataStore.data.first().safe(Keys.SAVED_OFFLINE_MATCH_JSON)?.takeIf { it.isNotBlank() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -428,11 +487,10 @@ class DakPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun clearOfflineMatch() {
+    suspend fun clearOfflineMatch(): Boolean =
         safeEdit { prefs ->
             prefs.remove(Keys.SAVED_OFFLINE_MATCH_JSON)
         }
-    }
 
     suspend fun saveProfile(name: String, avatarIndex: Int) {
         val clean = name.trim().take(32)
@@ -519,12 +577,12 @@ class DakPreferencesRepository(private val context: Context) {
         val clampedTricks = tricksWonByMyTeam.coerceIn(0, 13)
         val cleanPartner = partnerName?.trim()?.take(32).orEmpty()
         safeEdit { prefs ->
-            val prevRounds = prefs[Keys.CAREER_ROUNDS_COMPLETED] ?: 0
-            val prevTricks = prefs[Keys.CAREER_TRICKS_WON] ?: 0
+            val prevRounds = prefs.safe(Keys.CAREER_ROUNDS_COMPLETED) ?: 0
+            val prevTricks = prefs.safe(Keys.CAREER_TRICKS_WON) ?: 0
             prefs[Keys.CAREER_ROUNDS_COMPLETED] = prevRounds + 1
             prefs[Keys.CAREER_TRICKS_WON] = prevTricks + clampedTricks
             if (cleanPartner.isNotEmpty()) {
-                val counts = parsePartnerMatchCountsJson(prefs[Keys.PARTNER_MATCH_COUNTS_JSON]).toMutableMap()
+                val counts = parsePartnerMatchCountsJson(prefs.safe(Keys.PARTNER_MATCH_COUNTS_JSON)).toMutableMap()
                 if ((counts[cleanPartner] ?: 0) <= 0) {
                     counts[cleanPartner] = 1
                     prefs[Keys.PARTNER_MATCH_COUNTS_JSON] = encodePartnerMatchCountsJson(counts)
@@ -538,15 +596,19 @@ class DakPreferencesRepository(private val context: Context) {
         pointsEarned: Int,
         partnerName: String? = null,
         playerName: String? = null,
+        matchTargetScore: Int = 50,
+        playerKey: String = "",
     ) {
         val cleanPartner = partnerName?.trim()?.take(32).orEmpty()
-        val safePoints = pointsEarned.coerceAtLeast(0)
+        // Leaderboard points are normalized to the 50-point target so a
+        // long-target match cannot inflate the board (audit P2).
+        val safePoints = BluetoothProtocol.normalizedLeaderboardPoints(pointsEarned, matchTargetScore)
         safeEdit { prefs ->
-            val prevPlayed = prefs[Keys.MATCHES_PLAYED] ?: 0
-            val prevWon = prefs[Keys.MATCHES_WON] ?: 0
-            val prevPts = prefs[Keys.TOTAL_POINTS] ?: 0
-            val prevStreak = prefs[Keys.CURRENT_WIN_STREAK] ?: 0
-            val prevBestStreak = prefs[Keys.BEST_WIN_STREAK] ?: 0
+            val prevPlayed = prefs.safe(Keys.MATCHES_PLAYED) ?: 0
+            val prevWon = prefs.safe(Keys.MATCHES_WON) ?: 0
+            val prevPts = prefs.safe(Keys.TOTAL_POINTS) ?: 0
+            val prevStreak = prefs.safe(Keys.CURRENT_WIN_STREAK) ?: 0
+            val prevBestStreak = prefs.safe(Keys.BEST_WIN_STREAK) ?: 0
             val newStreak = if (won) prevStreak + 1 else 0
             val newBestStreak = maxOf(prevBestStreak, newStreak)
 
@@ -559,22 +621,29 @@ class DakPreferencesRepository(private val context: Context) {
             prefs[Keys.TOTAL_POINTS] = prevPts + safePoints
 
             if (cleanPartner.isNotEmpty()) {
-                val counts = parsePartnerMatchCountsJson(prefs[Keys.PARTNER_MATCH_COUNTS_JSON]).toMutableMap()
+                val counts = parsePartnerMatchCountsJson(prefs.safe(Keys.PARTNER_MATCH_COUNTS_JSON)).toMutableMap()
                 counts[cleanPartner] = (counts[cleanPartner] ?: 0) + 1
                 prefs[Keys.PARTNER_MATCH_COUNTS_JSON] = encodePartnerMatchCountsJson(counts)
             }
 
             // Update Top 10 Local Leaderboard entry for this player
             val resolvedName = playerName?.trim()?.take(24)?.ifBlank { null }
-                ?: prefs[Keys.PLAYER_NAME]?.trim()?.take(24)?.ifBlank { null }
+                ?: prefs.safe(Keys.PLAYER_NAME)?.trim()?.take(24)?.ifBlank { null }
                 ?: "Player"
-            val entries = parseLeaderboardJson(prefs[Keys.LEADERBOARD_ENTRIES_JSON]).toMutableList()
-            val idx = entries.indexOfFirst { it.playerName.equals(resolvedName, ignoreCase = true) }
+            val entries = parseLeaderboardJson(prefs.safe(Keys.LEADERBOARD_ENTRIES_JSON)).toMutableList()
+            // Stable key first (rename-proof); legacy name-keyed entries
+            // (playerKey blank) match by name once and migrate below.
+            val stableKey = playerKey.trim().ifBlank { prefs.safe(Keys.PLAYER_ID)?.trim().orEmpty() }
+            val idx = entries.indexOfFirst {
+                (stableKey.isNotBlank() && it.playerKey == stableKey) ||
+                    (it.playerKey.isBlank() && it.playerName.equals(resolvedName, ignoreCase = true))
+            }
             val nowMs = System.currentTimeMillis()
             if (idx >= 0) {
                 val old = entries[idx]
                 val entryStreak = if (won) old.currentWinStreak + 1 else 0
                 entries[idx] = old.copy(
+                    playerKey = stableKey.ifBlank { old.playerKey },
                     playerName = resolvedName,
                     wins = old.wins + if (won) 1 else 0,
                     losses = old.losses + if (won) 0 else 1,
@@ -586,6 +655,7 @@ class DakPreferencesRepository(private val context: Context) {
             } else {
                 entries.add(
                     LeaderboardEntry(
+                        playerKey = stableKey,
                         playerName = resolvedName,
                         wins = if (won) 1 else 0,
                         losses = if (won) 0 else 1,
@@ -615,16 +685,16 @@ class DakPreferencesRepository(private val context: Context) {
         if (todayChallenge != type) return
         val yesterdayKey = previousCalendarDayKey()
         safeEdit { prefs ->
-            val storedDay = prefs[Keys.DAILY_CHALLENGE_DAY_KEY].orEmpty()
-            val prevProgress = if (storedDay == todayKey) (prefs[Keys.DAILY_CHALLENGE_PROGRESS] ?: 0) else 0
+            val storedDay = prefs.safe(Keys.DAILY_CHALLENGE_DAY_KEY).orEmpty()
+            val prevProgress = if (storedDay == todayKey) (prefs.safe(Keys.DAILY_CHALLENGE_PROGRESS) ?: 0) else 0
             val wasAlreadyCompleted = prevProgress >= todayChallenge.targetCount
             val nextProgress = (prevProgress + delta).coerceAtMost(todayChallenge.targetCount)
             prefs[Keys.DAILY_CHALLENGE_DAY_KEY] = todayKey
             prefs[Keys.DAILY_CHALLENGE_PROGRESS] = nextProgress
 
             if (!wasAlreadyCompleted && nextProgress >= todayChallenge.targetCount) {
-                val lastCompletedDay = prefs[Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY].orEmpty()
-                val prevStreak = prefs[Keys.DAILY_CHALLENGE_STREAK] ?: 0
+                val lastCompletedDay = prefs.safe(Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY).orEmpty()
+                val prevStreak = prefs.safe(Keys.DAILY_CHALLENGE_STREAK) ?: 0
                 val nextStreak = when (lastCompletedDay) {
                     todayKey -> prevStreak.coerceAtLeast(1)
                     yesterdayKey -> prevStreak + 1
@@ -632,16 +702,11 @@ class DakPreferencesRepository(private val context: Context) {
                 }
                 prefs[Keys.DAILY_CHALLENGE_STREAK] = nextStreak
                 prefs[Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY] = todayKey
-                prefs[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] = (prefs[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] ?: 0) + 1
+                prefs[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] = (prefs.safe(Keys.DAILY_CHALLENGE_TOTAL_COMPLETED) ?: 0) + 1
             }
         }
     }
 
-    suspend fun saveAiLearningProfile(profile: AiLearningProfile) {
-        safeEdit { prefs ->
-            prefs[Keys.AI_LEARNING_PROFILE_JSON] = profile.toJson()
-        }
-    }
 
     suspend fun saveSelectedTableTheme(theme: TableTheme) {
         safeEdit { prefs ->
@@ -652,15 +717,14 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     /**
-     * One-time v21 migration: installs still on the old EMERALD default move
-     * to LIQUID_GLASS; anyone who picked a theme keeps it. Writes the flag
-     * either way so a later explicit EMERALD pick sticks.
+     * One-time v21 migration: only installs with NO stored theme (true
+     * default) move to LIQUID_GLASS. A stored EMERALD is an explicit
+     * Classic Emerald pick and is kept. Writes the flag either way.
      */
     suspend fun migrateDefaultThemeOnce() {
         safeEdit { prefs ->
-            if (prefs[Keys.V21_THEME_MIGRATED] != true) {
-                val stored = prefs[Keys.SELECTED_TABLE_THEME]
-                if (stored == null || stored == TableTheme.EMERALD.name) {
+            if (prefs.safe(Keys.V21_THEME_MIGRATED) != true) {
+                if (prefs.safe(Keys.SELECTED_TABLE_THEME) == null) {
                     prefs[Keys.SELECTED_TABLE_THEME] = TableTheme.LIQUID_GLASS.name
                 }
                 prefs[Keys.V21_THEME_MIGRATED] = true
@@ -672,18 +736,23 @@ class DakPreferencesRepository(private val context: Context) {
      * Unlocks a premium Table Theme for 1 hour (Rewarded Ad reward) and records the ad view.
      * Every premium theme uses this same timed flow — nothing is permanent.
      */
-    suspend fun unlockTableThemeForOneHour(theme: TableTheme): Long {
-        val now = System.currentTimeMillis()
-        val expiresAt = now + TIMED_UNLOCK_DURATION_MS
+    suspend fun unlockTableThemeForOneHour(
+        theme: TableTheme,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): Long {
+        val now = nowEpochMs
+        var expiresAt = 0L
         safeEdit { prefs ->
-            val currentMap = parseTimedThemeUnlocksJson(prefs[Keys.TIMED_THEME_UNLOCKS_JSON]).toMutableMap()
+            val currentMap = parseTimedThemeUnlocksJson(prefs.safe(Keys.TIMED_THEME_UNLOCKS_JSON)).toMutableMap()
+            // Extension-aware: re-unlocking a live theme adds an hour.
+            expiresAt = extendedUnlockExpiry(currentMap[theme] ?: 0L, now)
             currentMap[theme] = expiresAt
             val obj = JSONObject()
             currentMap.forEach { (t, exp) -> obj.put(t.name, exp) }
             prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = obj.toString()
             prefs[Keys.SELECTED_TABLE_THEME] = theme.name
             prefs[Keys.V21_THEME_MIGRATED] = true
-            val views = parseAdViewsJson<TableTheme>(prefs[Keys.THEME_AD_VIEWS_JSON]).toMutableMap()
+            val views = parseAdViewsJson<TableTheme>(prefs.safe(Keys.THEME_AD_VIEWS_JSON)).toMutableMap()
             views[theme] = recordTimedUnlockAdView(views[theme], now)
             prefs[Keys.THEME_AD_VIEWS_JSON] = encodeAdViewsJson(views)
         }
@@ -700,21 +769,174 @@ class DakPreferencesRepository(private val context: Context) {
      * Unlocks a premium background song for 1 hour (Rewarded Ad reward), records the ad view,
      * and selects it. Classic Lounge + Zen Garden are always free and never need this.
      */
-    suspend fun unlockBackgroundSongForOneHour(song: BackgroundSong): Long {
-        val now = System.currentTimeMillis()
-        val expiresAt = now + TIMED_UNLOCK_DURATION_MS
+    suspend fun unlockBackgroundSongForOneHour(
+        song: BackgroundSong,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): Long {
+        val now = nowEpochMs
+        var expiresAt = 0L
         safeEdit { prefs ->
-            val currentMap = parseTimedSongUnlocksJson(prefs[Keys.TIMED_SONG_UNLOCKS_JSON]).toMutableMap()
+            val currentMap = parseTimedSongUnlocksJson(prefs.safe(Keys.TIMED_SONG_UNLOCKS_JSON)).toMutableMap()
+            expiresAt = extendedUnlockExpiry(currentMap[song] ?: 0L, now)
             currentMap[song] = expiresAt
             val obj = JSONObject()
             currentMap.forEach { (s, exp) -> obj.put(s.name, exp) }
             prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = obj.toString()
             prefs[Keys.SELECTED_BACKGROUND_SONG] = song.name
-            val views = parseAdViewsJson<BackgroundSong>(prefs[Keys.SONG_AD_VIEWS_JSON]).toMutableMap()
+            val views = parseAdViewsJson<BackgroundSong>(prefs.safe(Keys.SONG_AD_VIEWS_JSON)).toMutableMap()
             views[song] = recordTimedUnlockAdView(views[song], now)
             prefs[Keys.SONG_AD_VIEWS_JSON] = encodeAdViewsJson(views)
         }
         return expiresAt
+    }
+
+    /**
+     * Called on every prefs emission: refreshes the SharedPreferences
+     * mirror, or — when the store reads as wiped while a meaningful
+     * mirror exists — restores the mirror into DataStore and emits the
+     * restored values so identity/stats/unlocks survive corruption.
+     */
+    private fun healWipedPrefs(prefs: DakUserPrefs): DakUserPrefs {
+        val wiped = prefs.playerId.isBlank() && prefs.playerName.isBlank() &&
+            prefs.matchesPlayed == 0 && prefs.careerRoundsCompleted == 0 &&
+            !prefs.hasSavedOfflineMatch
+        if (wiped) {
+            val backup = readBackupPrefs()
+            if (backup != null &&
+                (backup.playerId.isNotBlank() || backup.playerName.isNotBlank() ||
+                    backup.matchesPlayed > 0 || backup.careerRoundsCompleted > 0)
+            ) {
+                if (!backupRestoreAttempted) {
+                    backupRestoreAttempted = true
+                    Log.w("DakPrefs", "DataStore read as wiped; restoring mirrored prefs")
+                    backupScope.launch { restoreBackupIntoDataStore(backup) }
+                }
+                return backup.copy(hasSavedOfflineMatch = prefs.hasSavedOfflineMatch)
+            }
+            return prefs
+        }
+        writeBackupPrefs(prefs)
+        return prefs
+    }
+
+    private fun writeBackupPrefs(prefs: DakUserPrefs) {
+        runCatching {
+            val obj = JSONObject().apply {
+                put("playerId", prefs.playerId)
+                put("playerName", prefs.playerName)
+                put("avatarIndex", prefs.avatarIndex)
+                put("matchesPlayed", prefs.matchesPlayed)
+                put("matchesWon", prefs.matchesWon)
+                put("currentWinStreak", prefs.currentWinStreak)
+                put("bestWinStreak", prefs.bestWinStreak)
+                put("totalPoints", prefs.totalPoints)
+                put("careerRoundsCompleted", prefs.careerRoundsCompleted)
+                put("careerTricksWon", prefs.careerTricksWon)
+                put("partnerMatchCounts", encodePartnerMatchCountsJson(prefs.partnerMatchCounts))
+                put("leaderboard", encodeLeaderboardJson(prefs.leaderboardEntries))
+                put("selectedTableTheme", prefs.selectedTableTheme.name)
+                put("themeUnlocks", JSONObject().apply {
+                    prefs.unlockedThemeExpiresAtEpochMs.forEach { (t, exp) -> put(t.name, exp) }
+                }.toString())
+                put("selectedBackgroundSong", prefs.selectedBackgroundSong.name)
+                put("songUnlocks", JSONObject().apply {
+                    prefs.timedSongUnlocks.forEach { (song, exp) -> put(song.name, exp) }
+                }.toString())
+                put("themeAdViews", encodeAdViewsJson(prefs.themeAdViews))
+                put("songAdViews", encodeAdViewsJson(prefs.songAdViews))
+                put("dailyStreak", prefs.dailyChallenge.completedStreak)
+                put("dailyTotalCompleted", prefs.dailyChallenge.totalCompletedDays)
+                put("matchTargetScore", prefs.matchTargetScore)
+                put("appLanguage", prefs.appLanguage.name)
+                put("teamXName", prefs.teamXName)
+                put("teamYName", prefs.teamYName)
+            }
+            val json = obj.toString()
+            if (json != lastBackupJson) {
+                lastBackupJson = json
+                backupPrefs.edit().putString("backup_json", json).apply()
+            }
+        }
+    }
+
+    private fun readBackupPrefs(): DakUserPrefs? = runCatching {
+        val raw = backupPrefs.getString("backup_json", null)?.takeIf { it.isNotBlank() }
+            ?: return null
+        val obj = JSONObject(raw)
+        DakUserPrefs(
+            playerId = obj.optString("playerId"),
+            playerName = obj.optString("playerName"),
+            avatarIndex = obj.optInt("avatarIndex", 0).coerceIn(0, 5),
+            matchesPlayed = obj.optInt("matchesPlayed", 0),
+            matchesWon = obj.optInt("matchesWon", 0),
+            currentWinStreak = obj.optInt("currentWinStreak", 0),
+            bestWinStreak = obj.optInt("bestWinStreak", 0),
+            totalPoints = obj.optInt("totalPoints", 0),
+            careerRoundsCompleted = obj.optInt("careerRoundsCompleted", 0),
+            careerTricksWon = obj.optInt("careerTricksWon", 0),
+            partnerMatchCounts = parsePartnerMatchCountsJson(obj.optString("partnerMatchCounts")),
+            leaderboardEntries = parseLeaderboardJson(obj.optString("leaderboard")),
+            selectedTableTheme = runCatching {
+                TableTheme.valueOf(obj.optString("selectedTableTheme"))
+            }.getOrDefault(TableTheme.LIQUID_GLASS),
+            unlockedThemeExpiresAtEpochMs = parseTimedThemeUnlocksJson(obj.optString("themeUnlocks")),
+            selectedBackgroundSong = runCatching {
+                BackgroundSong.valueOf(obj.optString("selectedBackgroundSong"))
+            }.getOrDefault(BackgroundSong.CLASSIC_LOUNGE),
+            timedSongUnlocks = parseTimedSongUnlocksJson(obj.optString("songUnlocks")),
+            themeAdViews = parseAdViewsJson<TableTheme>(obj.optString("themeAdViews")),
+            songAdViews = parseAdViewsJson<BackgroundSong>(obj.optString("songAdViews")),
+            dailyChallenge = DailyChallengeState(
+                dayKey = currentCalendarDayKey(),
+                challenge = DailyChallengeType.forDayKey(currentCalendarDayKey()),
+                progress = 0,
+                completedStreak = obj.optInt("dailyStreak", 0),
+                totalCompletedDays = obj.optInt("dailyTotalCompleted", 0),
+            ),
+            matchTargetScore = normalizeMatchTargetScore(obj.optInt("matchTargetScore", 50)),
+            appLanguage = runCatching {
+                AppLanguage.valueOf(obj.optString("appLanguage"))
+            }.getOrDefault(AppLanguage.ENGLISH),
+            teamXName = obj.optString("teamXName").ifBlank { "Team X" },
+            teamYName = obj.optString("teamYName").ifBlank { "Team Y" },
+        )
+    }.getOrNull()
+
+    private suspend fun restoreBackupIntoDataStore(backup: DakUserPrefs) {
+        safeEdit { prefs ->
+            if (backup.playerId.isNotBlank()) prefs[Keys.PLAYER_ID] = backup.playerId
+            if (backup.playerName.isNotBlank()) prefs[Keys.PLAYER_NAME] = backup.playerName
+            prefs[Keys.AVATAR_INDEX] = backup.avatarIndex
+            prefs[Keys.MATCHES_PLAYED] = backup.matchesPlayed
+            prefs[Keys.MATCHES_WON] = backup.matchesWon
+            prefs[Keys.CURRENT_WIN_STREAK] = backup.currentWinStreak
+            prefs[Keys.BEST_WIN_STREAK] = backup.bestWinStreak
+            prefs[Keys.TOTAL_POINTS] = backup.totalPoints
+            prefs[Keys.CAREER_ROUNDS_COMPLETED] = backup.careerRoundsCompleted
+            prefs[Keys.CAREER_TRICKS_WON] = backup.careerTricksWon
+            prefs[Keys.PARTNER_MATCH_COUNTS_JSON] =
+                encodePartnerMatchCountsJson(backup.partnerMatchCounts)
+            prefs[Keys.LEADERBOARD_ENTRIES_JSON] =
+                encodeLeaderboardJson(backup.leaderboardEntries)
+            prefs[Keys.SELECTED_TABLE_THEME] = backup.selectedTableTheme.name
+            prefs[Keys.V21_THEME_MIGRATED] = true
+            prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = JSONObject().apply {
+                backup.unlockedThemeExpiresAtEpochMs.forEach { (t, exp) -> put(t.name, exp) }
+            }.toString()
+            prefs[Keys.SELECTED_BACKGROUND_SONG] = backup.selectedBackgroundSong.name
+            prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = JSONObject().apply {
+                backup.timedSongUnlocks.forEach { (song, exp) -> put(song.name, exp) }
+            }.toString()
+            prefs[Keys.THEME_AD_VIEWS_JSON] = encodeAdViewsJson(backup.themeAdViews)
+            prefs[Keys.SONG_AD_VIEWS_JSON] = encodeAdViewsJson(backup.songAdViews)
+            prefs[Keys.DAILY_CHALLENGE_STREAK] = backup.dailyChallenge.completedStreak
+            prefs[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] =
+                backup.dailyChallenge.totalCompletedDays
+            prefs[Keys.MATCH_TARGET] = normalizeMatchTargetScore(backup.matchTargetScore)
+            prefs[Keys.APP_LANGUAGE] = backup.appLanguage.name
+            prefs[Keys.TEAM_X_NAME] = backup.teamXName
+            prefs[Keys.TEAM_Y_NAME] = backup.teamYName
+        }
     }
 
     private fun parseTimedThemeUnlocksJson(raw: String?): Map<TableTheme, Long> {
@@ -836,6 +1058,7 @@ class DakPreferencesRepository(private val context: Context) {
                 if (name.isEmpty()) continue
                 list.add(
                     LeaderboardEntry(
+                        playerKey = obj.optString("playerKey", "").trim(),
                         playerName = name,
                         wins = obj.optInt("wins", 0).coerceAtLeast(0),
                         losses = obj.optInt("losses", 0).coerceAtLeast(0),
@@ -860,6 +1083,7 @@ class DakPreferencesRepository(private val context: Context) {
         entries.take(10).forEach { e ->
             arr.put(
                 JSONObject().apply {
+                    put("playerKey", e.playerKey)
                     put("playerName", e.playerName)
                     put("wins", e.wins)
                     put("losses", e.losses)

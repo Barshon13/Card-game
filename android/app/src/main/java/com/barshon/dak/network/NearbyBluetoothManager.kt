@@ -1,7 +1,9 @@
 package com.barshon.dak.network
 
 import android.Manifest
+import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.location.LocationManager
 import android.os.Build
 import android.os.SystemClock
 import com.google.android.gms.nearby.Nearby
@@ -9,6 +11,7 @@ import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
 import com.google.android.gms.nearby.connection.ConnectionResolution
+import com.google.android.gms.nearby.connection.ConnectionsClient
 import com.google.android.gms.nearby.connection.DiscoveredEndpointInfo
 import com.google.android.gms.nearby.connection.DiscoveryOptions
 import com.google.android.gms.nearby.connection.EndpointDiscoveryCallback
@@ -29,12 +32,18 @@ import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * High-speed Offline Bluetooth / Nearby transport powered by Google Nearby Connections
- * (`com.google.android.gms:play-services-nearby:19.3.0`) using `Strategy.P2P_STAR`:
- * - Host advertises via `P2P_STAR` and stops advertising/discovery the moment `startGame()` runs.
- * - ALL `PayloadCallback.onPayloadReceived` JSON parsing runs on `Dispatchers.Default`.
- * - ALL outgoing `Payload.fromBytes(...)` sends are queued sequentially via a dedicated `Channel`
- *   per endpoint processed on a single-thread `sendDispatcher`.
+ * Offline Bluetooth / Nearby transport (Google Nearby Connections,
+ * `Strategy.P2P_STAR`). Hardening (audit P1-7/P1-8, platform P1-25/26):
+ * - The Nearby client is created lazily and guarded: a device with broken
+ *   or missing Play services can still launch and play solo/online; only
+ *   Bluetooth entry points report the failure.
+ * - As host, a connection is NOT auto-accepted: [onConnectionApprovalRequested]
+ *   surfaces the guest name + Nearby authentication digits and the host
+ *   must approve (30s timeout = reject). As guest we initiated the
+ *   connection by tapping the host, so that side accepts immediately.
+ * - Radio pre-flight gives specific Bluetooth-off / Location-off errors,
+ *   discovery times out instead of scanning forever, and the host can
+ *   re-advertise mid-match so a disconnected guest can rejoin its seat.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class NearbyBluetoothManager(
@@ -45,12 +54,28 @@ class NearbyBluetoothManager(
     private val onPeerDisconnected: (endpointId: String) -> Unit = {},
     private val onPacketReceived: (endpointId: String, json: String) -> Unit,
     private val onLatencyMeasured: (endpointId: String, rttMs: Int) -> Unit = { _, _ -> },
+    private val onConnectionApprovalRequested: (
+        endpointId: String,
+        peerName: String,
+        authenticationDigits: String,
+    ) -> Unit = { _, _, _ -> },
+    private val onAuthenticationDigits: (peerName: String, digits: String) -> Unit = { _, _ -> },
+    private val onDiscoveryTimeout: () -> Unit = {},
     private val onError: (String) -> Unit,
 ) {
     companion object {
         const val SERVICE_ID = "com.barshon.dak"
         const val MAX_HOST_PEERS = 3
+        const val DISCOVERY_TIMEOUT_MS = 60_000L
+        const val APPROVAL_TIMEOUT_MS = 30_000L
 
+        /**
+         * Runtime permissions actually needed per Android version.
+         * Android 13+: BLUETOOTH_* (neverForLocation) + NEARBY_WIFI_DEVICES
+         * (neverForLocation) — no location permission at all; Dak never
+         * uses GPS. Android 12: BLUETOOTH_* + FINE (Nearby Wi-Fi discovery
+         * still required it). Android 11-: FINE only.
+         */
         fun requiredPermissions(): Array<String> {
             return when {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
@@ -58,7 +83,6 @@ class NearbyBluetoothManager(
                     Manifest.permission.BLUETOOTH_ADVERTISE,
                     Manifest.permission.BLUETOOTH_CONNECT,
                     Manifest.permission.NEARBY_WIFI_DEVICES,
-                    Manifest.permission.ACCESS_FINE_LOCATION,
                 )
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> arrayOf(
                     Manifest.permission.BLUETOOTH_SCAN,
@@ -68,21 +92,66 @@ class NearbyBluetoothManager(
                 )
                 else -> arrayOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION,
                 )
             }
         }
     }
 
-    private val client = Nearby.getConnectionsClient(context.applicationContext)
+    private val appContext = context.applicationContext
+
+    // Lazy + guarded (P1-25): constructing this manager (ViewModel init)
+    // must never touch Play services, so solo launch cannot crash on a
+    // device where Nearby is unavailable.
+    private val clientOrNull: ConnectionsClient? by lazy {
+        runCatching { Nearby.getConnectionsClient(appContext) }.getOrNull()
+    }
+
+    private fun client(): ConnectionsClient? {
+        val c = clientOrNull
+        if (c == null) {
+            onError("Bluetooth Nearby is unavailable on this device (Google Play services missing or disabled). Online and Solo modes still work.")
+        }
+        return c
+    }
+
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val sendDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val sendScope = CoroutineScope(SupervisorJob() + sendDispatcher)
     private val connectedEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val pendingEndpointNames = ConcurrentHashMap<String, String>()
+    private val pendingApprovals = ConcurrentHashMap<String, Job>()
     private val endpointSendChannels = ConcurrentHashMap<String, Channel<ByteArray>>()
-    private var isHostRole: Boolean = false
+    @Volatile private var isHostRole: Boolean = false
+    @Volatile private var hostAdvertisedName: String = ""
+    @Volatile private var isAdvertising: Boolean = false
     private var pingLoopJob: Job? = null
+    private var discoveryTimeoutJob: Job? = null
+
+    /** Specific, actionable radio errors instead of a generic failure. */
+    private fun radioPreflightError(): String? {
+        val bluetoothManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = runCatching { bluetoothManager?.adapter }.getOrNull()
+        if (adapter == null) return "This device has no Bluetooth adapter, so Offline Nearby play is unavailable."
+        val btOn = runCatching { adapter.isEnabled }.getOrDefault(false)
+        if (!btOn) return "Bluetooth is OFF. Turn Bluetooth on, then try again."
+        // Location services gate Nearby discovery only where a location
+        // permission is still part of the flow (Android 12 and below).
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            val locationManager = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            val locationOn = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    locationManager?.isLocationEnabled == true
+                } else {
+                    locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
+                        locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+                }
+            }.getOrDefault(true)
+            if (!locationOn) {
+                return "Location is OFF. Android ${Build.VERSION.RELEASE} requires Location ON for Nearby Bluetooth discovery (Dak does not use your GPS position). Turn Location on, then try again."
+            }
+        }
+        return null
+    }
 
     private fun ensureEndpointSendChannel(endpointId: String): Channel<ByteArray> {
         return endpointSendChannels.computeIfAbsent(endpointId) { ep ->
@@ -91,7 +160,7 @@ class NearbyBluetoothManager(
                     for (bytes in channel) {
                         if (ep !in connectedEndpoints) continue
                         runCatching {
-                            client.sendPayload(ep, Payload.fromBytes(bytes))
+                            clientOrNull?.sendPayload(ep, Payload.fromBytes(bytes))
                         }
                     }
                 }
@@ -136,23 +205,66 @@ class NearbyBluetoothManager(
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) = Unit
     }
 
+    private fun acceptEndpoint(endpointId: String) {
+        clientOrNull?.acceptConnection(endpointId, payloadCallback)
+            ?.addOnFailureListener { onError(it.message ?: "Failed to accept nearby connection") }
+    }
+
+    /** Host decision for a pending guest (see [onConnectionApprovalRequested]). */
+    fun respondToConnectionApproval(endpointId: String, approved: Boolean) {
+        pendingApprovals.remove(endpointId)?.cancel()
+        if (approved) {
+            acceptEndpoint(endpointId)
+        } else {
+            pendingEndpointNames.remove(endpointId)
+            runCatching { clientOrNull?.rejectConnection(endpointId) }
+        }
+    }
+
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
-            if (isHostRole && connectedEndpoints.size >= MAX_HOST_PEERS) {
-                client.rejectConnection(endpointId)
+            if (isHostRole && connectedEndpoints.size + pendingApprovals.size >= MAX_HOST_PEERS) {
+                runCatching { clientOrNull?.rejectConnection(endpointId) }
                 return
             }
             pendingEndpointNames[endpointId] = info.endpointName
-            client.acceptConnection(endpointId, payloadCallback)
-                .addOnFailureListener { onError(it.message ?: "Failed to accept nearby connection") }
+            if (isHostRole) {
+                // No auto-accept (P1-7): the host sees who is asking plus
+                // the Nearby authentication digits (the guest sees the
+                // same digits) and must approve. Silence = reject.
+                pendingApprovals[endpointId] = bgScope.launch {
+                    delay(APPROVAL_TIMEOUT_MS)
+                    if (pendingApprovals.remove(endpointId) != null) {
+                        pendingEndpointNames.remove(endpointId)
+                        runCatching { clientOrNull?.rejectConnection(endpointId) }
+                        onError("Connection request from ${info.endpointName} timed out and was rejected.")
+                    }
+                }
+                onConnectionApprovalRequested(
+                    endpointId,
+                    info.endpointName,
+                    runCatching { info.authenticationDigits }.getOrDefault(""),
+                )
+            } else {
+                // Guest side: we tapped this host ourselves. Surface the
+                // authentication digits so the player can confirm they
+                // match the digits on the host's approval prompt.
+                onAuthenticationDigits(
+                    info.endpointName,
+                    runCatching { info.authenticationDigits }.getOrDefault(""),
+                )
+                acceptEndpoint(endpointId)
+            }
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
+            pendingApprovals.remove(endpointId)?.cancel()
             if (result.status.isSuccess) {
                 connectedEndpoints.add(endpointId)
                 ensureEndpointSendChannel(endpointId)
                 if (!isHostRole) {
-                    client.stopDiscovery()
+                    discoveryTimeoutJob?.cancel()
+                    runCatching { clientOrNull?.stopDiscovery() }
                 }
                 val peerName = pendingEndpointNames[endpointId] ?: "Friend"
                 ensurePingLoopStarted()
@@ -166,6 +278,7 @@ class NearbyBluetoothManager(
         override fun onDisconnected(endpointId: String) {
             connectedEndpoints.remove(endpointId)
             pendingEndpointNames.remove(endpointId)
+            pendingApprovals.remove(endpointId)?.cancel()
             closeEndpointSendChannel(endpointId)
             onPeerDisconnected(endpointId)
         }
@@ -181,54 +294,90 @@ class NearbyBluetoothManager(
         }
     }
 
-    /**
-     * 1. HOST: Starts `Strategy.P2P_STAR` advertising so nearby friends see this table.
-     */
-    fun startHosting(hostName: String, onStarted: () -> Unit = {}) {
-        stopAll()
-        isHostRole = true
+    private fun beginAdvertising(hostName: String, onStarted: () -> Unit) {
+        val c = client() ?: return
         val options = AdvertisingOptions.Builder()
             .setStrategy(Strategy.P2P_STAR)
             .build()
-        client.startAdvertising(
+        c.startAdvertising(
             hostName.ifBlank { "DAK Host" },
             SERVICE_ID,
             connectionLifecycleCallback,
             options,
         ).addOnSuccessListener {
+            isAdvertising = true
             onStarted()
         }.addOnFailureListener {
-            isHostRole = false
+            isAdvertising = false
             onError(it.message ?: "Bluetooth / Nearby advertising failed")
         }
     }
 
-    /**
-     * 2. CLIENT: Starts `Strategy.P2P_STAR` discovery to find nearby DAK Hosts.
-     */
-    fun startDiscovery(onStarted: () -> Unit = {}) {
+    /** HOST: start advertising a fresh lobby table. */
+    fun startHosting(hostName: String, onStarted: () -> Unit = {}) {
+        radioPreflightError()?.let { onError(it); return }
         stopAll()
+        isHostRole = true
+        hostAdvertisedName = hostName.ifBlank { "DAK Host" }
+        beginAdvertising(hostAdvertisedName, onStarted)
+    }
+
+    /**
+     * HOST mid-match: re-advertise after a guest disconnect WITHOUT
+     * dropping the guests still connected, so the disconnected guest can
+     * rediscover this table and reclaim its seat with its token (P1-8).
+     */
+    fun resumeAdvertisingForRejoin() {
+        if (!isHostRole || isAdvertising) return
+        if (radioPreflightError() != null) return
+        beginAdvertising(hostAdvertisedName) {}
+    }
+
+    /** CLIENT: discover nearby hosts (60s timeout, then stop + report). */
+    fun startDiscovery(onStarted: () -> Unit = {}) {
+        radioPreflightError()?.let { onError(it); return }
+        stopAll()
+        beginDiscovery(onStarted)
+    }
+
+    /**
+     * CLIENT mid-match rejoin: discover again WITHOUT tearing down match
+     * state (the caller keeps the table; [stopAll] is not called).
+     */
+    fun startDiscoveryForRejoin(onStarted: () -> Unit = {}) {
+        radioPreflightError()?.let { onError(it); return }
+        isHostRole = false
+        beginDiscovery(onStarted)
+    }
+
+    private fun beginDiscovery(onStarted: () -> Unit) {
+        val c = client() ?: return
         isHostRole = false
         val options = DiscoveryOptions.Builder()
             .setStrategy(Strategy.P2P_STAR)
             .build()
-        client.startDiscovery(
+        c.startDiscovery(
             SERVICE_ID,
             endpointDiscoveryCallback,
             options,
         ).addOnSuccessListener {
+            discoveryTimeoutJob?.cancel()
+            discoveryTimeoutJob = bgScope.launch {
+                delay(DISCOVERY_TIMEOUT_MS)
+                runCatching { clientOrNull?.stopDiscovery() }
+                onDiscoveryTimeout()
+            }
             onStarted()
         }.addOnFailureListener {
             onError(it.message ?: "Bluetooth / Nearby scan failed")
         }
     }
 
-    /**
-     * 3. CLIENT: Requests 1-tap connection to a discovered Host endpoint.
-     */
+    /** CLIENT: request connection to a discovered host endpoint. */
     fun connectToHost(playerName: String, endpointId: String) {
+        val c = client() ?: return
         isHostRole = false
-        client.requestConnection(
+        c.requestConnection(
             playerName.ifBlank { "Friend" },
             endpointId,
             connectionLifecycleCallback,
@@ -237,17 +386,14 @@ class NearbyBluetoothManager(
         }
     }
 
-    /**
-     * Stops advertising & discovery immediately when match begins so 100% of radio bandwidth goes to gameplay.
-     */
+    /** Stops advertising & discovery (match start / all seats filled). */
     fun stopLobbyDiscoveryAndAdvertising() {
-        runCatching { client.stopAdvertising() }
-        runCatching { client.stopDiscovery() }
+        isAdvertising = false
+        discoveryTimeoutJob?.cancel()
+        runCatching { clientOrNull?.stopAdvertising() }
+        runCatching { clientOrNull?.stopDiscovery() }
     }
 
-    /**
-     * Queues a JSON payload sequentially to a specific connected peer via its dedicated FIFO Channel.
-     */
     fun sendJsonTo(endpointId: String, json: String) {
         if (endpointId !in connectedEndpoints) return
         enqueuePayloadBytes(endpointId, json.toByteArray(Charsets.UTF_8))
@@ -256,9 +402,6 @@ class NearbyBluetoothManager(
     val connectedCount: Int
         get() = connectedEndpoints.size
 
-    /**
-     * Queues a JSON packet sequentially to every connected peer via each endpoint's FIFO Channel.
-     */
     fun broadcastJson(json: String) {
         if (connectedEndpoints.isEmpty()) return
         val bytes = json.toByteArray(Charsets.UTF_8)
@@ -285,16 +428,22 @@ class NearbyBluetoothManager(
     fun disconnectEndpoint(endpointId: String) {
         connectedEndpoints.remove(endpointId)
         pendingEndpointNames.remove(endpointId)
+        pendingApprovals.remove(endpointId)?.cancel()
         closeEndpointSendChannel(endpointId)
-        runCatching { client.disconnectFromEndpoint(endpointId) }
+        runCatching { clientOrNull?.disconnectFromEndpoint(endpointId) }
     }
 
     fun stopAll() {
         pingLoopJob?.cancel()
         pingLoopJob = null
-        runCatching { client.stopAdvertising() }
-        runCatching { client.stopDiscovery() }
-        runCatching { client.stopAllEndpoints() }
+        discoveryTimeoutJob?.cancel()
+        discoveryTimeoutJob = null
+        isAdvertising = false
+        pendingApprovals.values.forEach { it.cancel() }
+        pendingApprovals.clear()
+        runCatching { clientOrNull?.stopAdvertising() }
+        runCatching { clientOrNull?.stopDiscovery() }
+        runCatching { clientOrNull?.stopAllEndpoints() }
         endpointSendChannels.keys.toList().forEach { closeEndpointSendChannel(it) }
         connectedEndpoints.clear()
         pendingEndpointNames.clear()

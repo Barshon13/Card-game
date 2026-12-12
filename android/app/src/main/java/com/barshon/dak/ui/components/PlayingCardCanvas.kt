@@ -35,6 +35,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -43,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import com.barshon.dak.engine.Card
 import com.barshon.dak.engine.Suit
 import com.barshon.dak.ui.theme.DakColors
+import com.barshon.dak.ui.theme.LocalDakStrings
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -147,13 +154,29 @@ fun PlayingCardCanvas(
     dimmed: Boolean = false,
     /** A legal, tappable card: crisp gold hairline border (TASK 1c). */
     playable: Boolean = false,
+    /** TalkBack selected state (hand card lifted for play). */
+    selected: Boolean = false,
+    /** Announce playable/not-playable (hand cards only, not center trick). */
+    announcePlayable: Boolean = false,
     compact: Boolean = false,
     width: Dp = 54.dp,
     height: Dp = 76.dp,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
 ) {
+    val strings = LocalDakStrings.current
     val showBack = faceDown || card == null
+    // TalkBack: Canvas pips are invisible to accessibility services, so the
+    // card announces rank + suit + playable/selected state explicitly.
+    val cardLabel = if (showBack) {
+        strings.faceDownCard
+    } else {
+        strings.cardDescription(
+            card = card!!,
+            playable = if (announcePlayable) playable else null,
+            selected = selected,
+        )
+    }
     val shape = RoundedCornerShape(if (compact) 7.dp else 10.dp)
     val clickMod = if (onClick != null) {
         Modifier.clickable(
@@ -167,6 +190,14 @@ fun PlayingCardCanvas(
 
     Box(
         modifier = modifier
+            .semantics(mergeDescendants = true) {
+                contentDescription = cardLabel
+                if (onClick != null) role = Role.Button
+                if (selected) this.selected = true
+                if (!showBack && announcePlayable) {
+                    stateDescription = if (playable) strings.playableLabel else strings.notPlayableLabel
+                }
+            }
             .size(width = width, height = height)
             .shadow(
                 elevation = if (highlightGold) 11.dp else 6.dp,

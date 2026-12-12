@@ -67,6 +67,7 @@ import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.ThemePanelColors
 import com.barshon.dak.ui.theme.tableThemePanelColors
 import com.barshon.dak.ui.theme.DakTabularStyle
+import com.barshon.dak.ui.theme.LocalDakStrings
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.sin
@@ -232,7 +233,7 @@ fun AvatarPortrait(
             if (resolvedBitmap != null) {
                 Image(
                     bitmap = resolvedBitmap,
-                    contentDescription = "Player Avatar",
+                    contentDescription = LocalDakStrings.current.playerProfile,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -514,6 +515,7 @@ fun PlusOneTrickBadge(
     visible: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val strings = LocalDakStrings.current
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.55f),
@@ -532,7 +534,7 @@ fun PlusOneTrickBadge(
                 .padding(horizontal = 7.dp, vertical = 2.dp),
         ) {
             Text(
-                text = "+1",
+                text = "+${strings.num(1)}",
                 color = Color(0xFF261403),
                 style = DakTabularStyle,
                 fontSize = 10.sp,
@@ -561,7 +563,7 @@ fun ReconnectingPill(deadlineMs: Long = 0L) {
     } else {
         null
     }
-    val label = if (remSec != null) "Reconnecting (${remSec}s)..." else "Reconnecting..."
+    val label = LocalDakStrings.current.reconnectingLabel(remSec)
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
@@ -573,7 +575,7 @@ fun ReconnectingPill(deadlineMs: Long = 0L) {
             text = label,
             color = Color(0xFFFECACA),
             style = DakTabularStyle,
-            fontSize = 8.sp,
+            fontSize = 9.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -583,6 +585,7 @@ fun ReconnectingPill(deadlineMs: Long = 0L) {
 
 @Composable
 fun TrickTargetChip(won: Int, target: Int) {
+    val strings = LocalDakStrings.current
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
@@ -591,7 +594,7 @@ fun TrickTargetChip(won: Int, target: Int) {
             .padding(horizontal = 6.dp, vertical = 1.dp),
     ) {
         Text(
-            text = "$won/$target",
+            text = "${strings.num(won)}/${strings.num(target)}",
             color = Color(0xFFE8F3EC),
             style = DakTabularStyle,
             fontSize = 9.5.sp,
@@ -630,11 +633,12 @@ fun AnimatedBidStatusPill(
 
 @Composable
 fun BidStatusPill(bidEntry: BidEntry) {
+    val strings = LocalDakStrings.current
     val isBid = bidEntry.action == BidActionType.BID
     val text = when {
-        !isBid -> "Pass"
-        bidEntry.isAutoSeven -> "Bid 7"
-        else -> "Bid ${bidEntry.amount ?: 7}"
+        !isBid -> strings.passPlain
+        bidEntry.isAutoSeven -> strings.bidAmountLabel(7)
+        else -> strings.bidAmountLabel(bidEntry.amount ?: 7)
     }
     Box(
         modifier = Modifier

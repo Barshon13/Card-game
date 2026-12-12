@@ -86,6 +86,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -111,6 +117,7 @@ import com.barshon.dak.engine.TrickPlay
 import com.barshon.dak.engine.TrickResolution
 import com.barshon.dak.engine.TrumpState
 import com.barshon.dak.network.AdManager
+import com.barshon.dak.network.userMessage
 import com.barshon.dak.ui.components.AnimatedBidStatusPill
 import com.barshon.dak.ui.components.AvatarPortrait
 import com.barshon.dak.ui.components.ChatReactionPill
@@ -151,6 +158,7 @@ fun GameTableScreen(
     onRewardedOfflineUndo: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val strings = LocalDakStrings.current
     var lastTrickOpen by remember { mutableStateOf(false) }
     var quickChatOpen by remember { mutableStateOf(false) }
 
@@ -261,7 +269,7 @@ fun GameTableScreen(
         ) {
             HudCircleButton(
                 icon = Icons.Rounded.ChevronLeft,
-                contentDescription = "Home",
+                contentDescription = strings.homeLabel,
                 onClick = onBack,
                 panelColors = panelColors,
             )
@@ -279,7 +287,7 @@ fun GameTableScreen(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .dakPressScale(historyInteraction, enabled = hasLastTrick)
-                    .size(34.dp)
+                    .size(44.dp)
                     .shadow(if (hasLastTrick) 5.dp else 0.dp, CircleShape)
                     .clip(CircleShape)
                     .background(
@@ -304,7 +312,7 @@ fun GameTableScreen(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.History,
-                    contentDescription = "Last Trick",
+                    contentDescription = strings.lastTrickLabel,
                     tint = if (hasLastTrick) panelColors.ink else panelColors.muted,
                     modifier = Modifier.size(17.dp),
                 )
@@ -312,7 +320,6 @@ fun GameTableScreen(
 
             // 2. Scoreboard Pill (X | Y • Target N)
             val scoreboardInteraction = remember { MutableInteractionSource() }
-            val strings = LocalDakStrings.current
             val scoreX = state.cumulativePoints[TeamId.X] ?: 0
             val scoreY = state.cumulativePoints[TeamId.Y] ?: 0
             val targetPts = state.matchTargetScore.coerceIn(15, 500)
@@ -321,7 +328,7 @@ fun GameTableScreen(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
                     .dakPressScale(scoreboardInteraction)
-                    .height(34.dp)
+                    .height(44.dp)
                     .shadow(5.dp, RoundedCornerShape(50))
                     .clip(RoundedCornerShape(50))
                     .background(panelColors.fill)
@@ -335,12 +342,12 @@ fun GameTableScreen(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Description,
-                    contentDescription = "Scoreboard",
+                    contentDescription = strings.scoreboardLabel,
                     tint = panelColors.accent,
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
-                    text = "$scoreX | $scoreY",
+                    text = "${strings.num(scoreX)} | ${strings.num(scoreY)}",
                     color = panelColors.ink,
                     style = DakTabularStyle,
                     fontSize = 11.5.sp,
@@ -349,7 +356,7 @@ fun GameTableScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "(${strings.targetShortLabel} $targetPts)",
+                    text = "(${strings.targetShortLabel} ${strings.num(targetPts)})",
                     color = panelColors.muted,
                     style = DakTabularStyle,
                     fontSize = 10.sp,
@@ -362,7 +369,7 @@ fun GameTableScreen(
             if (isPrivateMode && state.privateRoom.isConnected) {
                 HudCircleButton(
                     icon = Icons.Rounded.ChatBubbleOutline,
-                    contentDescription = "Quick Chat",
+                    contentDescription = strings.quickChatLabel,
                     onClick = {
                         lastTrickOpen = false
                         quickChatOpen = !quickChatOpen
@@ -378,7 +385,7 @@ fun GameTableScreen(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .dakPressScale(shieldInteraction)
-                        .size(28.dp)
+                        .size(44.dp)
                         .shadow(4.dp, CircleShape)
                         .clip(CircleShape)
                         .background(Color(0xFF06291A).copy(alpha = 0.90f))
@@ -389,14 +396,14 @@ fun GameTableScreen(
                         ) {
                             Toast.makeText(
                                 context,
-                                "Online Privacy Active: Screenshots blocked",
+                                strings.privacyActiveToast,
                                 Toast.LENGTH_SHORT,
                             ).show()
                         },
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Security,
-                        contentDescription = "Online Privacy Active",
+                        contentDescription = strings.privacyActiveLabel,
                         tint = Color(0xFF86EFAC),
                         modifier = Modifier.size(15.dp),
                     )
@@ -406,12 +413,52 @@ fun GameTableScreen(
             // 5. Info Icon (Rules)
             HudCircleButton(
                 icon = Icons.Rounded.Info,
-                contentDescription = "Rules",
+                contentDescription = strings.rules,
                 onClick = onOpenRules,
                 panelColors = panelColors,
             )
 
-            // 5b. 1-Time Offline Single-Player Undo (Rewarded Video Ad)
+            // 5b. 1-Time Offline Single-Player Undo (Rewarded Video Ad).
+            // While ads are off / consent denied / no unit ID, the chip
+            // still shows — honestly locked — instead of vanishing or
+            // promising an ad that can never load.
+            if (
+                state.matchMode == MatchMode.OFFLINE &&
+                state.phase == GamePhase.TRICK_PLAY &&
+                state.canOfferOfflineRewardedUndo &&
+                !rewardedUndoEnabled
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(Color(0xFF1A2E24))
+                        .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(15.dp))
+                        .clickable {
+                            Toast.makeText(
+                                context,
+                                strings.adUnavailable,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = strings.undoLockedLabel,
+                        tint = Color(0xFF9FB8AA),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = strings.undoLockedLabel,
+                        color = Color(0xFF9FB8AA),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+            }
             if (
                 state.matchMode == MatchMode.OFFLINE &&
                 state.phase == GamePhase.TRICK_PLAY &&
@@ -423,7 +470,7 @@ fun GameTableScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier
-                        .height(30.dp)
+                        .height(44.dp)
                         .dakPressScale(undoInteraction)
                         .shadow(4.dp, RoundedCornerShape(15.dp))
                         .clip(RoundedCornerShape(15.dp))
@@ -444,14 +491,17 @@ fun GameTableScreen(
                                     onRewardedOfflineUndo()
                                     Toast.makeText(
                                         context,
-                                        "Move undone! Play another card.",
+                                        strings.moveUndoneToast,
                                         Toast.LENGTH_SHORT,
                                     ).show()
                                 },
-                                onUnavailable = {
+                                onUnavailable = { reason ->
+                                    Toast.makeText(context, reason.userMessage(strings), Toast.LENGTH_SHORT).show()
+                                },
+                                onDismissedWithoutReward = {
                                     Toast.makeText(
                                         context,
-                                        "Rewarded video ad is loading — please try again in a moment.",
+                                        strings.adClosedNoUnlock,
                                         Toast.LENGTH_SHORT,
                                     ).show()
                                 },
@@ -461,12 +511,12 @@ fun GameTableScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.History,
-                        contentDescription = "Undo Move (Watch Ad)",
+                        contentDescription = strings.undoLabel,
                         tint = DakColors.GoldBright,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = "UNDO (AD)",
+                        text = strings.undoLabel,
                         color = Color.White,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Black,
@@ -478,7 +528,7 @@ fun GameTableScreen(
             if (state.matchMode == MatchMode.OFFLINE && state.phase != GamePhase.TITLE) {
                 HudCircleButton(
                     icon = Icons.Rounded.Pause,
-                    contentDescription = "Pause",
+                    contentDescription = strings.pauseLabel,
                     onClick = onOpenPause,
                     panelColors = panelColors,
                 )
@@ -487,7 +537,7 @@ fun GameTableScreen(
             // 7. Settings Icon
             HudCircleButton(
                 icon = Icons.Rounded.Settings,
-                contentDescription = "Settings",
+                contentDescription = strings.settings,
                 onClick = onOpenSettings,
                 panelColors = panelColors,
             )
@@ -524,7 +574,7 @@ fun GameTableScreen(
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
                     Text(
-                        text = "🛡 ${alert.username} tried to take a screenshot!",
+                        text = strings.screenshotToast(alert.username),
                         color = Color.White,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Black,
@@ -739,7 +789,7 @@ fun GameTableScreen(
                                 .padding(horizontal = 14.dp, vertical = 6.dp),
                         ) {
                             Text(
-                                text = "Sending move to host…",
+                                text = strings.sendingMove,
                                 color = panelColors.accent,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -772,12 +822,12 @@ fun GameTableScreen(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Lock,
-                    contentDescription = "Select Trump",
+                    contentDescription = strings.selectTrumpLabel,
                     tint = panelColors.accent,
                     modifier = Modifier.size(13.dp),
                 )
                 Text(
-                    text = "Select Trump",
+                    text = strings.selectTrumpLabel,
                     color = panelColors.ink,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -813,9 +863,9 @@ fun GameTableScreen(
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = "YOUR TURN",
+                        text = strings.yourTurn,
                         color = Color(0xFF261403),
-                        fontSize = 8.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.8.sp,
                         maxLines = 1,
@@ -869,7 +919,7 @@ fun GameTableScreen(
                         )
                         teamTargetFor(bottomSeat.team)?.let { target ->
                             Text(
-                                text = "${state.roundTricksWon[bottomSeat.team] ?: 0}/$target",
+                                text = "${strings.num(state.roundTricksWon[bottomSeat.team] ?: 0)}/${strings.num(target)}",
                                 color = Color(0xFF9ED0B6),
                                 style = DakTabularStyle,
                                 fontSize = 9.5.sp,
@@ -1015,14 +1065,20 @@ private fun QuickChatPopup(
                         }
                     }
                 }
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = strings.close,
-                    tint = Color.White.copy(alpha = 0.8f),
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(18.dp)
-                        .clickable(onClick = onClose),
-                )
+                        .size(44.dp)
+                        .clickable(onClick = onClose)
+                        .semantics { contentDescription = strings.close; role = Role.Button },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.8f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
 
@@ -1253,6 +1309,7 @@ private fun TopLeftTrumpSlot(
     onShowTrump: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val strings = LocalDakStrings.current
     var peekingOwnTrump by remember(trump.hiddenCard?.id, trump.isRevealed) { mutableStateOf(false) }
 
     val canHumanPeek = !trump.isRevealed &&
@@ -1311,9 +1368,9 @@ private fun TopLeftTrumpSlot(
                         .padding(horizontal = 6.dp, vertical = 1.dp),
                 ) {
                     Text(
-                        text = "TRUMP",
+                        text = strings.trumpLabel,
                         color = panelColors.ink,
-                        fontSize = 7.sp,
+                        fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.7.sp,
                         maxLines = 1,
@@ -1346,18 +1403,19 @@ private fun TopLeftTrumpSlot(
                                 indication = null,
                                 onClick = onShowTrump,
                             )
-                            .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                            .height(44.dp)
+                            .padding(horizontal = 12.dp, vertical = 2.5.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Visibility,
-                            contentDescription = "Show Trump",
+                            contentDescription = strings.showTrumpLabel,
                             tint = Color(0xFF261403),
                             modifier = Modifier.size(11.dp),
                         )
                         Text(
-                            text = "Show",
+                            text = strings.showTrumpLabel,
                             color = Color(0xFF261403),
-                            fontSize = 9.sp,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                         )
@@ -1377,18 +1435,19 @@ private fun TopLeftTrumpSlot(
                                 interactionSource = peekInteraction,
                                 indication = null,
                             ) { peekingOwnTrump = !peekingOwnTrump }
-                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                            .height(44.dp)
+                            .padding(horizontal = 10.dp, vertical = 1.5.dp),
                     ) {
                         Icon(
                             imageVector = if (peekingOwnTrump) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                            contentDescription = if (peekingOwnTrump) "Hide" else "Peek",
+                            contentDescription = if (peekingOwnTrump) strings.hideLabel else strings.peekLabel,
                             tint = panelColors.ink,
                             modifier = Modifier.size(9.5.dp),
                         )
                         Text(
-                            text = if (peekingOwnTrump) "Hide" else "Peek",
+                            text = if (peekingOwnTrump) strings.hideLabel else strings.peekLabel,
                             color = panelColors.ink,
-                            fontSize = 7.5.sp,
+                            fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                         )
@@ -1410,14 +1469,14 @@ private fun TopLeftTrumpSlot(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Lock,
-                            contentDescription = "Select Trump",
+                            contentDescription = strings.selectTrumpLabel,
                             tint = panelColors.accent,
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
-                            text = "TRUMP",
+                            text = strings.trumpLabel,
                             color = panelColors.ink,
-                            fontSize = 6.5.sp,
+                            fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                         )
@@ -1898,12 +1957,12 @@ private fun BiddingPanel(
     onBid: (Int) -> Unit,
     onPass: () -> Unit,
 ) {
+    val strings = LocalDakStrings.current
     val minAllowed = if (highestBid == null) 7 else highestBid + 1
     val statusText = when {
-        isAutoSevenMandatory -> "Forced: 7"
-        highestBid != null && !highestBidderName.isNullOrBlank() -> "Current: $highestBid ($highestBidderName)"
-        highestBid != null -> "Current: $highestBid"
-        else -> "Min Bid: 7"
+        isAutoSevenMandatory -> strings.forcedSeven
+        highestBid != null -> strings.currentBidLabel(highestBid, highestBidderName)
+        else -> strings.minBidLabel(7)
     }
 
     Column(
@@ -1924,9 +1983,9 @@ private fun BiddingPanel(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
-                text = "YOUR BID",
+                text = strings.yourBid,
                 color = panelColors.accent,
-                fontSize = 11.5.sp,
+                fontSize = 12.5.sp,
                 fontWeight = FontWeight.Black,
                 letterSpacing = 1.4.sp,
                 maxLines = 1,
@@ -1949,7 +2008,7 @@ private fun BiddingPanel(
                     text = statusText,
                     color = if (isAutoSevenMandatory) panelColors.accent else panelColors.muted,
                     style = DakTabularStyle,
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1975,7 +2034,13 @@ private fun BiddingPanel(
                     modifier = Modifier
                         .weight(1f)
                         .dakPressScale(chipInteraction, enabled = enabled)
-                        .height(36.dp)
+                        .height(44.dp)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = strings.bidChipLabel(value, enabled)
+                            role = Role.Button
+                            selected = isRecommended
+                            stateDescription = if (enabled) strings.playableLabel else strings.notPlayableLabel
+                        }
                         .graphicsLayer { alpha = if (enabled) 1f else 0.30f }
                         .then(
                             if (isRecommended) {
@@ -2004,7 +2069,7 @@ private fun BiddingPanel(
                         )
                 ) {
                     Text(
-                        text = value.toString(),
+                        text = strings.num(value),
                         color = if (isRecommended) panelColors.accent else panelColors.ink,
                         style = DakTabularStyle,
                         fontSize = 13.sp,
@@ -2025,11 +2090,15 @@ private fun BiddingPanel(
             modifier = Modifier
                 .fillMaxWidth(0.56f)
                 .dakPressScale(passInteraction, enabled = canPass)
-                .height(33.dp)
+                .height(44.dp)
                 .graphicsLayer { alpha = if (canPass) 1f else 0.30f }
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF7F1D1D))
                 .border(1.dp, Color(0xFFEF4444), RoundedCornerShape(12.dp))
+                .semantics(mergeDescendants = true) {
+                    contentDescription = if (canPass) strings.passLabel else strings.forcedSeven
+                    role = Role.Button
+                }
                 .clickable(
                     interactionSource = passInteraction,
                     indication = null,
@@ -2038,7 +2107,7 @@ private fun BiddingPanel(
                 ),
         ) {
             Text(
-                text = if (canPass) "PASS" else "Forced: 7",
+                text = if (canPass) strings.passLabel else strings.forcedSeven,
                 color = Color.White,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Black,
@@ -2056,6 +2125,7 @@ private fun LastTrickFloatingCard(
     playerNames: Map<SeatId, String>,
     onClose: () -> Unit,
 ) {
+    val strings = LocalDakStrings.current
     Column(
         modifier = Modifier
             .shadow(14.dp, RoundedCornerShape(14.dp))
@@ -2070,21 +2140,27 @@ private fun LastTrickFloatingCard(
             modifier = Modifier.width(210.dp),
         ) {
             Text(
-                text = "Last Trick #${lastTrick.trickNumber}",
+                text = strings.lastTrickNumber(lastTrick.trickNumber),
                 color = DakColors.GoldSoft,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = "Close",
-                tint = Color.White.copy(alpha = 0.75f),
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(16.dp)
-                    .clickable(onClick = onClose),
-            )
+                    .size(44.dp)
+                    .clickable(onClick = onClose)
+                    .semantics { contentDescription = strings.close; role = Role.Button },
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.75f),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
         Spacer(modifier = Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2163,7 +2239,9 @@ private fun BottomPlayerHand(
             }
             count <= 5 -> 54.dp
             count <= 9 -> 44.dp
-            else -> 39.dp
+            // 42dp exposed strip (was 39) when the fan width allows it;
+            // maxAvailable below still caps the step on narrow windows.
+            else -> 42.dp
         }
         val stepDp: Dp = if (count <= 1) {
             0.dp
@@ -2323,6 +2401,8 @@ private fun FannedHandCardItem(
             highlightGold = isSelected || isHumanHideTrumpTurn,
             dimmed = isIllegalDimmed,
             playable = isPlayable,
+            selected = isSelected,
+            announcePlayable = true,
             width = cardWidth,
             height = cardHeight,
             onClick = rememberedTap,
