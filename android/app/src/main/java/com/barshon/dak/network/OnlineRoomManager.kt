@@ -121,6 +121,12 @@ class OnlineRoomManager(
     // fresh one and overwrite fresh presence with stale `online=false` — the
     // host would see the "Reconnecting..." pill flap with zero socket drops.
     private val lobbySyncScope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
+    // Gameplay dispatch (moves / checkpoint / private hand / guest actions)
+    // must also be SERIAL: on multi-threaded bgScope a checkpoint could be
+    // enqueued into the VM before the Hide/Wave moves it already includes,
+    // poisoning the guest seq gate and freezing the guest in HIDE_TRUMP
+    // (nobody could click/play cards).
+    private val gameplayScope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
 
     private var activeRoomRef: DatabaseReference? = null
     private var activePlayerPresenceRef: DatabaseReference? = null
@@ -2047,7 +2053,7 @@ class OnlineRoomManager(
                 val payload = snapshot.getValue(String::class.java) ?: return
                 snapshot.ref.removeValue()
                 if (!OnlineProtocol.isPacketSizeOk(payload)) return
-                bgScope.launch { onPayload(payload) }
+                gameplayScope.launch { onPayload(payload) }
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
             override fun onChildRemoved(snapshot: DataSnapshot) {}
@@ -2074,7 +2080,7 @@ class OnlineRoomManager(
         val hListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val json = snapshot.getValue(String::class.java) ?: return
-                bgScope.launch {
+                gameplayScope.launch {
                     onPrivateHandReceived(json)
                 }
             }
@@ -2093,7 +2099,7 @@ class OnlineRoomManager(
                 val stateJson = snapshot.getValue(String::class.java) ?: return
                 if (stateJson.isBlank() || stateJson == lastDispatchedStateJson) return
                 lastDispatchedStateJson = stateJson
-                bgScope.launch {
+                gameplayScope.launch {
                     onStateReceived(stateJson)
                 }
             }
@@ -2115,7 +2121,7 @@ class OnlineRoomManager(
                 if (!seenMoveKeys.add(key)) return
                 val moveJson = snapshot.getValue(String::class.java) ?: return
                 val seq = key.toLongOrNull() ?: 0L
-                bgScope.launch {
+                gameplayScope.launch {
                     onMoveAdded(seq, moveJson)
                 }
             }
@@ -2138,7 +2144,7 @@ class OnlineRoomManager(
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
                 val json = snapshot.getValue(String::class.java) ?: return
                 snapshot.ref.removeValue()
-                bgScope.launch {
+                gameplayScope.launch {
                     onActionRejected(json)
                 }
             }

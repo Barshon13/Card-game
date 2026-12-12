@@ -176,6 +176,16 @@ object OnlineProtocol {
         seq in 1..MAX_MOVE_SEQ && seq > lastAppliedSeq &&
             (lastAppliedSeq <= 0L || seq - lastAppliedSeq <= 10_000L)
 
+    /**
+     * A RoundDeal whose seq is at/below what the guest already applied
+     * means the host restarted its move sequence (new round on an older
+     * build, host app restart, migration). Without accepting it as a
+     * restart, the guest drops the deal and every following move/checkpoint
+     * (seq gate) and nobody can play a card.
+     */
+    fun isMoveSeqRestart(seq: Long, lastAppliedSeq: Long): Boolean =
+        seq in 1..MAX_MOVE_SEQ && lastAppliedSeq > 0L && seq <= lastAppliedSeq
+
     fun sanitizeDisplayName(raw: String?, fallback: String): String =
         raw?.trim()?.take(MAX_NAME_CHARS)?.takeIf { it.isNotBlank() } ?: fallback
 

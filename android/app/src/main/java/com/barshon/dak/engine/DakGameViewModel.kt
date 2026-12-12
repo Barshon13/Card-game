@@ -3198,14 +3198,46 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
             // If live move streaming is already equal to or ahead of this checkpoint AND it isn't a summary/match-over
             // transition, ignore redundant public-state re-application so local animations never stutter!
+            // Host seq restart (new round/host restart): a round-start
+            // checkpoint with a lower moveSeq is authoritative, not stale.
+            // Accept it and rebase the guest seq gate instead of dropping
+            // every following move (cards unclickable for everyone).
+            val isSeqRestartCheckpoint = OnlineProtocol.isMoveSeqRestart(
+                incomingMoveSeq,
+                lastAppliedMoveSeq,
+            ) && parsedPhase in setOf(
+                GamePhase.DEALING_WAVE_1,
+                GamePhase.BIDDING,
+                GamePhase.HIDE_TRUMP,
+                GamePhase.TRICK_PLAY,
+            )
+            val isTrickPlayHealCheckpoint = parsedPhase == GamePhase.TRICK_PLAY &&
+                prevSnapshot.phase in setOf(
+                    GamePhase.HIDE_TRUMP,
+                    GamePhase.DEALING_WAVE_2,
+                    GamePhase.DEALING_WAVE_3,
+                )
             if (incomingMoveSeq > 0L &&
                 incomingMoveSeq <= lastAppliedMoveSeq &&
+                !isSeqRestartCheckpoint &&
+                !isTrickPlayHealCheckpoint &&
                 parsedPhase !in setOf(GamePhase.ROUND_SUMMARY, GamePhase.MATCH_OVER) &&
                 prevSnapshot.phase != GamePhase.TITLE
             ) {
                 return@launch
             }
-            if (incomingMoveSeq > lastAppliedMoveSeq) {
+            // A transitional checkpoint (HIDE_TRUMP / dealing waves) can
+            // already carry the NEXT move's seq; advancing the move gate
+            // from it would drop that Hide/Wave move when it arrives and
+            // freeze the guest. Only settled phases advance the gate.
+            val isTransitionalCheckpoint = parsedPhase in setOf(
+                GamePhase.HIDE_TRUMP,
+                GamePhase.DEALING_WAVE_2,
+                GamePhase.DEALING_WAVE_3,
+            )
+            if (isSeqRestartCheckpoint ||
+                (incomingMoveSeq > lastAppliedMoveSeq && !isTransitionalCheckpoint)
+            ) {
                 lastAppliedMoveSeq = incomingMoveSeq
             }
 
@@ -3407,6 +3439,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
             val move = DakSyncCodec.decodeAuthorityMove(moveJson) ?: return@launch
             val effectiveSeq = if (move.seq > 0L) move.seq else keySeq
+            if (move is DakSyncCodec.AuthorityMove.RoundDeal &&
+                OnlineProtocol.isMoveSeqRestart(effectiveSeq, lastAppliedMoveSeq)
+            ) {
+                // Host restarted its move seq: rebase instead of dropping
+                // the deal and the whole round.
+                lastAppliedMoveSeq = 0L
+            }
             if (!OnlineProtocol.isPlausibleMoveSeq(effectiveSeq, lastAppliedMoveSeq)) {
                 return@launch
             }
@@ -3511,6 +3550,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         isTrickResolving = false,
                         isWaitingForHostAck = false,
                         pendingActionSeq = 0L,
+                        // An offline pause must never freeze an online match:
+                        // isHuman*Turn requires !isPaused.
+                        isPaused = false,
                         roundSummaryDeadlineMs = 0L,
                         roundTricksWon = mapOf(TeamId.X to 0, TeamId.Y to 0),
                         cumulativePoints = if (move.keepHistory) curr.cumulativePoints else mapOf(TeamId.X to 0, TeamId.Y to 0),
@@ -3527,6 +3569,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
                 ensureHostMigrationWatchdog()
 
+                val seqAtDealAnimStart = lastAppliedMoveSeq
                 clientAnimJob = viewModelScope.launch {
                     order.forEachIndexed { seatIdx, seat ->
                         val packet = wave1BySeat[seat].orEmpty()
@@ -3559,6 +3602,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     delay(220L)
+                    if (lastAppliedMoveSeq != seqAtDealAnimStart) {
+                        // Newer moves already advanced bidding while the
+                        // deal animation waited; never rewind the turn.
+                        _uiState.update { it.copy(dealFlights = emptyList()) }
+                        return@launch
+                    }
                     val firstBidder = dealer.nextRightSeat()
                     val timer = buildClientTurnTimer(firstBidder, GamePhase.BIDDING, "r${move.round}i0")
                     _uiState.update {
@@ -3728,6 +3777,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val dealOrder = DakRulesAndAi.getOrderStartingRightOf(dealerSeat)
                 val queue = move.cards32.toMutableList()
                 val redactedDeal = queue.isEmpty()
+                val seqAtWaveAnimStart = lastAppliedMoveSeq
                 clientAnimJob = viewModelScope.launch {
                     delay(320L)
                     _uiState.update { it.copy(phase = GamePhase.DEALING_WAVE_2) }
@@ -3746,6 +3796,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             delay(100L)
                             waitedMs += 100L
                         }
+                    }
+                    if (lastAppliedMoveSeq != seqAtWaveAnimStart) {
+                        // Play moves already advanced the turn while the
+                        // wave animation waited; never rewind to firstLeader.
+                        _uiState.update { it.copy(dealFlights = emptyList()) }
+                        return@launch
                     }
                     val bidder = _uiState.value.highestBidder ?: dealerSeat
                     val firstLeader = bidder.nextRightSeat()
@@ -6673,8 +6729,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 onlineRoomManager.clearMovesForNewRound(room.roomCode)
                 prefsRepo.saveHostDeckBackupSync(DakSyncCodec.encodeDeckList(deckQueue))
             }
-            hostMoveSeq.set(0L)
-            lastAppliedMoveSeq = 0L
+            // Move seq stays MONOTONIC across rounds: resetting it here
+            // made guests drop the RoundDeal + every later move/checkpoint
+            // at their seq gate (seq <= lastApplied), so nobody could play.
             // Broadcast the round-start move BEFORE local deal animation.
             // Online this is a redacted RoundDeal (no seed/cards, P0-1);
             // Bluetooth keeps the deterministic StartRound packet.
