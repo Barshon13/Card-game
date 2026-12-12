@@ -120,6 +120,10 @@ dependencies {
 
     // Google Play In-App Updates API (Immediate & Flexible update flows)
     implementation("com.google.android.play:app-update-ktx:2.1.0")
+    // app-update-ktx 2.1.0 pulls androidx.fragment:fragment:1.1.0 transitively,
+    // which Play Console flags as an outdated SDK. Pin a current fragment so
+    // Gradle resolves 1.8.9 in the release runtime instead.
+    implementation("androidx.fragment:fragment:1.8.9")
 
     // Google Nearby Connections for 1-Tap Offline Bluetooth / Nearby (P2P_STAR) multiplayer
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
