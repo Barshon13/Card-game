@@ -332,4 +332,99 @@ class RemoteAdsManagerTest {
             interstitialCooldownRemainingMs(wall, 500_000L, wall + 999_000L, 900_000L, 180),
         )
     }
+
+    @Test
+    fun `rewarded cooldown and daily cap default when fields missing`() {
+        val cfg = RemoteAdsManager.parseJson("{}")
+        assertEquals(900, cfg.rewardedCooldownSec)
+        assertEquals(8, cfg.rewardedDailyCap)
+        assertEquals(900, RemoteAdConfig().rewardedCooldownSec)
+        assertEquals(8, RemoteAdConfig().rewardedDailyCap)
+    }
+
+    @Test
+    fun `rewarded cooldown and daily cap parse and clamp`() {
+        val cfg = RemoteAdsManager.parseJson(
+            """{"rewardedCooldownSec": 600, "rewardedDailyCap": 5}""",
+        )
+        assertEquals(600, cfg.rewardedCooldownSec)
+        assertEquals(5, cfg.rewardedDailyCap)
+        // Explicit 0 cooldown is honored; absurd values clamp to one day.
+        assertEquals(
+            0,
+            RemoteAdsManager.parseJson("""{"rewardedCooldownSec": 0}""").rewardedCooldownSec,
+        )
+        assertEquals(
+            86_400,
+            RemoteAdsManager.parseJson("""{"rewardedCooldownSec": 999999}""").rewardedCooldownSec,
+        )
+        // Fail-safe cap: non-positive means the default, never unlimited.
+        assertEquals(
+            8,
+            RemoteAdsManager.parseJson("""{"rewardedDailyCap": 0}""").rewardedDailyCap,
+        )
+        assertEquals(
+            8,
+            RemoteAdsManager.parseJson("""{"rewardedDailyCap": -3}""").rewardedDailyCap,
+        )
+        assertEquals(
+            100,
+            RemoteAdsManager.parseJson("""{"rewardedDailyCap": 500}""").rewardedDailyCap,
+        )
+    }
+
+    @Test
+    fun `rewarded cooldown and daily cap round trip through cache json`() {
+        val original = RemoteAdConfig(rewardedCooldownSec = 600, rewardedDailyCap = 5)
+        val restored = RemoteAdsManager.parseJson(original.toJsonString())
+        assertEquals(600, restored.rewardedCooldownSec)
+        assertEquals(5, restored.rewardedDailyCap)
+    }
+
+    @Test
+    fun `rewarded cooldown remaining uses monotonic delta and expires`() {
+        val wall = 1_700_000_000_000L
+        // Shown 5 min ago, 15 min cooldown: 10 min remain even if the
+        // wall clock was wound forward meanwhile.
+        assertEquals(
+            600_000L,
+            rewardedCooldownRemainingMs(wall, 500_000L, wall + 86_400_000L, 800_000L, 900),
+        )
+        // Cooldown fully elapsed / never shown / explicitly off.
+        assertEquals(
+            0L,
+            rewardedCooldownRemainingMs(wall, 500_000L, wall + 900_000L, 1_400_000L, 900),
+        )
+        assertEquals(0L, rewardedCooldownRemainingMs(0L, 0L, wall, 10_000L, 900))
+        assertEquals(
+            0L,
+            rewardedCooldownRemainingMs(wall, 500_000L, wall, 500_000L, 0),
+        )
+    }
+
+    @Test
+    fun `rewarded daily cap blocks at cap and resets next day`() {
+        assertFalse(rewardedDailyCapReached("2026-12-13", 7, "2026-12-13", 8))
+        assertTrue(rewardedDailyCapReached("2026-12-13", 8, "2026-12-13", 8))
+        assertTrue(rewardedDailyCapReached("2026-12-13", 9, "2026-12-13", 8))
+        // Yesterday's count never blocks today; no stored state is fine.
+        assertFalse(rewardedDailyCapReached("2026-12-12", 8, "2026-12-13", 8))
+        assertFalse(rewardedDailyCapReached(null, 0, "2026-12-13", 8))
+        // Fail-safe: non-positive cap means the default 8.
+        assertTrue(rewardedDailyCapReached("2026-12-13", 8, "2026-12-13", 0))
+        assertFalse(rewardedDailyCapReached("2026-12-13", 7, "2026-12-13", 0))
+    }
+
+    @Test
+    fun `next rewarded daily state increments today and resets tomorrow`() {
+        assertEquals(
+            "2026-12-13" to 4,
+            nextRewardedDailyState("2026-12-13", 3, "2026-12-13"),
+        )
+        assertEquals(
+            "2026-12-14" to 1,
+            nextRewardedDailyState("2026-12-13", 8, "2026-12-14"),
+        )
+        assertEquals("2026-12-13" to 1, nextRewardedDailyState(null, 0, "2026-12-13"))
+    }
 }

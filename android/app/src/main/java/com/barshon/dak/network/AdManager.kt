@@ -30,6 +30,8 @@ enum class RewardedUnavailableReason {
     LOAD_FAILED,
     SHOW_FAILED,
     NO_ACTIVITY,
+    COOLDOWN,
+    DAILY_CAP,
 }
 
 /** Honest, specific toast text for each unavailable reason, in the app language. */
@@ -45,6 +47,8 @@ fun RewardedUnavailableReason.userMessage(
     RewardedUnavailableReason.LOAD_FAILED,
     RewardedUnavailableReason.SHOW_FAILED,
     -> strings.adLoadFailToast
+    RewardedUnavailableReason.COOLDOWN -> strings.adCooldownToast
+    RewardedUnavailableReason.DAILY_CAP -> strings.adDailyCapToast
 }
 
 /**
@@ -70,6 +74,58 @@ fun interstitialCooldownRemainingMs(
     }
     return (cooldownMs - deltaMs).coerceAtLeast(0L)
 }
+
+/**
+ * Milliseconds left of the rewarded-ad cooldown (minimum gap between two
+ * shown rewarded ads, IVT safety). Same clock rules as the interstitial
+ * cooldown: monotonic delta preferred, wall-clock fallback clamped.
+ */
+fun rewardedCooldownRemainingMs(
+    lastShownWallMs: Long,
+    lastShownElapsedMs: Long,
+    nowWallMs: Long,
+    nowElapsedMs: Long,
+    cooldownSec: Int,
+): Long = interstitialCooldownRemainingMs(
+    lastShownWallMs = lastShownWallMs,
+    lastShownElapsedMs = lastShownElapsedMs,
+    nowWallMs = nowWallMs,
+    nowElapsedMs = nowElapsedMs,
+    cooldownSec = cooldownSec,
+)
+
+/**
+ * True when today's shown-rewarded count has reached the daily cap.
+ * A stored count from a previous day never blocks today. Fail-safe: a
+ * non-positive [dailyCap] means the default cap, never "unlimited".
+ */
+fun rewardedDailyCapReached(
+    storedDayKey: String?,
+    storedCount: Int,
+    todayKey: String,
+    dailyCap: Int,
+): Boolean {
+    val cap = if (dailyCap <= 0) RemoteAdConfig.DEFAULT_REWARDED_DAILY_CAP else dailyCap
+    if (storedDayKey != todayKey) return false
+    return storedCount >= cap
+}
+
+/**
+ * `(dayKey, count)` after one more rewarded ad is shown today: increments
+ * today's count, or resets to 1 when the stored count is from another day.
+ */
+fun nextRewardedDailyState(
+    storedDayKey: String?,
+    storedCount: Int,
+    todayKey: String,
+): Pair<String, Int> =
+    if (storedDayKey == todayKey) todayKey to (storedCount.coerceAtLeast(0) + 1)
+    else todayKey to 1
+
+/** Local calendar-day key (`yyyy-MM-dd`) for the rewarded daily cap. */
+fun rewardedDayKey(nowWallMs: Long): String =
+    java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        .format(java.util.Date(nowWallMs))
 
 /**
  * AdMob Manager (`AdManager`):
@@ -114,6 +170,25 @@ object AdManager {
     private const val PREFS_NAME = "dak_ad_state"
     private const val PREF_KEY_LAST_INTERSTITIAL_WALL_MS = "last_interstitial_shown_wall_ms"
     private const val PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS = "last_interstitial_shown_elapsed_ms"
+    private const val PREF_KEY_LAST_REWARDED_WALL_MS = "last_rewarded_shown_wall_ms"
+    private const val PREF_KEY_LAST_REWARDED_ELAPSED_MS = "last_rewarded_shown_elapsed_ms"
+    private const val PREF_KEY_REWARDED_DAY_KEY = "rewarded_shown_day_key"
+    private const val PREF_KEY_REWARDED_DAY_COUNT = "rewarded_shown_day_count"
+
+    @Volatile
+    private var lastRewardedShownWallMs: Long = 0L
+
+    @Volatile
+    private var lastRewardedShownElapsedMs: Long = 0L
+
+    @Volatile
+    private var rewardedDayKeyStored: String? = null
+
+    @Volatile
+    private var rewardedDayCount: Int = 0
+
+    @Volatile
+    private var rewardedStateLoadedFromPrefs: Boolean = false
 
     @Volatile
     private var rewardedAd: RewardedAd? = null
@@ -143,6 +218,7 @@ object AdManager {
         val cfg = RemoteAdsManager.config.value
         appContextRef = appContext
         loadPersistedInterstitialCooldown(appContext)
+        loadPersistedRewardedState(appContext)
         if (!RemoteAdsManager.configLoaded.value ||
             !cfg.anyAdMobPlacementEnabled || !ConsentManager.canRequestAds(appContext)
         ) {
@@ -219,6 +295,48 @@ object AdManager {
                 .edit()
                 .putLong(PREF_KEY_LAST_INTERSTITIAL_WALL_MS, lastInterstitialShownWallMs)
                 .putLong(PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS, lastInterstitialShownElapsedMs)
+                .apply()
+        }
+    }
+
+    /** Restores persisted rewarded cooldown/cap state once (restart-proof). */
+    private fun loadPersistedRewardedState(context: Context) {
+        if (rewardedStateLoadedFromPrefs) return
+        rewardedStateLoadedFromPrefs = true
+        runCatching {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            lastRewardedShownWallMs = prefs.getLong(PREF_KEY_LAST_REWARDED_WALL_MS, 0L)
+            lastRewardedShownElapsedMs = prefs.getLong(PREF_KEY_LAST_REWARDED_ELAPSED_MS, 0L)
+            rewardedDayKeyStored = prefs.getString(PREF_KEY_REWARDED_DAY_KEY, null)
+            rewardedDayCount = prefs.getInt(PREF_KEY_REWARDED_DAY_COUNT, 0)
+        }
+    }
+
+    /**
+     * Records one actually-shown rewarded ad (called from
+     * `onAdShowedFullScreenContent`, never on tap or load failure):
+     * starts the cooldown and increments today's daily-cap count.
+     */
+    private fun persistRewardedShown(context: Context) {
+        val nowWallMs = System.currentTimeMillis()
+        lastRewardedShownWallMs = nowWallMs
+        lastRewardedShownElapsedMs = SystemClock.elapsedRealtime()
+        val (dayKey, count) = nextRewardedDailyState(
+            storedDayKey = rewardedDayKeyStored,
+            storedCount = rewardedDayCount,
+            todayKey = rewardedDayKey(nowWallMs),
+        )
+        rewardedDayKeyStored = dayKey
+        rewardedDayCount = count
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(PREF_KEY_LAST_REWARDED_WALL_MS, lastRewardedShownWallMs)
+                .putLong(PREF_KEY_LAST_REWARDED_ELAPSED_MS, lastRewardedShownElapsedMs)
+                .putString(PREF_KEY_REWARDED_DAY_KEY, dayKey)
+                .putInt(PREF_KEY_REWARDED_DAY_COUNT, count)
                 .apply()
         }
     }
@@ -354,6 +472,7 @@ object AdManager {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
         appContextRef = appContext
+        loadPersistedRewardedState(appContext)
         if (!RemoteAdsManager.configLoaded.value || !cfg.isRewardedEnabled) {
             return
         }
@@ -435,12 +554,29 @@ object AdManager {
      */
     fun rewardedUnavailableReason(context: Context?): RewardedUnavailableReason? {
         val cfg = RemoteAdsManager.config.value
+        if (context != null) loadPersistedRewardedState(context)
+        val nowWallMs = System.currentTimeMillis()
         return when {
             !RemoteAdsManager.configLoaded.value || !cfg.isAdMobEnabled ||
                 !cfg.rewardedThemeEnabled -> RewardedUnavailableReason.ADS_DISABLED
             cfg.rewardedAdUnitId.isBlank() -> RewardedUnavailableReason.BLANK_UNIT_ID
             context != null && !ConsentManager.canRequestAds(context) ->
                 RewardedUnavailableReason.CONSENT_DENIED
+            // IVT safety: daily cap first (longer wait), then the minimum
+            // gap between shown rewarded ads. Both block even a loaded ad.
+            rewardedDailyCapReached(
+                storedDayKey = rewardedDayKeyStored,
+                storedCount = rewardedDayCount,
+                todayKey = rewardedDayKey(nowWallMs),
+                dailyCap = cfg.rewardedDailyCap,
+            ) -> RewardedUnavailableReason.DAILY_CAP
+            rewardedCooldownRemainingMs(
+                lastShownWallMs = lastRewardedShownWallMs,
+                lastShownElapsedMs = lastRewardedShownElapsedMs,
+                nowWallMs = nowWallMs,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+                cooldownSec = cfg.rewardedCooldownSec,
+            ) > 0L -> RewardedUnavailableReason.COOLDOWN
             rewardedAd != null -> null
             rewardedLoadFailed -> RewardedUnavailableReason.LOAD_FAILED
             else -> RewardedUnavailableReason.NOT_LOADED_YET
@@ -467,7 +603,11 @@ object AdManager {
         if (reason != null || ad == null) {
             // A tap after a load failure (or before the first load lands)
             // kicks an immediate retry instead of only saying "loading".
-            if (cfg.isRewardedEnabled && ConsentManager.canRequestAds(activity)) {
+            // Cooldown / daily-cap taps must NOT spin a preload-retry loop.
+            if (reason != RewardedUnavailableReason.COOLDOWN &&
+                reason != RewardedUnavailableReason.DAILY_CAP &&
+                cfg.isRewardedEnabled && ConsentManager.canRequestAds(activity)
+            ) {
                 rewardedRetryAttempt = 0
                 preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
             }
@@ -483,6 +623,8 @@ object AdManager {
         ad.fullScreenContentCallback = object : FullScreenContentCallback() {
             override fun onAdShowedFullScreenContent() {
                 _isFullscreenAdShowing.value = true
+                // Counts toward cooldown + daily cap only once actually shown.
+                persistRewardedShown(activity.applicationContext)
             }
 
             override fun onAdDismissedFullScreenContent() {
