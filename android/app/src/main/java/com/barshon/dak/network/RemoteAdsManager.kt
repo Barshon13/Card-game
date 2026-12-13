@@ -38,6 +38,8 @@ data class RemoteAdConfig(
     val showInterstitialAfterMatch: Boolean = false,
     val interstitialCooldownSec: Int = DEFAULT_INTERSTITIAL_COOLDOWN_SEC,
     val rewardedThemeEnabled: Boolean = false,
+    val rewardedCooldownSec: Int = DEFAULT_REWARDED_COOLDOWN_SEC,
+    val rewardedDailyCap: Int = DEFAULT_REWARDED_DAILY_CAP,
     val bannerAdUnitId: String = "",
     val interstitialAdUnitId: String = "",
     val rewardedAdUnitId: String = "",
@@ -89,6 +91,8 @@ data class RemoteAdConfig(
         .put("showInterstitialAfterMatch", showInterstitialAfterMatch)
         .put("interstitialCooldownSec", interstitialCooldownSec)
         .put("rewardedThemeEnabled", rewardedThemeEnabled)
+        .put("rewardedCooldownSec", rewardedCooldownSec)
+        .put("rewardedDailyCap", rewardedDailyCap)
         .put("bannerAdUnitId", bannerAdUnitId)
         .put("interstitialAdUnitId", interstitialAdUnitId)
         .put("rewardedAdUnitId", rewardedAdUnitId)
@@ -106,6 +110,28 @@ data class RemoteAdConfig(
 
     companion object {
         const val DEFAULT_INTERSTITIAL_COOLDOWN_SEC = 180
+
+        /** Minimum gap between two shown rewarded ads (15 min, IVT safety). */
+        const val DEFAULT_REWARDED_COOLDOWN_SEC = 900
+
+        /** Max rewarded ads shown per calendar day (IVT safety). */
+        const val DEFAULT_REWARDED_DAILY_CAP = 8
+
+        /**
+         * Clamps a remote `rewardedCooldownSec`: missing/invalid falls back
+         * to the default via the caller's fallback; an explicit 0 is
+         * honored (cooldown off), absurd values clamp to one day.
+         */
+        fun sanitizeRewardedCooldownSec(raw: Long): Int =
+            raw.coerceIn(0L, 86_400L).toInt()
+
+        /**
+         * Clamps a remote `rewardedDailyCap`. Fail-safe: a non-positive
+         * value means the default cap, never "unlimited".
+         */
+        fun sanitizeRewardedDailyCap(raw: Long): Int =
+            if (raw <= 0L) DEFAULT_REWARDED_DAILY_CAP else raw.coerceAtMost(100L).toInt()
+
         const val DEFAULT_UPDATE_TITLE = "Update Available"
         const val DEFAULT_UPDATE_MESSAGE =
             "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements."
@@ -471,6 +497,20 @@ object RemoteAdsManager {
             RemoteAdConfig.DEFAULT_INTERSTITIAL_COOLDOWN_SEC.toLong(),
         ).coerceIn(15L, 600L).toInt()
         val rewardedThemeEnabled = obj.optBoolean("rewardedThemeEnabled", false)
+        val rewardedCooldownSec = RemoteAdConfig.sanitizeRewardedCooldownSec(
+            readLong(
+                obj,
+                "rewardedCooldownSec",
+                RemoteAdConfig.DEFAULT_REWARDED_COOLDOWN_SEC.toLong(),
+            ),
+        )
+        val rewardedDailyCap = RemoteAdConfig.sanitizeRewardedDailyCap(
+            readLong(
+                obj,
+                "rewardedDailyCap",
+                RemoteAdConfig.DEFAULT_REWARDED_DAILY_CAP.toLong(),
+            ),
+        )
 
         val (minReq, latest) = RemoteAdConfig.sanitizeVersionCodes(
             minRequiredRaw = readVersionCode(obj, "minRequiredVersionCode", BuildConfig.VERSION_CODE),
@@ -494,6 +534,8 @@ object RemoteAdsManager {
             showInterstitialAfterMatch = obj.optBoolean("showInterstitialAfterMatch", false),
             interstitialCooldownSec = cooldownSec,
             rewardedThemeEnabled = rewardedThemeEnabled,
+            rewardedCooldownSec = rewardedCooldownSec,
+            rewardedDailyCap = rewardedDailyCap,
             bannerAdUnitId = bannerId,
             interstitialAdUnitId = interstitialId,
             rewardedAdUnitId = rewardedId,
