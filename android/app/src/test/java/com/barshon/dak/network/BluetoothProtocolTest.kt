@@ -66,6 +66,40 @@ class BluetoothProtocolTest {
     }
 
     @Test
+    fun reclaimAcceptsPreviousTokenWhenRotationPacketWasLost() {
+        val oldToken = BluetoothProtocol.generateReclaimToken()
+        val newToken = BluetoothProtocol.generateReclaimToken()
+        val oldHash = BluetoothProtocol.reclaimTokenHash(oldToken)
+        val newHash = BluetoothProtocol.reclaimTokenHash(newToken)
+        // Guest never received the rotated token: previous must reclaim.
+        assertTrue(BluetoothProtocol.reclaimTokenMatchesAny(oldToken, newHash, oldHash))
+        assertTrue(BluetoothProtocol.reclaimTokenMatchesAny(newToken, newHash, oldHash))
+        assertFalse(
+            BluetoothProtocol.reclaimTokenMatchesAny(
+                BluetoothProtocol.generateReclaimToken(), newHash, oldHash,
+            ),
+        )
+        assertFalse(BluetoothProtocol.reclaimTokenMatchesAny(null, newHash, oldHash))
+        assertFalse(BluetoothProtocol.reclaimTokenMatchesAny(oldToken, null, null))
+    }
+
+    @Test
+    fun nearbyPayloadSizeGuardRespectsBytesCap() {
+        assertTrue(BluetoothProtocol.payloadFitsNearby(600))
+        assertTrue(BluetoothProtocol.payloadFitsNearby(BluetoothProtocol.NEARBY_BYTES_LIMIT - 1_024))
+        assertFalse(BluetoothProtocol.payloadFitsNearby(BluetoothProtocol.NEARBY_BYTES_LIMIT))
+        assertFalse(BluetoothProtocol.payloadFitsNearby(40_000))
+    }
+
+    @Test
+    fun endpointStallDetectionNeedsSustainedSilence() {
+        assertFalse(BluetoothProtocol.isEndpointStalled(0L, 100_000L, 20_000L))
+        assertFalse(BluetoothProtocol.isEndpointStalled(90_000L, 100_000L, 20_000L))
+        assertFalse(BluetoothProtocol.isEndpointStalled(80_000L, 100_000L, 20_000L))
+        assertTrue(BluetoothProtocol.isEndpointStalled(79_999L, 100_000L, 20_000L))
+    }
+
+    @Test
     fun leaderboardPointsNormalizedToTarget50() {
         assertEquals(50, BluetoothProtocol.normalizedLeaderboardPoints(50, 50))
         assertEquals(50, BluetoothProtocol.normalizedLeaderboardPoints(500, 500))

@@ -87,6 +87,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     // excluded from backup) and presents it in JoinHello to reclaim the
     // exact seat after a disconnect. playerId alone never reclaims.
     private val bluetoothReclaimHashBySeat = ConcurrentHashMap<SeatId, String>()
+    // Previous token hash per seat: if the rotated SEAT_TOKEN packet was
+    // lost in the disconnect, the guest presents the previous token and
+    // must still reclaim (see BluetoothProtocol.reclaimTokenMatchesAny).
+    private val bluetoothReclaimPrevHashBySeat = ConcurrentHashMap<SeatId, String>()
     @Volatile private var myBluetoothReclaimToken: String? = null
     @Volatile private var nearbyHostEndpointId: String? = null
     @Volatile private var nearbyHostName: String = ""
@@ -482,6 +486,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         )
                     )
                 }
+            },
+            shouldAutoApproveRejoin = { peerName ->
+                // Mid-match rejoin of a known, currently-disconnected
+                // seat holder: accept the Nearby connection without a
+                // manual tap (host is playing; the 30s approval timeout
+                // disconnected rejoining guests repeatedly). The seat
+                // itself is still gated by the reclaim token.
+                val st = _uiState.value
+                st.privateRoom.isHost &&
+                    st.phase != GamePhase.TITLE &&
+                    st.phase != GamePhase.MATCH_OVER &&
+                    remoteHumanSeats.any { seat ->
+                        seat !in nearbyEndpointBySeat &&
+                            st.playerNames[seat]?.equals(peerName, ignoreCase = true) == true
+                    }
             },
             onLatencyMeasured = { endpointId, rttMs ->
                 val state = _uiState.value
@@ -1890,6 +1909,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val format = curr.privateRoom.format
         peerSeatByPlayerId.clear()
         bluetoothReclaimHashBySeat.clear()
+        bluetoothReclaimPrevHashBySeat.clear()
         peerSeatByPlayerId[localPlayerId] = SeatId.SOUTH
         playerIdBySeat[SeatId.SOUTH] = localPlayerId
         curr.localAvatarBase64?.takeIf { it.isNotBlank() }?.let { avatarCache[localPlayerId] = it }
@@ -2083,6 +2103,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         nearbyBluetoothManager.stopAll()
         peerSeatByPlayerId.clear()
         bluetoothReclaimHashBySeat.clear()
+        bluetoothReclaimPrevHashBySeat.clear()
         nearbyHostEndpointId = null
         awaitingNearbyReconnect = false
         nearbyEndpointBySeat.clear()
@@ -2229,7 +2250,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun cancelPeerDisconnectGrace(seat: SeatId): Boolean {
-        val hadJob = disconnectGraceJobs.remove(seat) != null
+        // Actually cancel: removing without cancelling left the old
+        // deadline running, so a guest who rejoined and disconnected
+        // again was dismissed on the FIRST disconnect's clock, and the
+        // second schedulePeerDisconnectGrace call was skipped because
+        // the stale job still looked active.
+        val job = disconnectGraceJobs.remove(seat)
+        job?.cancel()
+        val hadJob = job != null
         val hadDeadline = seat in _uiState.value.peerDisconnectDeadlinesMs
         if (hadDeadline) {
             _uiState.update { curr ->
@@ -3115,7 +3143,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         privateRoom = curr.privateRoom.copy(
                             isConnected = false,
                             isBusy = false,
-                            nearbyReconnectAvailable = false,
+                            // Mid-match a rejection (e.g. raced token
+                            // rotation) must not remove the Reconnect
+                            // option — retrying is the recovery path.
+                            nearbyReconnectAvailable =
+                                curr.phase != GamePhase.TITLE &&
+                                    curr.phase != GamePhase.MATCH_OVER,
                             errorMessage = reason,
                         )
                     )
@@ -5215,9 +5248,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         if (existingSeat != null) {
                             val sameEndpoint = senderEndpointId != null &&
                                 nearbyEndpointBySeat[existingSeat] == senderEndpointId
-                            val tokenOk = BluetoothProtocol.reclaimTokenMatches(
+                            val tokenOk = BluetoothProtocol.reclaimTokenMatchesAny(
                                 packet.reclaimToken,
                                 bluetoothReclaimHashBySeat[existingSeat],
+                                bluetoothReclaimPrevHashBySeat[existingSeat],
                             )
                             if (!sameEndpoint && !tokenOk) {
                                 if (senderEndpointId != null) {
@@ -5252,6 +5286,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             // Issue (or rotate) the reclaim token, unicast
                             // to this endpoint only — never broadcast.
                             val freshToken = BluetoothProtocol.generateReclaimToken()
+                            bluetoothReclaimHashBySeat[seatToAssign]?.let { oldHash ->
+                                bluetoothReclaimPrevHashBySeat[seatToAssign] = oldHash
+                            }
                             bluetoothReclaimHashBySeat[seatToAssign] =
                                 BluetoothProtocol.reclaimTokenHash(freshToken)
                             nearbyBluetoothManager.sendJsonTo(
@@ -5633,10 +5670,24 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             hostSeat = mySeat,
                             hostId = localPlayerId,
                         )
-                        nearbyBluetoothManager.sendJsonTo(
-                            endpointId,
-                            DakSyncCodec.encodeLobbySync(payload),
-                        )
+                        val fullJson = DakSyncCodec.encodeLobbySync(payload)
+                        // Nearby BYTES cap is 32,768B; four avatar
+                        // thumbnails alone can exceed it, and the send
+                        // then failed silently — the rejoining guest
+                        // never got its lobby sync. Avatars are cached
+                        // on guests, so drop them when oversized.
+                        val jsonToSend = if (
+                            BluetoothProtocol.payloadFitsNearby(
+                                fullJson.toByteArray(Charsets.UTF_8).size,
+                            )
+                        ) {
+                            fullJson
+                        } else {
+                            DakSyncCodec.encodeLobbySync(
+                                payload.copy(seatAvatars = emptyMap()),
+                            )
+                        }
+                        nearbyBluetoothManager.sendJsonTo(endpointId, jsonToSend)
                     }
                 }
                 PrivateChannel.ONLINE_ROOM -> Unit
