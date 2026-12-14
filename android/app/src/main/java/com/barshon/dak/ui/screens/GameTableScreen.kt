@@ -1318,7 +1318,7 @@ private fun TopLeftTrumpSlot(
         trump.hiddenBy == localSeat &&
         trump.cardInCenterSlot
 
-    val visible = (trump.isRevealed && trump.hiddenCard != null) ||
+    val visible = (trump.isRevealed && trump.hiddenCard != null && trump.hiddenCard.id != "hidden-masked") ||
         (trump.hiddenCard != null && trump.cardInCenterSlot) ||
         isHumanHideTrumpTurn
 
@@ -1345,7 +1345,7 @@ private fun TopLeftTrumpSlot(
         },
     ) {
         when {
-            trump.isRevealed && trump.hiddenCard != null -> {
+            trump.isRevealed && trump.hiddenCard != null && trump.hiddenCard.id != "hidden-masked" -> {
                 var flipToFaceUp by remember(trump.hiddenCard.id) {
                     mutableStateOf(trump.revealStage == RevealStage.RETURNED)
                 }
@@ -1524,7 +1524,11 @@ private fun CenterTrickStage(
         }
     }
 
-    val activeTrumpSuit = if (trump.isRevealed) trump.suit else null
+    val activeTrumpSuit = if (trump.isRevealed) {
+        trump.suit ?: trump.hiddenCard?.takeIf { it.id != "hidden-masked" }?.suit
+    } else {
+        null
+    }
     val liveWinnerCardId = remember(currentTrickPlays, deduplicatedPlays, activeTrumpSuit, trickResolution) {
         trickResolution?.winningCardId
             ?: DakRulesAndAi.determineTrickWinner(
@@ -1822,7 +1826,7 @@ private fun CenterTrickStage(
         }
 
         // Center 3D `rotationY` Trump Reveal Animation (decoupled from persistent Top-Left Slot)
-        if (trump.isRevealed && trump.hiddenCard != null &&
+        if (trump.isRevealed && trump.hiddenCard != null && trump.hiddenCard.id != "hidden-masked" &&
             (trump.revealStage == RevealStage.FLIPPING || trump.revealStage == RevealStage.GLIDING_BACK)
         ) {
             val glideBack = trump.revealStage == RevealStage.GLIDING_BACK

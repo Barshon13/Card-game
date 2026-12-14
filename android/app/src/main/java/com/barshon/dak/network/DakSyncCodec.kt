@@ -520,9 +520,12 @@ object DakSyncCodec {
                 if (state.trump.cardInCenterSlot) put("cardInCenterSlot", true)
                 if (state.trump.hiddenCard != null) put("hasHiddenCard", true)
                 // Strict sanitization: expose suit & exact card ONLY once revealed
-                if (state.trump.isRevealed && state.trump.hiddenCard != null) {
-                    put("suit", state.trump.suit?.name ?: state.trump.hiddenCard.suit.name)
-                    put("revealedCard", encodeCompactCard(state.trump.hiddenCard))
+                if (state.trump.isRevealed) {
+                    // A migrated host may only hold the masked placeholder;
+                    // never broadcast it as the real trump card/suit.
+                    val realHidden = state.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
+                    (state.trump.suit ?: realHidden?.suit)?.let { put("suit", it.name) }
+                    realHidden?.let { put("revealedCard", encodeCompactCard(it)) }
                 }
             }
             obj.put("trump", trumpObj)
@@ -798,10 +801,17 @@ object DakSyncCodec {
             null
         }
         val hasHiddenCard = trumpObj?.optBoolean("hasHiddenCard", false) ?: false
-        val placeholderHidden = if (!isRevealed && hasHiddenCard) {
-            Card(id = "hidden-masked", suit = Suit.SPADES, rank = 2)
-        } else {
-            revealedCard
+        val realRevealedCard = revealedCard?.takeIf { it.id != "hidden-masked" }
+        val placeholderHidden = when {
+            realRevealedCard != null -> realRevealedCard
+            // Revealed but card not in this checkpoint: keep any already
+            // known real card, else stay masked face-down until the
+            // authoritative card arrives — never show a wrong trump.
+            isRevealed -> current.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
+                ?: Card(id = "hidden-masked", suit = Suit.SPADES, rank = 2)
+            hasHiddenCard -> current.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
+                ?: Card(id = "hidden-masked", suit = Suit.SPADES, rank = 2)
+            else -> null
         }
 
         val parsedTrickNumber = obj.optInt("trickNumber", 0)

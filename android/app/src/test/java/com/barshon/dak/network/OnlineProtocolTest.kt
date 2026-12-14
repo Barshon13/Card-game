@@ -5,6 +5,7 @@ import com.barshon.dak.engine.DakUiState
 import com.barshon.dak.engine.GamePhase
 import com.barshon.dak.engine.SeatId
 import com.barshon.dak.engine.Suit
+import com.barshon.dak.engine.TrumpState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -188,6 +189,53 @@ class OnlineProtocolTest {
         // Legacy hands without a round tag read as round 0.
         val legacy = DakSyncCodec.encodePrivateHand(SeatId.WEST, hand)
         assertEquals(0, DakSyncCodec.extractPrivateHandRound(legacy))
+    }
+
+    @Test
+    fun maskedPlaceholderNeverBroadcastAsRevealedTrump() {
+        // A migrated host may only hold the masked placeholder (2 of
+        // spades); encoding it as the revealed trump showed guests a
+        // wrong trump card/suit until a later checkpoint corrected it.
+        val state = DakUiState(
+            phase = GamePhase.TRICK_PLAY,
+            trump = TrumpState(
+                hiddenCard = Card(id = "hidden-masked", suit = Suit.SPADES, rank = 2),
+                hiddenBy = SeatId.NORTH,
+                isRevealed = true,
+                suit = null,
+            ),
+        )
+        val json = DakSyncCodec.encodeSanitizedPublicState(state)
+        assertFalse(json.contains("revealedCard"))
+        assertFalse(json.contains("\"suit\":\"SPADES\""))
+    }
+
+    @Test
+    fun revealedCheckpointWithoutCardKeepsKnownTrumpOrStaysMasked() {
+        val hostState = DakUiState(
+            phase = GamePhase.TRICK_PLAY,
+            trump = TrumpState(
+                hiddenCard = Card(id = "hidden-masked", suit = Suit.SPADES, rank = 2),
+                hiddenBy = SeatId.NORTH,
+                isRevealed = true,
+                suit = Suit.HEARTS,
+            ),
+        )
+        val json = DakSyncCodec.encodeSanitizedPublicState(hostState)
+        // Guest that already knows the real card keeps it.
+        val known = card(Suit.HEARTS, 9)
+        val guestKnown = DakUiState(
+            phase = GamePhase.TRICK_PLAY,
+            trump = TrumpState(hiddenCard = known, isRevealed = true, suit = Suit.HEARTS),
+        )
+        val mergedKnown = DakSyncCodec.applySanitizedPublicState(guestKnown, json, SeatId.SOUTH)
+        assertEquals(known.id, mergedKnown.trump.hiddenCard?.id)
+        // Guest that does not know it stays masked face-down, never wrong.
+        val mergedUnknown = DakSyncCodec.applySanitizedPublicState(
+            DakUiState(phase = GamePhase.TRICK_PLAY), json, SeatId.SOUTH,
+        )
+        assertEquals("hidden-masked", mergedUnknown.trump.hiddenCard?.id)
+        assertEquals(Suit.HEARTS, mergedUnknown.trump.suit)
     }
 
     @Test
