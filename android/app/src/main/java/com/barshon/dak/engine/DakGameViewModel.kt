@@ -126,6 +126,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private var botTurnJob: Job? = null
     private var autoPlayJob: Job? = null
     private var clientAnimJob: Job? = null
+    // Guest animation queue: PlayCard/ShowTrump moves that arrive while a
+    // trick sweep or trump reveal is still animating locally. Applying them
+    // instantly overwrote center cards mid-animation (cards left before
+    // their throw/sweep finished); they drain in order once it completes.
+    private val pendingGuestAnimMoves = ArrayDeque<DakSyncCodec.AuthorityMove>()
     private var countdownTickJob: Job? = null
     private var nextRoundCountdownJob: Job? = null
     private var screenshotAlertJob: Job? = null
@@ -3278,7 +3283,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     merged.peerPingMs
                 }
-                val finalized = merged.copy(
+                // A checkpoint must not stomp a running local animation:
+                // host checkpoints can carry the already-swept/cleared
+                // center (or post-reveal trump) while this guest is still
+                // throwing/sweeping/flipping, making cards vanish early
+                // and trump jump. Keep animation-owned fields until the
+                // local animation job finishes and clears them itself.
+                val animPreserved = when {
+                    curr.trickResolution != null -> merged.copy(
+                        centerTrickCards = curr.centerTrickCards,
+                        currentTrickPlays = curr.currentTrickPlays,
+                        trickResolution = curr.trickResolution,
+                        isTrickResolving = curr.isTrickResolving,
+                        trickNumber = curr.trickNumber,
+                        leadSuit = curr.leadSuit,
+                    )
+                    curr.trump.isAnimatingReveal -> merged.copy(trump = curr.trump)
+                    else -> merged
+                }
+                val finalized = animPreserved.copy(
                     matchMode = MatchMode.PRIVATE,
                     localSeat = localSeat,
                     isWaitingForHostAck = false,
@@ -3471,13 +3494,32 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    private fun drainPendingGuestAnimMoves() {
+        val curr = _uiState.value
+        if (curr.trickResolution != null || curr.trump.isAnimatingReveal) return
+        val next = pendingGuestAnimMoves.removeFirstOrNull() ?: return
+        applyAuthorityMoveLive(next)
+    }
+
     private fun applyAuthorityMoveLive(move: DakSyncCodec.AuthorityMove) {
+        // Never let a remote play/reveal stomp a running local animation:
+        // the host finished its 900+380ms sweep earlier than this guest
+        // (network lag), so the next lead can arrive mid-sweep here.
+        val animCurr = _uiState.value
+        if ((move is DakSyncCodec.AuthorityMove.PlayCard ||
+                move is DakSyncCodec.AuthorityMove.ShowTrump) &&
+            (animCurr.trickResolution != null || animCurr.trump.isAnimatingReveal)
+        ) {
+            pendingGuestAnimMoves.addLast(move)
+            return
+        }
         pendingAckTimeoutJob?.cancel()
         optimisticRollbackState = null
 
         when (move) {
             is DakSyncCodec.AuthorityMove.RoundDeal -> {
                 clientAnimJob?.cancel()
+                pendingGuestAnimMoves.clear()
                 val dealer = SeatId.fromIndex(move.dealerIndex)
                 val hostSeat = SeatId.fromIndex(move.hostSeatIndex)
                 val order = DakRulesAndAi.getOrderStartingRightOf(dealer)
@@ -3893,6 +3935,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                     scheduleClientCountdownTicks(_uiState.value)
+                    drainPendingGuestAnimMoves()
                 }
             }
 
@@ -4033,6 +4076,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
                         }
+                        drainPendingGuestAnimMoves()
                     }
                 }
             }
@@ -4358,9 +4402,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 isForcedSeven = b.isAutoSeven,
             )
         }
+        // Never let the masked placeholder (2 of spades) become a real
+        // hidden trump in pure state: a later reveal would display it as
+        // the trump card until a checkpoint corrected it.
         val realHiddenCard = ui.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
-            ?: prevPure.hiddenTrumpCard
-            ?: ui.trump.hiddenCard
+            ?: prevPure.hiddenTrumpCard?.takeIf { it.id != "hidden-masked" }
         val resolvedTrumpSuit = ui.trump.suit
             ?: realHiddenCard?.takeIf { it.id != "hidden-masked" }?.suit
             ?: prevPure.trumpSuit
@@ -4511,6 +4557,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         when (action) {
             is EngineAction.StartRound -> {
                 clientAnimJob?.cancel()
+                pendingGuestAnimMoves.clear()
                 val resolvedTarget = if (action.targetScore > 0) {
                     normalizeMatchTargetScore(action.targetScore)
                 } else {
@@ -4711,6 +4758,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val hiddenCard = if (res != null) {
                     _pureState.value = res.newState
                     res.domainEvents.filterIsInstance<DomainEvent.TrumpRevealed>().firstOrNull()?.hiddenCard
+                        ?.takeIf { it.id != "hidden-masked" }
                 } else {
                     _pureState.value.hiddenTrumpCard ?: currUi.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
                 }
@@ -7225,6 +7273,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             prev.copy(
                 selectedCardId = null,
                 trump = prev.trump.copy(
+                    suit = hiddenCard.suit,
                     isRevealed = true,
                     revealedBy = triggeredBy,
                     revealedOnTrick = _pureState.value.trumpRevealedOnTrick ?: trickNo,
