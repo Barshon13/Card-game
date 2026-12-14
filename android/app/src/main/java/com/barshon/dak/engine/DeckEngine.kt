@@ -11,6 +11,17 @@ import kotlin.random.Random
 object DeckEngine {
 
     /**
+     * Hard cap (Barshon, 2026-12-14): no player may hold more than 3 Aces
+     * in the full 13-card hand. Enforced in Stage-2 validation, weighted
+     * heavily in the fallback penalty, and guaranteed by a deterministic
+     * swap repair if every reshuffle candidate still violates it.
+     */
+    const val MAX_ACES_PER_HAND = 3
+
+    /** Number of Aces in [hand]. */
+    fun aceCount(hand: List<Card>): Int = hand.count { it.rank == 14 }
+
+    /**
      * Generates a fresh cryptographically strong random 64-bit seed via `SecureRandom`.
      */
     fun generateSecureSeed(): Long = SecureRandom().nextLong()
@@ -75,7 +86,10 @@ object DeckEngine {
         hands.values.sumOf { hand ->
             var violations = 0
             if (hand.none { isHonorOrPointCard(it) }) violations++
-            if (hand.count { it.rank == 14 } >= 3) violations++
+            // Weighted heavily: 3+ Aces in the first 5 makes the full-hand
+            // Ace cap (<= 3) hard to honour, so the least-violating
+            // fallback must avoid it above all other Stage-1 faults.
+            if (aceCount(hand) >= 3) violations += 10
             violations
         }
 
@@ -146,7 +160,8 @@ object DeckEngine {
      * hand includes the hidden trump card, which returns to the bidder.
      * Requires: (1) every player holds >= 1 trump, (2) neither team holds
      * more than 8 trumps out of 13 (so the defending team always holds
-     * >= 5 trumps), (3) every player has >= 5 HCP across 13 cards.
+     * >= 5 trumps), (3) every player has >= 5 HCP across 13 cards,
+     * (4) no player holds more than [MAX_ACES_PER_HAND] Aces.
      */
     fun validateFullHandsAfterDeal(
         fullHands: Map<Int, List<Card>>,
@@ -160,6 +175,7 @@ object DeckEngine {
         for (seat in 0..3) {
             if (trumpCounts[seat] < 1) return false
             if (highCardPoints(fullHands[seat].orEmpty()) < 5) return false
+            if (aceCount(fullHands[seat].orEmpty()) > MAX_ACES_PER_HAND) return false
         }
         val callingTeam = PureGameState.teamOfSeat(bidderSeat)
         for (team in 0..1) {
@@ -185,6 +201,12 @@ object DeckEngine {
         for (seat in 0..3) {
             if (trumpCounts[seat] < 1) violations++
             if (highCardPoints(fullHands[seat].orEmpty()) < 5) violations++
+            // Weighted so one excess Ace (5 x 8 = 40 penalty in the guard)
+            // outweighs every bidder/other-trump penalty: the fallback
+            // candidate must never be a 4-Ace hand when any candidate
+            // avoids it.
+            val excessAces = aceCount(fullHands[seat].orEmpty()) - MAX_ACES_PER_HAND
+            if (excessAces > 0) violations += excessAces * 5
         }
         val callingTeam = PureGameState.teamOfSeat(bidderSeat)
         for (team in 0..1) {
@@ -231,8 +253,12 @@ object DeckEngine {
      * 2. No single non-bidding player receives `>= 6` cards of `trumpSuit`.
      * 3. Stage-2 fairness (TASK 2c, see [validateFullHandsAfterDeal]): every player holds >= 1 trump
      *    in 13 cards, neither team holds more than 8 trumps, the defending team holds >= 5 trumps,
-     *    and every player has >= 5 HCP across 13 cards.
+     *    every player has >= 5 HCP across 13 cards, and nobody holds more than
+     *    [MAX_ACES_PER_HAND] Aces in the full hand.
      * If violated, reshuffles ONLY the 32 undealt cards and retries up to 30 iterations.
+     * If every candidate still breaks the Ace cap, a deterministic swap
+     * repair on the best candidate guarantees the cap (see
+     * [repairAceCap]); play can never stall and never deals 4 Aces.
      */
     fun dealRemaining32WithFairTrumpGuard(
         undealt32Cards: List<Card>,
@@ -366,7 +392,68 @@ object DeckEngine {
             }
         }
 
-        return bestCandidate
+        return repairAceCap(
+            candidate = bestCandidate,
+            initialHandsWithHiddenIncluded = initialHandsWithHiddenIncluded,
+            dealOrder = dealOrder,
+            trumpSuit = trumpSuit,
+        )
+    }
+
+    /**
+     * Deterministic guarantee for the full-hand Ace cap: while some seat
+     * holds more than [MAX_ACES_PER_HAND] Aces, swap one Ace from that
+     * seat's undealt-32 packets with a non-Ace packet card from a seat
+     * that can take an Ace without breaking the cap. Prefers a swap
+     * partner of the same trump-ness (trump counts unchanged) and the
+     * highest rank (smallest HCP change). Packet positions map to seats
+     * exactly as the guard deals them: wave 2 positions 0..15, wave 3
+     * positions 16..31, four per seat in [dealOrder].
+     *
+     * The only unrepairable case is an initial 5 already holding 4 Aces,
+     * which Stage 1 forbids and its weighted fallback avoids; then the
+     * candidate is returned unchanged rather than stalling play.
+     */
+    private fun repairAceCap(
+        candidate: List<Card>,
+        initialHandsWithHiddenIncluded: Map<Int, List<Card>>,
+        dealOrder: IntArray,
+        trumpSuit: Suit,
+    ): List<Card> {
+        if (candidate.size < 32) return candidate
+        val working = ArrayList(candidate)
+        fun seatAt(position: Int): Int = dealOrder[(position % 16) / 4]
+        repeat(4) {
+            val aceCounts = IntArray(4) { seat ->
+                aceCount(initialHandsWithHiddenIncluded[seat].orEmpty())
+            }
+            for (position in working.indices) {
+                if (working[position].rank == 14) aceCounts[seatAt(position)]++
+            }
+            val offender = (0..3).firstOrNull { aceCounts[it] > MAX_ACES_PER_HAND }
+                ?: return working.toList()
+            val acePosition = working.indices.firstOrNull { position ->
+                seatAt(position) == offender && working[position].rank == 14
+            } ?: return working.toList()
+            val aceIsTrump = working[acePosition].suit == trumpSuit
+            val partnerPosition = working.indices
+                .filter { position ->
+                    val seat = seatAt(position)
+                    seat != offender &&
+                        aceCounts[seat] < MAX_ACES_PER_HAND &&
+                        working[position].rank != 14
+                }
+                .maxWithOrNull(
+                    compareBy<Int>(
+                        { position -> if ((working[position].suit == trumpSuit) == aceIsTrump) 1 else 0 },
+                        { position -> working[position].rank },
+                    ),
+                ) ?: return working.toList()
+            val tmp = working[acePosition]
+            working[acePosition] = working[partnerPosition]
+            working[partnerPosition] = tmp
+        }
+        return working.toList()
     }
 
     private fun fisherYatesInPlaceDeterministic(cards: ArrayList<Card>, rng: Random) {

@@ -431,6 +431,71 @@ class DakPureEngineTest {
     }
 
     @Test
+    fun noPlayerEverHoldsMoreThanThreeAcesInFullHand() {
+        // Barshon (2026-12-14): highest 3 Aces per player in 13 cards.
+        for (seed in 1L..300L) {
+            val dealer = (seed % 4).toInt()
+            val (state, bidder, _) = dealFullHands(seed, dealer)
+            val fullHands = fullThirteenHands(state, bidder)
+            for (seat in 0..3) {
+                val aces = fullHands[seat].orEmpty().count { it.rank == 14 }
+                assertTrue(
+                    "seed $seed seat $seat holds $aces Aces (> 3)",
+                    aces <= DeckEngine.MAX_ACES_PER_HAND,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun aceCapRepairFixesFourAceFallbackCandidate() {
+        // Force the fallback path (single attempt, first candidate deals
+        // the bidder both remaining Aces on top of 2 in the first 5):
+        // the deterministic swap repair must still honour the cap.
+        fun deckCard(suit: Suit, rank: Int) =
+            card("${suit.name.lowercase()}-$rank", suit, rank)
+        val initialHands = mapOf(
+            1 to listOf(
+                deckCard(Suit.HEARTS, 14), deckCard(Suit.DIAMONDS, 14),
+                deckCard(Suit.HEARTS, 2), deckCard(Suit.HEARTS, 3), deckCard(Suit.HEARTS, 4),
+            ),
+            2 to (2..6).map { deckCard(Suit.CLUBS, it) },
+            3 to (2..6).map { deckCard(Suit.DIAMONDS, it) },
+            0 to (7..11).map { deckCard(Suit.HEARTS, it) },
+        )
+        val usedIds = initialHands.values.flatten().map { it.id }.toSet()
+        val rest = Suit.entries.flatMap { suit -> (2..14).map { deckCard(suit, it) } }
+            .filter { it.id !in usedIds }
+        val acesFirst = listOf(deckCard(Suit.CLUBS, 14), deckCard(Suit.SPADES, 14))
+        val undealt32 = acesFirst + rest.filter { it.id !in acesFirst.map { a -> a.id }.toSet() }
+        assertEquals(32, undealt32.size)
+
+        val guarded = DeckEngine.dealRemaining32WithFairTrumpGuardDeterministic(
+            seed = 42L,
+            undealt32Cards = undealt32,
+            initialHandsWithHiddenIncluded = initialHands,
+            bidderSeat = 1,
+            dealerSeat = 0,
+            trumpSuit = Suit.SPADES,
+            maxAttempts = 1,
+        )
+        assertEquals(32, guarded.size)
+        assertEquals(undealt32.map { it.id }.toSet(), guarded.map { it.id }.toSet())
+        // Packet deal: wave 2 positions 0..15, wave 3 positions 16..31,
+        // four per seat in deal order 1,2,3,0.
+        val dealOrder = listOf(1, 2, 3, 0)
+        val addedBySeat = (0..3).associate { p ->
+            dealOrder[p] to (guarded.subList(p * 4, p * 4 + 4) +
+                guarded.subList(16 + p * 4, 16 + p * 4 + 4))
+        }
+        for (seat in 0..3) {
+            val aces = (initialHands[seat].orEmpty() + addedBySeat[seat].orEmpty())
+                .count { it.rank == 14 }
+            assertTrue("seat $seat holds $aces Aces (> 3) after repair", aces <= 3)
+        }
+    }
+
+    @Test
     fun neitherTeamHoldsMoreThanEightTrumpsAndDefendingTeamHoldsAtLeastFive() {
         for (seed in 1L..12L) {
             val dealer = (seed % 4).toInt()
