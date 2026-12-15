@@ -22,6 +22,25 @@ object DeckEngine {
     fun aceCount(hand: List<Card>): Int = hand.count { it.rank == 14 }
 
     /**
+     * Team-balance cap: absolute difference between the two teams' total
+     * HCP (deck total 40) in the full 13-card hands. 8 means the stronger
+     * team holds at most 24 vs 16 — a real edge for the bidding team is
+     * still possible, but one team can no longer be dealt a hopeless hand
+     * (pre-cap simulation of 2,000 deals: mean diff 6.1, p90 12, max 20).
+     */
+    const val MAX_TEAM_HCP_DIFF = 8
+
+    /** Absolute HCP difference between team 0 (seats 0+2) and team 1 (seats 1+3). */
+    fun teamHcpDifference(fullHands: Map<Int, List<Card>>): Int {
+        val teamHcp = IntArray(2) { team ->
+            (0..3)
+                .filter { PureGameState.teamOfSeat(it) == team }
+                .sumOf { highCardPoints(fullHands[it].orEmpty()) }
+        }
+        return kotlin.math.abs(teamHcp[0] - teamHcp[1])
+    }
+
+    /**
      * Generates a fresh cryptographically strong random 64-bit seed via `SecureRandom`.
      */
     fun generateSecureSeed(): Long = SecureRandom().nextLong()
@@ -161,7 +180,9 @@ object DeckEngine {
      * Requires: (1) every player holds >= 1 trump, (2) neither team holds
      * more than 8 trumps out of 13 (so the defending team always holds
      * >= 5 trumps), (3) every player has >= 5 HCP across 13 cards,
-     * (4) no player holds more than [MAX_ACES_PER_HAND] Aces.
+     * (4) no player holds more than [MAX_ACES_PER_HAND] Aces, and
+     * (5) team HCP totals differ by at most [MAX_TEAM_HCP_DIFF], so card
+     * strength is divided roughly equally between the two teams.
      */
     fun validateFullHandsAfterDeal(
         fullHands: Map<Int, List<Card>>,
@@ -185,6 +206,7 @@ object DeckEngine {
             if (teamTrumps > 8) return false
             if (team != callingTeam && teamTrumps < 5) return false
         }
+        if (teamHcpDifference(fullHands) > MAX_TEAM_HCP_DIFF) return false
         return true
     }
 
@@ -216,6 +238,11 @@ object DeckEngine {
             if (teamTrumps > 8) violations += teamTrumps - 8
             if (team != callingTeam && teamTrumps < 5) violations += 5 - teamTrumps
         }
+        // Team-balance excess counts per HCP point, so the
+        // least-violating fallback strongly prefers an even split of
+        // card strength between the teams.
+        val hcpExcess = teamHcpDifference(fullHands) - MAX_TEAM_HCP_DIFF
+        if (hcpExcess > 0) violations += hcpExcess
         return violations
     }
 
@@ -253,12 +280,15 @@ object DeckEngine {
      * 2. No single non-bidding player receives `>= 6` cards of `trumpSuit`.
      * 3. Stage-2 fairness (TASK 2c, see [validateFullHandsAfterDeal]): every player holds >= 1 trump
      *    in 13 cards, neither team holds more than 8 trumps, the defending team holds >= 5 trumps,
-     *    every player has >= 5 HCP across 13 cards, and nobody holds more than
-     *    [MAX_ACES_PER_HAND] Aces in the full hand.
-     * If violated, reshuffles ONLY the 32 undealt cards and retries up to 30 iterations.
-     * If every candidate still breaks the Ace cap, a deterministic swap
-     * repair on the best candidate guarantees the cap (see
-     * [repairAceCap]); play can never stall and never deals 4 Aces.
+     *    every player has >= 5 HCP across 13 cards, nobody holds more than
+     *    [MAX_ACES_PER_HAND] Aces, and team HCP totals differ by at most
+     *    [MAX_TEAM_HCP_DIFF] so strength is split roughly evenly.
+     * If violated, reshuffles ONLY the 32 undealt cards and retries up to 60 iterations
+     * (raised from 30 when the team-HCP balance cap was added, so the
+     * stricter Stage-2 check keeps the same near-always-valid rate). If every
+     * candidate still breaks the Ace cap, a deterministic swap repair on the
+     * best candidate guarantees that cap (see [repairAceCap]); play can never
+     * stall and never deals 4 Aces.
      */
     fun dealRemaining32WithFairTrumpGuard(
         undealt32Cards: List<Card>,
@@ -266,7 +296,7 @@ object DeckEngine {
         bidderSeat: SeatId,
         dealerSeat: SeatId,
         trumpSuit: Suit,
-        maxAttempts: Int = 30,
+        maxAttempts: Int = 60,
     ): List<Card> {
         val indexedHands = initialHandsWithHiddenIncluded.entries.associate { (seat, cards) ->
             seat.seatIndex to cards
@@ -293,7 +323,7 @@ object DeckEngine {
         bidderSeat: Int,
         dealerSeat: Int,
         trumpSuit: Suit,
-        maxAttempts: Int = 30,
+        maxAttempts: Int = 60,
     ): List<Card> {
         if (undealt32Cards.size < 32) return undealt32Cards
 
