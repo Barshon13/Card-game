@@ -16,8 +16,8 @@ android {
         applicationId = "com.barshon.dak"
         minSdk = 26
         targetSdk = 36
-        versionCode = 32
-        versionName = "1.2.1"
+        versionCode = 33
+        versionName = "1.2.2"
 
         vectorDrawables {
             useSupportLibrary = true
