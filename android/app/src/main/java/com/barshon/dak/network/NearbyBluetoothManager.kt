@@ -61,6 +61,15 @@ class NearbyBluetoothManager(
     ) -> Unit = { _, _, _ -> },
     private val onAuthenticationDigits: (peerName: String, digits: String) -> Unit = { _, _ -> },
     private val onDiscoveryTimeout: () -> Unit = {},
+    /**
+     * Host mid-match rejoin: true when this endpoint name belongs to a
+     * disconnected seat holder, so the connection is accepted without
+     * waiting for a manual approval tap (the reclaim token still gates
+     * the seat itself). Without this, a rejoining guest hit the 30s
+     * approval timeout while the host was playing and was disconnected
+     * again and again.
+     */
+    private val shouldAutoApproveRejoin: (peerName: String) -> Boolean = { false },
     private val onError: (String) -> Unit,
 ) {
     companion object {
@@ -68,6 +77,11 @@ class NearbyBluetoothManager(
         const val MAX_HOST_PEERS = 3
         const val DISCOVERY_TIMEOUT_MS = 60_000L
         const val APPROVAL_TIMEOUT_MS = 30_000L
+
+        /** Silence (no PONG/packet) after which a connected endpoint is
+         * treated as stalled and dropped so rejoin can start. PING runs
+         * every 2s, so 20s is ~10 missed round-trips. */
+        const val ENDPOINT_STALL_MS = 20_000L
 
         /**
          * Runtime permissions actually needed per Android version.
@@ -121,6 +135,7 @@ class NearbyBluetoothManager(
     private val pendingEndpointNames = ConcurrentHashMap<String, String>()
     private val pendingApprovals = ConcurrentHashMap<String, Job>()
     private val endpointSendChannels = ConcurrentHashMap<String, Channel<ByteArray>>()
+    private val endpointLastSeenElapsedMs = ConcurrentHashMap<String, Long>()
     @Volatile private var isHostRole: Boolean = false
     @Volatile private var hostAdvertisedName: String = ""
     @Volatile private var isAdvertising: Boolean = false
@@ -161,6 +176,12 @@ class NearbyBluetoothManager(
                         if (ep !in connectedEndpoints) continue
                         runCatching {
                             clientOrNull?.sendPayload(ep, Payload.fromBytes(bytes))
+                                ?.addOnFailureListener { err ->
+                                    android.util.Log.w(
+                                        "DakNearby",
+                                        "sendPayload failed (${bytes.size}B): ${err.message}",
+                                    )
+                                }
                         }
                     }
                 }
@@ -193,6 +214,7 @@ class NearbyBluetoothManager(
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             if (payload.type != Payload.Type.BYTES) return
             val bytes = payload.asBytes() ?: return
+            endpointLastSeenElapsedMs[endpointId] = SystemClock.elapsedRealtime()
             bgScope.launch {
                 val text = String(bytes, Charsets.UTF_8)
                 if (text.contains("\"type\":\"PING\"")) {
@@ -240,7 +262,9 @@ class NearbyBluetoothManager(
                 return
             }
             pendingEndpointNames[endpointId] = info.endpointName
-            if (isHostRole) {
+            if (isHostRole && shouldAutoApproveRejoin(info.endpointName)) {
+                acceptEndpoint(endpointId)
+            } else if (isHostRole) {
                 // No auto-accept (P1-7): the host sees who is asking plus
                 // the Nearby authentication digits (the guest sees the
                 // same digits) and must approve. Silence = reject.
@@ -273,6 +297,7 @@ class NearbyBluetoothManager(
             pendingApprovals.remove(endpointId)?.cancel()
             if (result.status.isSuccess) {
                 connectedEndpoints.add(endpointId)
+                endpointLastSeenElapsedMs[endpointId] = SystemClock.elapsedRealtime()
                 ensureEndpointSendChannel(endpointId)
                 if (!isHostRole) {
                     discoveryTimeoutJob?.cancel()
@@ -288,11 +313,7 @@ class NearbyBluetoothManager(
         }
 
         override fun onDisconnected(endpointId: String) {
-            connectedEndpoints.remove(endpointId)
-            pendingEndpointNames.remove(endpointId)
-            pendingApprovals.remove(endpointId)?.cancel()
-            closeEndpointSendChannel(endpointId)
-            onPeerDisconnected(endpointId)
+            handleEndpointGone(endpointId)
         }
     }
 
@@ -422,12 +443,41 @@ class NearbyBluetoothManager(
         }
     }
 
+    /**
+     * One cleanup path for a gone endpoint, whether Nearby reported it
+     * or our stall watchdog declared it. Guarded so a late Nearby
+     * onDisconnected after a watchdog drop cannot notify twice.
+     */
+    private fun handleEndpointGone(endpointId: String) {
+        val wasConnected = connectedEndpoints.remove(endpointId)
+        pendingEndpointNames.remove(endpointId)
+        pendingApprovals.remove(endpointId)?.cancel()
+        endpointLastSeenElapsedMs.remove(endpointId)
+        closeEndpointSendChannel(endpointId)
+        if (wasConnected) onPeerDisconnected(endpointId)
+    }
+
     private fun ensurePingLoopStarted() {
         if (pingLoopJob?.isActive == true) return
         pingLoopJob = bgScope.launch {
             while (isActive) {
                 delay(2_000L)
                 if (connectedEndpoints.isNotEmpty()) {
+                    val now = SystemClock.elapsedRealtime()
+                    // Stall watchdog: a silently-dead endpoint (radio
+                    // switch, app frozen, out of range without a clean
+                    // disconnect) otherwise stays "connected" forever —
+                    // the guest's match froze and no rejoin was offered.
+                    // Dropping it here runs the normal disconnect path:
+                    // host re-advertises + holds the seat, guest gets
+                    // the Reconnect option.
+                    connectedEndpoints.toList().forEach { ep ->
+                        val lastSeen = endpointLastSeenElapsedMs[ep] ?: now
+                        if (BluetoothProtocol.isEndpointStalled(lastSeen, now, ENDPOINT_STALL_MS)) {
+                            runCatching { clientOrNull?.disconnectFromEndpoint(ep) }
+                            handleEndpointGone(ep)
+                        }
+                    }
                     val bytes = "{\"type\":\"PING\",\"ts\":${SystemClock.elapsedRealtime()}}".toByteArray(Charsets.UTF_8)
                     connectedEndpoints.forEach { ep ->
                         sendControlBytes(ep, bytes)
@@ -441,6 +491,7 @@ class NearbyBluetoothManager(
         connectedEndpoints.remove(endpointId)
         pendingEndpointNames.remove(endpointId)
         pendingApprovals.remove(endpointId)?.cancel()
+        endpointLastSeenElapsedMs.remove(endpointId)
         closeEndpointSendChannel(endpointId)
         runCatching { clientOrNull?.disconnectFromEndpoint(endpointId) }
     }
@@ -457,6 +508,7 @@ class NearbyBluetoothManager(
         runCatching { clientOrNull?.stopDiscovery() }
         runCatching { clientOrNull?.stopAllEndpoints() }
         endpointSendChannels.keys.toList().forEach { closeEndpointSendChannel(it) }
+        endpointLastSeenElapsedMs.clear()
         connectedEndpoints.clear()
         pendingEndpointNames.clear()
         isHostRole = false

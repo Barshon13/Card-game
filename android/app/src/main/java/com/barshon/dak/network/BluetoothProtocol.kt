@@ -66,6 +66,38 @@ object BluetoothProtocol {
     }
 
     /**
+     * Accept the current OR the previous reclaim-token hash. The host
+     * rotates the token on every JoinHello and unicasts the new one; if
+     * that SEAT_TOKEN packet is lost (the very disconnect the guest is
+     * recovering from), the guest still holds the previous token.
+     * Accepting only the newest hash made every later reconnect fail
+     * with "seat held" + disconnect, forever.
+     */
+    fun reclaimTokenMatchesAny(
+        presentedToken: String?,
+        currentHash: String?,
+        previousHash: String?,
+    ): Boolean =
+        reclaimTokenMatches(presentedToken, currentHash) ||
+            reclaimTokenMatches(presentedToken, previousHash)
+
+    /** Nearby Connections BYTES payloads are capped at 32,768 bytes. */
+    const val NEARBY_BYTES_LIMIT = 32_768
+
+    /** True when [byteCount] fits one Nearby BYTES payload with headroom. */
+    fun payloadFitsNearby(byteCount: Int): Boolean =
+        byteCount in 0..(NEARBY_BYTES_LIMIT - 1_024)
+
+    /**
+     * A connected endpoint that has sent nothing (not even a PONG to our
+     * 2s PING) for [thresholdMs] is stalled: Nearby can keep a dead
+     * endpoint "connected" for minutes, which froze the guest mid-match
+     * with no disconnect event and no way to rejoin.
+     */
+    fun isEndpointStalled(lastSeenElapsedMs: Long, nowElapsedMs: Long, thresholdMs: Long): Boolean =
+        lastSeenElapsedMs > 0L && nowElapsedMs - lastSeenElapsedMs > thresholdMs
+
+    /**
      * FCM / remote click URLs may only open Dak's own destinations:
      * `dak://join|room` deep links, the Play Store listing, the privacy
      * page and barshon.me. Anything else (incl. plain http and lookalike
