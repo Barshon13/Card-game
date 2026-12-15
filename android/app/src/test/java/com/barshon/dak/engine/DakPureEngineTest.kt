@@ -517,6 +517,24 @@ class DakPureEngineTest {
         }
     }
 
+    @Test
+    fun teamHcpTotalsAreBalancedWithinCapAcrossSeeds() {
+        for (seed in 1L..60L) {
+            val dealer = (seed % 4).toInt()
+            val (state, bidder, trump) = dealFullHands(seed, dealer)
+            val fullHands = fullThirteenHands(state, bidder)
+            val diff = DeckEngine.teamHcpDifference(fullHands)
+            assertTrue(
+                "seed $seed team HCP difference $diff exceeds cap ${DeckEngine.MAX_TEAM_HCP_DIFF}",
+                diff <= DeckEngine.MAX_TEAM_HCP_DIFF,
+            )
+            assertTrue(
+                "seed $seed full hands fail Stage-2 fairness (team balance)",
+                DeckEngine.validateFullHandsAfterDeal(fullHands, trump, bidder),
+            )
+        }
+    }
+
     // ---- TASK 2a: dynamic minAllowedBid + Auto-7 dealer rule ----
 
     @Test
