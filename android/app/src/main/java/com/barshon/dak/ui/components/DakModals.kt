@@ -1006,7 +1006,7 @@ private fun ProfileStatBox(
     }
 }
 
-private const val PRIVACY_POLICY_URL = "https://sites.google.com/view/dak-2v2cardgame/home"
+private const val PRIVACY_POLICY_URL = "https://barshon.me/dak-privacy.html"
 
 private fun openPrivacyPolicyUrl(context: Context) {
     try {
