@@ -42,13 +42,28 @@ Barshon deploys it manually after the online test (see deploy order).
   (bid/pass/play/collect are public events).
 - The full authoritative snapshot (all hands, undealt deck, hidden
   trump, seq counters) is written by the host to `escrow`. Rules allow
-  reading it only by the current host, or by a seated player while the
-  host is offline — the host-migration takeover window. Host takeover
-  (`hostId` transaction) likewise requires the old host to be offline
-  under the rules, so a seated guest cannot usurp a live host and then
-  read the escrow.
+  reading it only by the current host (H1, 2026-12-17 review): host
+  migration transacts `hostId` to the new host first and only then
+  fetches the escrow, so a seated guest never reads it — not even while
+  the old host is offline/stale, which previously leaked every hand +
+  the hidden trump for the whole round to any seated guest. Host
+  takeover (`hostId` transaction) still requires the old host to be
+  offline/stale under the rules, so a seated guest cannot usurp a live
+  host.
 - Rejoin: a guest recovers public checkpoint + own hand + folded public
-  moves. The host recovers from escrow + newer public moves.
+  moves. The host recovers from escrow + newer public moves. If the
+  escrow is missing/corrupt mid-round (migration or host rejoin), the
+  round is unrecoverable — other hands are unknowable — so the new host
+  restarts the same round fresh (same dealer, scores/history kept, new
+  deal + fresh escrow) instead of freezing on guest-move rejections or
+  reconstructing a duplicate deck (H4).
+- Lobby seat shuffle writes the full seat permutation in one multi-path
+  update, explicit `null` for unassigned seats, and rejects invalid
+  compositions (M4) — no stale duplicate seat claims survive.
+- Ghost-seat cleanup (lobby only) matches client and rules (M8): a seat
+  whose player is offline, whose heartbeat is stale (>45s), or who never
+  sent a heartbeat and joined >45s ago may be deleted by a joiner;
+  mid-match seats with a player row are never cleaned.
 - Bluetooth is unchanged (deterministic seed stream over Nearby);
   its hardening is audit P1-7, out of scope here.
 
@@ -61,10 +76,10 @@ Barshon deploys it manually after the online test (see deploy order).
   anyone who learns a room code could read `private/{uid}`/`escrow`
   directly from RTDB. The 6-character code (~887M possibilities) makes
   guessing impractical, but rules deployment is what closes this.
-- Host migration while the old host is merely stalled (still "online")
-  cannot read escrow under the rules and degrades to public state +
-  own hand + reconstructed deck; migration after a real disconnect
-  (host offline) is exact via escrow.
+- Host migration is exact via escrow once the `hostId` transaction
+  commits (the new host then reads escrow as current host). If the
+  escrow is missing/corrupt, the round restarts fresh with scores kept
+  (H4) rather than continuing degraded.
 - App Check Enforce remains OFF (separate decision after rollout).
 
 ## Room codes (P0-3)
@@ -101,7 +116,7 @@ v26 rooms.
 | `gameState` (public checkpoint) | host | seated + host |
 | `moves/{seq}` (public, secret-free) | host | seated + host |
 | `private/{uid}` (own hand) | host | owner uid + host |
-| `escrow` (full snapshot) | host | host; seated only while host offline |
+| `escrow` (full snapshot) | host | current host only (H1) |
 | `lastAction/{uid}/{pushId}` | own uid; host deletes | host |
 | `actionRejections/{uid}/{pushId}` | host; owner deletes | owner uid |
 | `quickChat/{uid}` | own uid (seated) | seated + host |
@@ -139,12 +154,13 @@ reclaim updates own player node; guest writes `lastAction/{own uid}`,
 `gameState`/`moves`/`private/*`/`escrow`; guest reads own
 `private/{uid}`, seated reads `gameState`/`moves`; host reads
 `lastAction`; guest reads/deletes own `actionRejections`; seated
-dismiss; host migration takeover when old host `online == false`,
-then escrow read as new host; expired room delete.
+dismiss; host migration takeover when old host is offline/stale, then
+escrow read as the new current host; lobby ghost cleanup (offline OR
+stale/missing heartbeat past grace, M8); expired room delete.
 
 Deny: unauthenticated anything; reading another guest's
-`private/{uid}`; reading `escrow` as a seated guest while the host is
-online; writing `lastAction/{other uid}`, `players/{other uid}`,
+`private/{uid}`; reading `escrow` as anyone but the current host
+(including a seated guest while the host is offline/stale); writing `lastAction/{other uid}`, `players/{other uid}`,
 `quickChat/{other uid}`; guest writing `gameState`/`moves`/`escrow`/
 `private/*`; claiming an occupied seat; creating a room with someone
 else's `hostId` or overwriting an active room; host takeover while the

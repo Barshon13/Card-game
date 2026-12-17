@@ -106,21 +106,15 @@ object OnlineProtocol {
 
     /**
      * Who may read the host escrow snapshot (full hands + hidden trump):
-     * the current host, or a seated player while the host is offline
-     * (host-migration takeover window). A seated player must never read it
-     * while the host is online — that would re-open the P0-1 leak.
-     * Mirrored in database.rules.json.
+     * the current host only (H1). Host migration transacts `hostId` to the
+     * new host first and only then fetches the escrow, so no guest ever
+     * needs read access — a seated guest reading it while the old host is
+     * offline/stale would learn every hand + the hidden trump for the
+     * whole round, even if the old host returns. Mirrored in
+     * database.rules.json.
      */
-    fun canReadEscrow(
-        uid: String?,
-        hostId: String,
-        seatedUids: Set<String>,
-        hostOnline: Boolean,
-    ): Boolean {
-        if (uid.isNullOrBlank()) return false
-        if (uid == hostId) return true
-        return uid in seatedUids && !hostOnline
-    }
+    fun canReadEscrow(uid: String?, hostId: String): Boolean =
+        !uid.isNullOrBlank() && uid == hostId
 
     // ---- Online resilience (batch 1) pure helpers ----
 
@@ -210,8 +204,12 @@ object OnlineProtocol {
 
     /**
      * Ghost seats: seat claims with no matching player row, or (lobby only)
-     * a player offline with a stale heartbeat. Mid-match seats are never
-     * ghosts here — a disconnected player may still rejoin.
+     * a player who is offline, whose heartbeat is stale, or who never sent
+     * a heartbeat and joined longer than the stale grace ago (M8 — a frozen
+     * app keeps `online=true` with a stale heartbeat, and a crashed join
+     * may leave no heartbeat at all). Mid-match seats with a player row are
+     * never ghosts here — a disconnected player may still rejoin.
+     * Mirrored in database.rules.json (players/seats ghost deletion).
      */
     fun ghostSeats(
         seats: Map<SeatId, String>,
@@ -220,14 +218,59 @@ object OnlineProtocol {
         lastSeenByUid: Map<String, Long?>,
         nowMs: Long,
         lobby: Boolean,
+        joinedAtByUid: Map<String, Long> = emptyMap(),
     ): Set<SeatId> = seats.entries.filter { (_, uid) ->
         when {
             uid.startsWith("bot_") -> false
             uid !in playerUids -> true
-            lobby && isHostStale(onlineByUid[uid], lastSeenByUid[uid], nowMs) -> true
+            !lobby -> false
+            onlineByUid[uid] == false -> true
+            isHostStale(onlineByUid[uid], lastSeenByUid[uid], nowMs) -> true
+            // No heartbeat ever: ghost only once the join itself is older
+            // than the grace window, so a just-joined player whose first
+            // heartbeat write is still in flight is never cleaned up.
+            lastSeenByUid[uid] == null -> {
+                val joinedAt = joinedAtByUid[uid] ?: 0L
+                joinedAt > 0L && nowMs - joinedAt > HEARTBEAT_STALE_MS
+            }
             else -> false
         }
     }.map { it.key }.toSet()
+
+    /**
+     * Lobby shuffle assignment (M4): a full permutation of [shuffledSeats]
+     * over [playerIds], or null for an invalid composition (fewer than 2
+     * or more than 4 players, duplicate ids, host missing, human/bot
+     * counts that cannot belong to [mode]). The caller writes every seat
+     * in one multi-path update — assigned seats get their uid, unassigned
+     * seats get an explicit null — so no stale duplicate seat claim can
+     * survive a shuffle with fewer than 4 players.
+     */
+    fun lobbyShuffleAssignment(
+        playerIds: List<String>,
+        hostId: String,
+        mode: String,
+        shuffledSeats: List<SeatId>,
+    ): Map<String, SeatId>? {
+        if (playerIds.size !in 2..4) return null
+        if (playerIds.distinct().size != playerIds.size) return null
+        if (playerIds.any { it.isBlank() }) return null
+        if (hostId !in playerIds || hostId.startsWith("bot_")) return null
+        if (shuffledSeats.size != SeatId.entries.size ||
+            shuffledSeats.distinct().size != SeatId.entries.size
+        ) {
+            return null
+        }
+        val botCount = playerIds.count { it.startsWith("bot_") }
+        val humanCount = playerIds.size - botCount
+        val compositionOk = when (mode) {
+            "2_HUMANS_2_BOTS" -> humanCount in 1..2 && botCount in 0..2
+            "4_HUMANS" -> botCount == 0 && humanCount in 2..4
+            else -> false
+        }
+        if (!compositionOk) return null
+        return playerIds.zip(shuffledSeats).toMap()
+    }
 
     /** Next seats to try after a lost seat race, in join-preference order. */
     fun seatRetryOrder(occupiedSeats: Set<SeatId>): List<SeatId> =
