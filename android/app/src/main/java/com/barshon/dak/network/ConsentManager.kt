@@ -2,6 +2,8 @@ package com.barshon.dak.network
 
 import android.app.Activity
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
@@ -50,6 +52,22 @@ object ConsentManager {
     @Volatile
     private var gatherAttemptedForEnabledAds: Boolean = false
 
+    /** True while a gather's async UMP callbacks are still outstanding. */
+    @Volatile
+    private var gatherInFlight: Boolean = false
+
+    /** Consecutive failed gathers, for bounded retry backoff. */
+    @Volatile
+    private var gatherRetryAttempt: Int = 0
+
+    @Volatile
+    private var gatherRetryScheduled: Boolean = false
+
+    private val retryHandler = Handler(Looper.getMainLooper())
+
+    private const val MAX_GATHER_RETRIES = 3
+    private val GATHER_RETRY_DELAYS_MS = longArrayOf(10_000L, 30_000L, 90_000L)
+
     /**
      * True only when a loaded config enables at least one AdMob placement.
      * No UMP form (consent or privacy options) may show while ads are
@@ -74,9 +92,83 @@ object ConsentManager {
     }
 
     /**
+     * A gather finished without error: keep the latch (no re-gather this
+     * process), clear retry state, and report the refreshed consent state.
+     */
+    private fun onGatherSucceeded(
+        activity: Activity,
+        onConsentGathered: (canRequestAds: Boolean) -> Unit,
+    ) {
+        if (!gatherInFlight) return
+        gatherInFlight = false
+        gatherRetryAttempt = 0
+        refreshStates(activity.applicationContext)
+        onConsentGathered(_canRequestAdsState.value)
+    }
+
+    /**
+     * A gather failed (info-update error, form error, or a dead activity
+     * before the form could show). Previously the latch stayed set for the
+     * whole process, so a first-launch offline EEA user never gathered
+     * consent — and no ads ever loaded — until an app restart. Now: if
+     * cached consent already allows ads, keep the latch and carry on;
+     * otherwise RESET the latch and retry with bounded backoff
+     * (10s/30s/90s, max [MAX_GATHER_RETRIES] retries). After the retries
+     * are exhausted the latch stays reset, so a later caller (config
+     * resolving, next resume/recomposition trigger) can gather again with
+     * a fresh bounded cycle. The callback is deferred to the retry's
+     * outcome so it still fires exactly once.
+     */
+    private fun onGatherFailed(
+        activity: Activity,
+        onConsentGathered: (canRequestAds: Boolean) -> Unit,
+    ) {
+        if (!gatherInFlight) return
+        gatherInFlight = false
+        refreshStates(activity.applicationContext)
+        if (_canRequestAdsState.value) {
+            gatherRetryAttempt = 0
+            onConsentGathered(_canRequestAdsState.value)
+            return
+        }
+        gatherAttemptedForEnabledAds = false
+        if (activity.isFinishing || activity.isDestroyed ||
+            !adsActuallyEnabled() || gatherRetryScheduled
+        ) {
+            onConsentGathered(_canRequestAdsState.value)
+            return
+        }
+        if (gatherRetryAttempt >= MAX_GATHER_RETRIES) {
+            gatherRetryAttempt = 0
+            onConsentGathered(_canRequestAdsState.value)
+            return
+        }
+        val delayMs = GATHER_RETRY_DELAYS_MS[
+            gatherRetryAttempt.coerceIn(0, GATHER_RETRY_DELAYS_MS.lastIndex)
+        ]
+        gatherRetryAttempt++
+        gatherRetryScheduled = true
+        Log.w(TAG, "UMP gather failed; retry $gatherRetryAttempt/$MAX_GATHER_RETRIES in ${delayMs}ms")
+        retryHandler.postDelayed(
+            {
+                gatherRetryScheduled = false
+                if (activity.isFinishing || activity.isDestroyed || !adsActuallyEnabled()) {
+                    gatherRetryAttempt = 0
+                    onConsentGathered(_canRequestAdsState.value)
+                } else {
+                    gatherConsent(activity, onConsentGathered)
+                }
+            },
+            delayMs,
+        )
+    }
+
+    /**
      * Requests UMP consent info update and loads/shows the consent form if required.
      * Immediately checks `canRequestAds()` before and after the UMP flow so returning users
      * with cached consent can initialize `MobileAds` without delay.
+     * A failed gather resets the latch and retries with bounded backoff
+     * (see [onGatherFailed]) instead of latching for the whole process.
      */
     fun gatherConsent(
         activity: Activity,
@@ -91,12 +183,13 @@ object ConsentManager {
             onConsentGathered(_canRequestAdsState.value)
             return
         }
-        if (gatherAttemptedForEnabledAds) {
+        if (gatherInFlight || gatherAttemptedForEnabledAds) {
             refreshStates(appContext)
             onConsentGathered(_canRequestAdsState.value)
             return
         }
         gatherAttemptedForEnabledAds = true
+        gatherInFlight = true
         refreshStates(appContext)
 
         runCatching {
@@ -111,35 +204,34 @@ object ConsentManager {
                 {
                     // The activity may have finished while UMP was updating;
                     // never ask the SDK to show a form on a dead activity.
+                    // That is an incomplete gather, not a success: reset the
+                    // latch so a live activity can gather again.
                     if (activity.isFinishing || activity.isDestroyed) {
-                        refreshStates(appContext)
-                        onConsentGathered(_canRequestAdsState.value)
+                        onGatherFailed(activity, onConsentGathered)
                     } else {
                         runCatching {
                             UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { formError ->
                                 if (formError != null) {
                                     Log.w(TAG, "UMP consent form warning: ${formError.errorCode} - ${formError.message}")
+                                    onGatherFailed(activity, onConsentGathered)
+                                } else {
+                                    onGatherSucceeded(activity, onConsentGathered)
                                 }
-                                refreshStates(appContext)
-                                onConsentGathered(_canRequestAdsState.value)
                             }
                         }.onFailure { err ->
                             Log.w(TAG, "UMP consent form failed: ${err.message}")
-                            refreshStates(appContext)
-                            onConsentGathered(_canRequestAdsState.value)
+                            onGatherFailed(activity, onConsentGathered)
                         }
                     }
                 },
                 { requestError ->
                     Log.w(TAG, "UMP consent info update error: ${requestError.errorCode} - ${requestError.message}")
-                    refreshStates(appContext)
-                    onConsentGathered(_canRequestAdsState.value)
+                    onGatherFailed(activity, onConsentGathered)
                 },
             )
         }.onFailure { err ->
             Log.w(TAG, "UMP gatherConsent error: ${err.message}")
-            refreshStates(appContext)
-            onConsentGathered(_canRequestAdsState.value)
+            onGatherFailed(activity, onConsentGathered)
         }
     }
 

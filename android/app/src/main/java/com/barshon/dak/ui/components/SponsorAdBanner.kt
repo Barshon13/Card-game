@@ -1,6 +1,8 @@
 package com.barshon.dak.ui.components
 
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,9 +59,20 @@ import com.google.android.gms.ads.LoadAdError
 
 /**
  * Anchored Adaptive Google AdMob Banner (`AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize`)
- * rendered ONLY at the bottom of Home Screen and Multiplayer Lobby (never on `GameTableScreen`).
- * Gated by UMP `ConsentManager.canRequestAdsState`.
+ * rendered ONLY at the bottom of the Home Screen (banner is Home-only: never
+ * in the lobby, never on `GameTableScreen`). The caller removes this from
+ * composition while any modal overlay covers Home, so the [AdView] is
+ * destroyed rather than refreshing/impressing obscured.
+ * Gated by UMP `ConsentManager.canRequestAdsState`, the remote banner
+ * switches, and completed `MobileAds` initialization: the first load is
+ * only issued after `AdManager.isInitializedState` is true, never racing
+ * SDK init. A failed load retries with bounded backoff (5s/10s/20s/40s,
+ * max [MAX_BANNER_LOAD_RETRIES] retries per consecutive-failure streak,
+ * reset on a successful load) instead of leaving a dead slot until the
+ * user leaves and returns to Home.
  */
+private const val MAX_BANNER_LOAD_RETRIES = 4
+
 @Composable
 fun AdMobBannerBar(
     adUnitId: String,
@@ -69,7 +83,19 @@ fun AdMobBannerBar(
     val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
     val remoteCfg by RemoteAdsManager.config.collectAsStateWithLifecycle()
     val configLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
-    if (!configLoaded || adUnitId.isBlank() || !remoteCfg.isBannerEnabled || !canRequestAds) {
+    val isAdsInitialized by AdManager.isInitializedState.collectAsStateWithLifecycle()
+    val eligible = configLoaded && adUnitId.isNotBlank() &&
+        remoteCfg.isBannerEnabled && canRequestAds
+
+    // Kick off (or re-check) MobileAds init, but do NOT load the banner
+    // until the init callback has completed — loading into an
+    // uninitialized SDK was a first-load failure with no retry.
+    LaunchedEffect(eligible, isAdsInitialized) {
+        if (eligible && !isAdsInitialized) {
+            AdManager.initializeIfAllowed(context)
+        }
+    }
+    if (!eligible) {
         return
     }
 
@@ -79,34 +105,79 @@ fun AdMobBannerBar(
     val bannerWidthDp = remember(adaptiveSize) { adaptiveSize.width.coerceIn(280, 520).dp }
     val bannerHeightDp = remember(adaptiveSize) { adaptiveSize.height.coerceIn(50, 90).dp }
 
-    val adView = remember(adUnitId, adaptiveSize) {
-        AdView(context).apply {
-            setAdSize(adaptiveSize)
-            this.adUnitId = adUnitId
-            adListener = object : AdListener() {
-                override fun onAdLoaded() {
-                    Log.d("DakAdManager", "Adaptive Banner ad loaded ($adUnitId)")
-                }
-
-                override fun onAdFailedToLoad(adError: LoadAdError) {
-                    Log.w(
-                        "DakAdManager",
-                        "Adaptive Banner failed to load ($adUnitId): code=${adError.code}, msg=${adError.message}",
-                    )
-                }
-            }
-        }
+    if (!isAdsInitialized) {
+        // Reserve the banner slot while init completes so Home content
+        // does not jump when the ad view appears.
+        Box(
+            modifier = modifier
+                .width(bannerWidthDp)
+                .height(bannerHeightDp),
+        )
+        return
     }
 
-    LaunchedEffect(adView, canRequestAds) {
-        if (canRequestAds) {
-            AdManager.initializeIfAllowed(context)
+    val retryHandler = remember { Handler(Looper.getMainLooper()) }
+    // State holders (not delegated vars) so the AdListener captured at
+    // AdView creation always reads/writes the current values.
+    val consecutiveFailures = remember(adUnitId) { mutableIntStateOf(0) }
+    val pendingRetry = remember(adUnitId) { arrayOfNulls<Runnable>(1) }
+
+    val adView = remember(context, adUnitId, adaptiveSize) {
+        val view = AdView(context).apply {
+            setAdSize(adaptiveSize)
+            this.adUnitId = adUnitId
+        }
+        view.adListener = object : AdListener() {
+            override fun onAdLoaded() {
+                consecutiveFailures.intValue = 0
+                pendingRetry[0]?.let { retryHandler.removeCallbacks(it) }
+                pendingRetry[0] = null
+                Log.d("DakAdManager", "Adaptive Banner ad loaded ($adUnitId)")
+            }
+
+            override fun onAdFailedToLoad(adError: LoadAdError) {
+                val attempt = consecutiveFailures.intValue + 1
+                consecutiveFailures.intValue = attempt
+                Log.w(
+                    "DakAdManager",
+                    "Adaptive Banner failed to load ($adUnitId): code=${adError.code}, " +
+                        "msg=${adError.message}, consecutiveFailures=$attempt",
+                )
+                if (attempt > MAX_BANNER_LOAD_RETRIES) {
+                    Log.w("DakAdManager", "Adaptive Banner retry budget exhausted ($adUnitId)")
+                    return
+                }
+                pendingRetry[0]?.let { retryHandler.removeCallbacks(it) }
+                val delayMs = minOf(5_000L shl (attempt - 1), 60_000L)
+                val retry = Runnable {
+                    pendingRetry[0] = null
+                    // Re-check every gate at fire time: consent/config may
+                    // have been revoked while the backoff was pending.
+                    if (AdManager.isInitializedState.value &&
+                        ConsentManager.canRequestAdsState.value &&
+                        RemoteAdsManager.configLoaded.value &&
+                        RemoteAdsManager.config.value.isBannerEnabled
+                    ) {
+                        view.loadAd(AdRequest.Builder().build())
+                    }
+                }
+                pendingRetry[0] = retry
+                retryHandler.postDelayed(retry, delayMs)
+            }
+        }
+        view
+    }
+
+    LaunchedEffect(adView, canRequestAds, isAdsInitialized) {
+        if (canRequestAds && isAdsInitialized) {
             adView.loadAd(AdRequest.Builder().build())
         }
     }
 
     DisposableEffect(adView) {
         onDispose {
+            pendingRetry[0]?.let { retryHandler.removeCallbacks(it) }
+            pendingRetry[0] = null
             runCatching { adView.destroy() }
         }
     }

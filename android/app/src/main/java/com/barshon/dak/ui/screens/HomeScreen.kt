@@ -116,6 +116,10 @@ fun HomeScreen(
     dailyChallenge: DailyChallengeState = DailyChallengeState(),
     remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
     remoteAdBitmap: Bitmap? = null,
+    // True while any modal overlay covers Home. The Home banner (the only
+    // banner placement) is removed from composition then, so its AdView is
+    // destroyed instead of refreshing/impressing obscured under the modal.
+    modalOverlayOpen: Boolean = false,
     onOpenProfile: () -> Unit,
     onOpenTargetPoints: () -> Unit = {},
     onOpenRules: () -> Unit,
@@ -145,10 +149,14 @@ fun HomeScreen(
 
     val profileInteraction = remember { MutableInteractionSource() }
     val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
-    val showAdMobBanner = remoteConfigLoaded &&
+    // Banner is Home-only and gated by showBannerOnHome; while a modal
+    // covers Home neither the AdMob banner nor the sponsor fallback is
+    // composed (no obscured impressions, no second banner anywhere).
+    val showAdMobBanner = !modalOverlayOpen && remoteConfigLoaded &&
         remoteAd.isBannerEnabled &&
         remoteAd.showBannerOnHome
-    val showSponsorFallback = !showAdMobBanner && remoteAd.isDisplayable && remoteAd.showOnHome
+    val showSponsorFallback = !modalOverlayOpen && !showAdMobBanner &&
+        remoteAd.isDisplayable && remoteAd.showOnHome
     val showHomeAd = showAdMobBanner || showSponsorFallback
 
     // Staggered spring entrance animations for greeting banner and mode cards
