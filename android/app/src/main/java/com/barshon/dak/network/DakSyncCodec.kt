@@ -36,8 +36,10 @@ object DakSyncCodec {
             val playerName: String,
             val avatarBase64: String? = null,
             val appVersionCode: Int = BuildConfig.VERSION_CODE,
-            // Bluetooth seat-reclaim token (host-issued, unicast). Sent only
-            // guest->host inside JoinHello; never broadcast (audit P1-7).
+            // Bluetooth seat-reclaim token (host-issued, unicast). The first
+            // JoinHello is always token-free (H3): the token is sent only in
+            // a second JoinHello after the host's SEAT_RECLAIM_CHALLENGE
+            // proves it is the host that issued the token. Never broadcast.
             val reclaimToken: String? = null,
         ) : ClientPacket()
         data class Bid(val seat: SeatId, val amount: Int) : ClientPacket()
@@ -237,18 +239,58 @@ object DakSyncCodec {
         )
     }.getOrNull()
 
-    /** Host -> ONE guest endpoint only: the seat-reclaim token. Never broadcast. */
-    fun encodeSeatToken(seat: SeatId, token: String): String = JSONObject().apply {
-        put("type", "SEAT_TOKEN")
-        put("seat", seat.name)
-        put("token", token)
-    }.toString()
+    /**
+     * Host -> ONE guest endpoint only: the seat-reclaim token plus the
+     * issuing host's playerId (H3). The guest binds the token to that
+     * hostId and only ever presents it back to a host that challenges
+     * with the same hostId. Never broadcast.
+     */
+    data class SeatTokenPayload(val seat: SeatId, val token: String, val hostId: String)
 
-    fun decodeSeatToken(json: String): Pair<SeatId, String>? = runCatching {
+    fun encodeSeatToken(seat: SeatId, token: String, hostId: String): String =
+        JSONObject().apply {
+            put("type", "SEAT_TOKEN")
+            put("seat", seat.name)
+            put("token", token)
+            put("hostId", hostId)
+        }.toString()
+
+    fun decodeSeatToken(json: String): SeatTokenPayload? = runCatching {
         val obj = JSONObject(json)
         if (obj.optString("type") != "SEAT_TOKEN") return null
         val token = obj.optString("token").takeIf { it.isNotBlank() } ?: return null
-        SeatId.valueOf(obj.getString("seat")) to token
+        SeatTokenPayload(
+            seat = SeatId.valueOf(obj.getString("seat")),
+            token = token,
+            hostId = obj.optString("hostId").trim(),
+        )
+    }.getOrNull()
+
+    /**
+     * Host -> ONE guest endpoint only (H3 two-phase reclaim): a token-free
+     * JoinHello claimed a seat this host already holds for that playerId,
+     * so the host challenges the guest to present its reclaim token. The
+     * guest answers (second JoinHello with the token) only when [hostId]
+     * matches the hostId bound to its stored token — a spoofed host with
+     * the same advertised name never receives the token.
+     */
+    data class SeatReclaimChallenge(val hostId: String, val seat: SeatId)
+
+    fun encodeSeatReclaimChallenge(hostId: String, seat: SeatId): String =
+        JSONObject().apply {
+            put("type", "SEAT_RECLAIM_CHALLENGE")
+            put("hostId", hostId)
+            put("seat", seat.name)
+        }.toString()
+
+    fun decodeSeatReclaimChallenge(json: String): SeatReclaimChallenge? = runCatching {
+        val obj = JSONObject(json)
+        if (obj.optString("type") != "SEAT_RECLAIM_CHALLENGE") return null
+        val hostId = obj.optString("hostId").trim().takeIf { it.isNotBlank() } ?: return null
+        SeatReclaimChallenge(
+            hostId = hostId,
+            seat = SeatId.valueOf(obj.getString("seat")),
+        )
     }.getOrNull()
 
     fun encodeJoinRejected(reason: String): String = JSONObject().apply {
@@ -2105,8 +2147,8 @@ object DakSyncCodec {
             val teamYName: String,
             val remoteHumanIndices: Set<Int>,
             override val seq: Long,
-            // Match target for online redacted deals (no seed packet to carry
-            // it). 0 = unspecified (Bluetooth / legacy packets).
+            // Match target for redacted deals (no seed packet to carry
+            // it). 0 = unspecified (legacy packets).
             val targetScore: Int = 0,
         ) : AuthorityMove()
 
@@ -2343,9 +2385,11 @@ object DakSyncCodec {
     }.getOrNull()
 
     /**
-     * Encodes a pure `EngineAction` into a compact `< 60 byte` JSON wire packet.
-     * Every device feeds incoming actions directly into `DakPureEngine.reduce(...)` locally
-     * for 0ms latency and 100% deterministic sync across all 4 phones.
+     * Encodes a pure `EngineAction` into a compact `< 60 byte` JSON wire
+     * packet. Host emission redacts StartRound/SelectTrump/RevealTrump to
+     * authority moves on BOTH channels (H2) — the SR seed / TRUMP card
+     * forms below are never sent to guests; they remain only for local
+     * action-history encoding. Bid/Pass/Play/Collect carry no secret.
      */
     fun encodeEngineAction(action: EngineAction, seq: Long = 0L): String = when (action) {
         is EngineAction.StartRound -> JSONObject().apply {

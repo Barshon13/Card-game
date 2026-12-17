@@ -136,6 +136,7 @@ class DakPreferencesRepository(private val context: Context) {
         const val HOST_DECK_JSON = "hostDeckJson"
         const val BT_RECLAIM_TOKEN = "btReclaimToken"
         const val BT_HOST_NAME = "btHostName"
+        const val BT_HOST_ID = "btHostId"
     }
 
     private object Keys {
@@ -389,21 +390,29 @@ class DakPreferencesRepository(private val context: Context) {
         }.getOrNull()
     }
 
-    /** Bluetooth seat-reclaim token (host-issued). Stored only on-device,
-     *  excluded from backup (see res/xml/backup_rules.xml). */
-    fun saveBluetoothReclaimSync(token: String, hostName: String) {
+    /**
+     * Bluetooth seat-reclaim token (host-issued), bound to the issuing
+     * host's name AND playerId (H3): the guest only presents the token
+     * when a SEAT_RECLAIM_CHALLENGE carries the same hostId, so a spoofed
+     * host with the same advertised name never receives it. Stored only
+     * on-device, excluded from backup (see res/xml/backup_rules.xml).
+     * [loadBluetoothReclaimSync] returns (token, hostName, hostId).
+     */
+    fun saveBluetoothReclaimSync(token: String, hostName: String, hostId: String) {
         runCatching {
             syncSessionPrefs.edit()
                 .putString(SyncKeys.BT_RECLAIM_TOKEN, token)
                 .putString(SyncKeys.BT_HOST_NAME, hostName)
+                .putString(SyncKeys.BT_HOST_ID, hostId)
                 .apply()
         }
     }
 
-    fun loadBluetoothReclaimSync(): Pair<String, String>? = runCatching {
+    fun loadBluetoothReclaimSync(): Triple<String, String, String>? = runCatching {
         val token = syncSessionPrefs.getString(SyncKeys.BT_RECLAIM_TOKEN, "")?.trim().orEmpty()
         val host = syncSessionPrefs.getString(SyncKeys.BT_HOST_NAME, "")?.trim().orEmpty()
-        if (token.isBlank()) null else token to host
+        val hostId = syncSessionPrefs.getString(SyncKeys.BT_HOST_ID, "")?.trim().orEmpty()
+        if (token.isBlank()) null else Triple(token, host, hostId)
     }.getOrNull()
 
     fun clearBluetoothReclaimSync() {
@@ -411,6 +420,7 @@ class DakPreferencesRepository(private val context: Context) {
             syncSessionPrefs.edit()
                 .remove(SyncKeys.BT_RECLAIM_TOKEN)
                 .remove(SyncKeys.BT_HOST_NAME)
+                .remove(SyncKeys.BT_HOST_ID)
                 .apply()
         }
     }
