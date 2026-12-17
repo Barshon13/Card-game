@@ -318,6 +318,7 @@ fun DakGameRoot(
     val softUpdateDismissed by UpdateManager.softUpdateDismissed.collectAsStateWithLifecycle()
     val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
     val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
+    val fullscreenAdShowing by AdManager.isFullscreenAdShowing.collectAsStateWithLifecycle()
     // Rewarded unlocks are only offered when a loaded config explicitly
     // enables AdMob + rewarded; otherwise the UI shows them as unavailable
     // instead of promising a "Watch Ad" that can never load (P0-5).
@@ -393,6 +394,25 @@ fun DakGameRoot(
     // never snoozed and never dismissible — the player must update to play.
     var updatePromptReady by remember { mutableStateOf(false) }
     var updatePromptSnoozed by remember { mutableStateOf(false) }
+
+    // Every overlay that can cover Home. While any is open the Home banner
+    // (the only banner placement) is not composed at all, so it cannot
+    // refresh or impress obscured under a modal / fullscreen ad.
+    val homeModalOverlayOpen = state.phase != GamePhase.TITLE ||
+        profileOpen || rulesOpen || settingsOpen || tableThemesOpen ||
+        targetPointsOpen || leaderboardOpen || dailyChallengeOpen ||
+        howToPlayOpen || privateLobbyOpen || scoreboardOpen ||
+        state.offlinePauseMenuOpen || state.offlineResumePromptOpen ||
+        state.rejoinPromptSession != null || state.leaveMatchConfirmOpen ||
+        state.dismissedMatchReason != null ||
+        state.privateRoom.pendingNearbyApprovalEndpointId != null ||
+        (state.privateRoom.nearbyReconnectAvailable && !state.privateRoom.isConnected) ||
+        fullscreenAdShowing ||
+        (updatePromptReady && state.phase == GamePhase.TITLE &&
+            (updateConfig.isForceUpdateRequired ||
+                (!updatePromptSnoozed &&
+                    (updateConfig.isSoftUpdateAvailable ||
+                        !state.versionMismatchPrompt.isNullOrBlank()))))
     LaunchedEffect(state.phase, state.isPrefsLoaded, showLaunchWelcome) {
         if (state.phase == GamePhase.TITLE && state.isPrefsLoaded && !showLaunchWelcome) {
             delay(3000)
@@ -510,6 +530,7 @@ fun DakGameRoot(
                         dailyChallenge = state.dailyChallenge,
                         remoteAd = remoteAd,
                         remoteAdBitmap = remoteAdBitmap,
+                        modalOverlayOpen = homeModalOverlayOpen,
                         onOpenProfile = { profileOpen = true },
                         onOpenTargetPoints = { targetPointsOpen = true },
                         onOpenRules = { rulesOpen = true },
@@ -678,7 +699,6 @@ fun DakGameRoot(
                     localPlayerName = state.localPlayerName,
                     localAvatarIndex = state.avatarIndex,
                     localAvatarBase64 = state.localAvatarBase64,
-                    remoteAd = remoteAd,
                     onUpdateRoom = { viewModel.updatePrivateRoom(it) },
                     onCreateOnlineRoom = { viewModel.createOnlineRoom() },
                     onJoinOnlineRoom = { code -> viewModel.joinOnlineRoom(code) },

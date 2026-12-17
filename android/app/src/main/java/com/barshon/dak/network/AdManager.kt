@@ -20,6 +20,7 @@ import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Why a rewarded ad cannot be shown right now (honest UI, no eternal "loading"). */
 enum class RewardedUnavailableReason {
@@ -132,8 +133,9 @@ fun rewardedDayKey(nowWallMs: Long): String =
  * - Initializes `MobileAds` ONLY when the remote config has loaded
  *   (`RemoteAdsManager.configLoaded`, cache or fetch — P0-5 fail-closed),
  *   `ConsentManager.canRequestAds(context)` and `admobEnabled` are all true.
- * - Adaptive Banner helper (`getAdaptiveBannerAdSize`) used ONLY at the bottom of Home Screen and Multiplayer Lobby
- *   (strictly hidden on `GameTableScreen`).
+ * - Adaptive Banner helper (`getAdaptiveBannerAdSize`) used ONLY at the bottom of the Home Screen
+ *   (banner is Home-only: never in the lobby, strictly hidden on `GameTableScreen`, and
+ *   disposed while any modal overlay covers Home so it cannot impress obscured).
  * - Preloaded Interstitial ONLY at `MATCH_OVER` ("Play Again" / "Home") respecting the 180s (`interstitialCooldownSec`) cooldown.
  * - Preloaded Rewarded Video Ad (`RewardedAd`) to unlock premium Table Themes and background songs
  *   for 1 hour (max 2 ads per hour per item) and 1-time Offline single-player "Undo".
@@ -145,6 +147,20 @@ object AdManager {
 
     @Volatile
     private var isInitialized = false
+
+    private val _isInitializedState = MutableStateFlow(false)
+
+    /** True only after the `MobileAds.initialize` callback has completed. Banner loads gate on this. */
+    val isInitializedState: StateFlow<Boolean> = _isInitializedState.asStateFlow()
+
+    /**
+     * True from the moment an interstitial show is claimed until its
+     * dismiss/failure callback fires `onContinue`. A second match-over tap
+     * in that window must be dropped, not treated as "no ad ready" (which
+     * would start the rematch/home transition under the rising ad and then
+     * fire `onContinue` a second time on dismiss).
+     */
+    private val interstitialShowInFlight = AtomicBoolean(false)
 
     @Volatile
     private var isInitializing = false
@@ -236,6 +252,7 @@ object AdManager {
             MobileAds.initialize(appContext) {
                 isInitializing = false
                 isInitialized = true
+                _isInitializedState.value = true
                 Log.d(TAG, "MobileAds initialized with UMP consent & mediation")
                 preloadInterstitial(appContext, RemoteAdsManager.config.value.interstitialAdUnitId)
                 preloadRewardedAd(appContext, RemoteAdsManager.config.value.rewardedAdUnitId)
@@ -251,7 +268,7 @@ object AdManager {
     }
 
     /**
-     * Computes an anchored Adaptive Banner `AdSize` for the bottom of Home Screen and Multiplayer Lobby.
+     * Computes an anchored Adaptive Banner `AdSize` for the bottom of the Home Screen (Home-only).
      */
     fun getAdaptiveBannerAdSize(context: Context, maxWidthDp: Int = 360): AdSize {
         val displayMetrics = context.resources.displayMetrics
@@ -406,6 +423,14 @@ object AdManager {
         activity: Activity?,
         onContinue: () -> Unit,
     ) {
+        // Double-tap race: a show is already claimed and its ad has been
+        // consumed, so a later call would see `ad == null` and continue
+        // immediately under the fullscreen ad. Drop it instead — the first
+        // call's dismiss/failure fires the single `onContinue`.
+        if (interstitialShowInFlight.get()) {
+            Log.d(TAG, "Interstitial show already in flight; dropping duplicate continue")
+            return
+        }
         val cfg = RemoteAdsManager.config.value
         val ad = interstitialAd
         if (activity != null) loadPersistedInterstitialCooldown(activity)
@@ -423,11 +448,19 @@ object AdManager {
             return
         }
 
+        // Claim the show BEFORE consuming the ad, so any concurrent/later
+        // call observes the in-flight flag rather than a null ad. If the
+        // claim fails, another call already owns the single onContinue.
+        if (!interstitialShowInFlight.compareAndSet(false, true)) {
+            Log.d(TAG, "Interstitial show already claimed; dropping duplicate continue")
+            return
+        }
         interstitialAd = null
         var handled = false
         fun finishOnce() {
             if (!handled) {
                 handled = true
+                interstitialShowInFlight.set(false)
                 onContinue()
             }
         }

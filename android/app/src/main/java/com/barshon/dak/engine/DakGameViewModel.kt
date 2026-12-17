@@ -6051,7 +6051,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (_uiState.value.hasSavedOfflineMatch) {
             _uiState.update { it.copy(offlineResumePromptOpen = true) }
         } else {
-            startOfflineMatch()
+            // No saved offline match to resume, so this is always a brand
+            // new match. Force-fresh so scores/history/dealer from a
+            // finished offline or private match can never carry over and
+            // start the "new" match already at/over target.
+            startOfflineMatch(forceFresh = true)
         }
     }
 
@@ -6648,6 +6652,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 roundSummaryDeadlineMs = 0L,
                 matchWinnerTeam = null,
                 rematchRequestedBySeats = emptySet(),
+                // Clear finished-match state so Home -> Offline can never
+                // resume it as a "next round". A saved offline match is
+                // unaffected: resume restores it from disk, and the Home
+                // saved-score display is re-read from prefs.
+                cumulativePoints = mapOf(TeamId.X to 0, TeamId.Y to 0),
+                roundHistory = emptyList(),
+                lastRoundScore = null,
+                roundNumber = 1,
+                dealerSeat = SeatId.SOUTH,
                 centerTrickCards = emptyMap(),
                 currentTrickPlays = emptyList(),
                 dealFlights = emptyList(),

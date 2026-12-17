@@ -155,7 +155,6 @@ import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.userMessage
 import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.NearbyBluetoothManager
-import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
 import com.barshon.dak.network.UpdateManager
 import com.barshon.dak.ui.theme.DakColors
@@ -2428,7 +2427,6 @@ fun PrivateLobbyModal(
     localPlayerName: String,
     localAvatarIndex: Int = 0,
     localAvatarBase64: String? = null,
-    remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
     onUpdateRoom: ((PrivateRoomState) -> PrivateRoomState) -> Unit,
     onCreateOnlineRoom: () -> Unit,
     onJoinOnlineRoom: (String) -> Unit,
@@ -2449,7 +2447,6 @@ fun PrivateLobbyModal(
 ) {
     val context = LocalContext.current
     val strings = LocalDakStrings.current
-    val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
     var copiedFeedback by remember(room.roomCode) { mutableStateOf(false) }
     var pendingNearbyAction by remember { mutableStateOf<String?>(null) }
     var nearbyRationaleAction by remember { mutableStateOf<String?>(null) }
@@ -3436,15 +3433,10 @@ fun PrivateLobbyModal(
                 }
             }
 
-            if (!isMatchStarted && remoteConfigLoaded && remoteAd.isBannerEnabled) {
-                AdMobBannerBar(
-                    adUnitId = remoteAd.bannerAdUnitId,
-                    maxWidthDp = 420,
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(top = 2.dp),
-                )
-            }
+            // No banner in the lobby: banner placement is Home-only
+            // (showBannerOnHome), and a lobby banner here would sit under
+            // the Start CTA (misclick risk) while the Home banner impressed
+            // obscured beneath this modal.
         }
     }
 }
@@ -3853,6 +3845,12 @@ fun MatchResultModal(
     val strings = LocalDakStrings.current
     val teamX = teamNames[TeamId.X] ?: strings.teamXName
     val teamY = teamNames[TeamId.Y] ?: strings.teamYName
+    // Tap latch: the first match-over tap may show an interstitial before
+    // its continuation runs, so a second tap (either button) must not fire
+    // another continuation under the ad. Keyed on hasRequestedRematch so a
+    // guest who requested a rematch (continuation done, modal still up
+    // waiting for the host) gets a working Back-to-Home button again.
+    var actionLatched by remember(hasRequestedRematch) { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = {},
@@ -4102,7 +4100,13 @@ fun MatchResultModal(
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
-                    onClick = onBackToHome,
+                    onClick = {
+                        if (!actionLatched) {
+                            actionLatched = true
+                            onBackToHome()
+                        }
+                    },
+                    enabled = !actionLatched,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFF153426),
                         contentColor = Color.White,
@@ -4125,9 +4129,15 @@ fun MatchResultModal(
                     hasRequestedRematch -> strings.requestedLabel
                     else -> strings.requestRematch
                 }
-                val rematchEnabled = !isMultiplayer || isHost || !hasRequestedRematch
+                val rematchEnabled = !actionLatched &&
+                    (!isMultiplayer || isHost || !hasRequestedRematch)
                 Button(
-                    onClick = onRematch,
+                    onClick = {
+                        if (!actionLatched) {
+                            actionLatched = true
+                            onRematch()
+                        }
+                    },
                     enabled = rematchEnabled,
                     interactionSource = rematchInteraction,
                     colors = ButtonDefaults.buttonColors(
