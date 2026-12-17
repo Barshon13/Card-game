@@ -15,6 +15,7 @@ object BluetoothProtocol {
     val HOST_ONLY_TYPES = setOf(
         "LOBBY_SYNC", "PUBLIC_STATE", "PRIVATE_HAND", "ACTION_REJECTED",
         "VERSION_MISMATCH", "MATCH_DISMISSED", "SEAT_TOKEN", "JOIN_REJECTED",
+        "SEAT_RECLAIM_CHALLENGE",
     )
 
     /** Packets only a guest may send to the host. */
@@ -67,7 +68,8 @@ object BluetoothProtocol {
 
     /**
      * Accept the current OR the previous reclaim-token hash. The host
-     * rotates the token on every JoinHello and unicasts the new one; if
+     * rotates the token on every accepted JoinHello and unicasts the new
+     * one; if
      * that SEAT_TOKEN packet is lost (the very disconnect the guest is
      * recovering from), the guest still holds the previous token.
      * Accepting only the newest hash made every later reconnect fail

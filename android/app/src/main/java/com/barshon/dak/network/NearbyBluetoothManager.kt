@@ -129,6 +129,13 @@ class NearbyBluetoothManager(
     }
 
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Serial receive (M10): payloads must reach the ViewModel in arrival
+    // order — on the multi-thread bgScope a PlayCard n+1 could be handled
+    // before n and the seq gate then dropped the earlier move. PING/PONG
+    // stay synchronous in the callback so RTT never queues behind game
+    // packets.
+    private val receiveDispatcher = Dispatchers.Default.limitedParallelism(1)
+    private val receiveScope = CoroutineScope(SupervisorJob() + receiveDispatcher)
     private val sendDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val sendScope = CoroutineScope(SupervisorJob() + sendDispatcher)
     private val connectedEndpoints = ConcurrentHashMap.newKeySet<String>()
@@ -215,23 +222,25 @@ class NearbyBluetoothManager(
             if (payload.type != Payload.Type.BYTES) return
             val bytes = payload.asBytes() ?: return
             endpointLastSeenElapsedMs[endpointId] = SystemClock.elapsedRealtime()
-            bgScope.launch {
-                val text = String(bytes, Charsets.UTF_8)
-                if (text.contains("\"type\":\"PING\"")) {
-                    val ts = runCatching { JSONObject(text).optLong("ts", 0L) }.getOrDefault(0L)
-                    if (ts > 0L) {
-                        sendControlBytes(endpointId, "{\"type\":\"PONG\",\"ts\":$ts}".toByteArray(Charsets.UTF_8))
-                    }
-                    return@launch
+            // PING/PONG synchronous (M10): answered inline, never queued
+            // behind game packets on the serial receive dispatcher.
+            val text = String(bytes, Charsets.UTF_8)
+            if (text.contains("\"type\":\"PING\"")) {
+                val ts = runCatching { JSONObject(text).optLong("ts", 0L) }.getOrDefault(0L)
+                if (ts > 0L) {
+                    sendControlBytes(endpointId, "{\"type\":\"PONG\",\"ts\":$ts}".toByteArray(Charsets.UTF_8))
                 }
-                if (text.contains("\"type\":\"PONG\"")) {
-                    val ts = runCatching { JSONObject(text).optLong("ts", 0L) }.getOrDefault(0L)
-                    if (ts > 0L) {
-                        val rtt = PingMath.rttMs(ts, SystemClock.elapsedRealtime())
-                        onLatencyMeasured(endpointId, rtt)
-                    }
-                    return@launch
+                return
+            }
+            if (text.contains("\"type\":\"PONG\"")) {
+                val ts = runCatching { JSONObject(text).optLong("ts", 0L) }.getOrDefault(0L)
+                if (ts > 0L) {
+                    val rtt = PingMath.rttMs(ts, SystemClock.elapsedRealtime())
+                    onLatencyMeasured(endpointId, rtt)
                 }
+                return
+            }
+            receiveScope.launch {
                 onPacketReceived(endpointId, text)
             }
         }
@@ -429,7 +438,19 @@ class NearbyBluetoothManager(
 
     fun sendJsonTo(endpointId: String, json: String) {
         if (endpointId !in connectedEndpoints) return
-        enqueuePayloadBytes(endpointId, json.toByteArray(Charsets.UTF_8))
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        // Oversized guard (M10): Nearby BYTES caps at 32,768B; an
+        // oversized payload previously failed inside sendPayload as a
+        // log line only and guests froze. Drop it here, loudly in the
+        // log — callers that can shrink (lobby sync avatars) already do.
+        if (!BluetoothProtocol.payloadFitsNearby(bytes.size)) {
+            android.util.Log.w(
+                "DakNearby",
+                "sendJsonTo dropped oversized payload (${bytes.size}B > Nearby cap)",
+            )
+            return
+        }
+        enqueuePayloadBytes(endpointId, bytes)
     }
 
     val connectedCount: Int
@@ -438,6 +459,13 @@ class NearbyBluetoothManager(
     fun broadcastJson(json: String) {
         if (connectedEndpoints.isEmpty()) return
         val bytes = json.toByteArray(Charsets.UTF_8)
+        if (!BluetoothProtocol.payloadFitsNearby(bytes.size)) {
+            android.util.Log.w(
+                "DakNearby",
+                "broadcastJson dropped oversized payload (${bytes.size}B > Nearby cap)",
+            )
+            return
+        }
         connectedEndpoints.forEach { ep ->
             enqueuePayloadBytes(ep, bytes)
         }

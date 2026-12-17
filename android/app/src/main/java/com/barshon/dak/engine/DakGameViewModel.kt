@@ -82,18 +82,33 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun onlineId(): String = onlinePlayerId
     private val peerSeatByPlayerId = mutableMapOf<String, SeatId>()
     private val nearbyEndpointBySeat = mutableMapOf<SeatId, String>()
-    // Bluetooth seat-reclaim (audit P1-7/P1-8): host keeps only token
+    // Bluetooth seat-reclaim (audit P1-7/P1-8, H3): host keeps only token
     // HASHES per seat; a guest keeps its own token (persisted on-device,
-    // excluded from backup) and presents it in JoinHello to reclaim the
-    // exact seat after a disconnect. playerId alone never reclaims.
+    // excluded from backup) bound to the issuing host's playerId. The
+    // first JoinHello is always token-free; the guest presents the token
+    // only after the host's SEAT_RECLAIM_CHALLENGE carries that same
+    // hostId, so a spoofed host with the same advertised name never
+    // receives it. playerId alone never reclaims.
     private val bluetoothReclaimHashBySeat = ConcurrentHashMap<SeatId, String>()
     // Previous token hash per seat: if the rotated SEAT_TOKEN packet was
     // lost in the disconnect, the guest presents the previous token and
     // must still reclaim (see BluetoothProtocol.reclaimTokenMatchesAny).
     private val bluetoothReclaimPrevHashBySeat = ConcurrentHashMap<SeatId, String>()
     @Volatile private var myBluetoothReclaimToken: String? = null
+    // playerId of the host that issued myBluetoothReclaimToken (H3).
+    @Volatile private var myBluetoothReclaimHostId: String = ""
     @Volatile private var nearbyHostEndpointId: String? = null
     @Volatile private var nearbyHostName: String = ""
+    // Host-side pending Bluetooth seat swaps (M6): a SwapResponse is only
+    // honoured when it matches a swap this host actually forwarded or
+    // sent, from the target seat, within the expiry — never unsolicited.
+    private data class PendingBluetoothSwap(
+        val requestId: String,
+        val fromSeat: SeatId,
+        val toSeat: SeatId,
+        val expiresAtElapsedMs: Long,
+    )
+    private val pendingBluetoothSwaps = ConcurrentHashMap<String, PendingBluetoothSwap>()
     @Volatile private var awaitingNearbyReconnect: Boolean = false
     private val remoteHumanSeats = mutableSetOf<SeatId>()
     private val disconnectGraceJobs = mutableMapOf<SeatId, Job>()
@@ -343,10 +358,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     nearbyHostEndpointId = endpointId
                     nearbyHostName = peerName
                     awaitingNearbyReconnect = false
+                    // Load the persisted reclaim binding (H3) but do NOT
+                    // send the token yet: the first JoinHello is always
+                    // token-free. It is presented only if this host
+                    // challenges with the bound hostId.
                     if (myBluetoothReclaimToken.isNullOrBlank()) {
-                        prefsRepo.loadBluetoothReclaimSync()
-                            ?.takeIf { it.second == peerName }
-                            ?.let { myBluetoothReclaimToken = it.first }
+                        prefsRepo.loadBluetoothReclaimSync()?.let { (token, _, hostId) ->
+                            myBluetoothReclaimToken = token
+                            myBluetoothReclaimHostId = hostId
+                        }
                     }
                     val myName = _uiState.value.localPlayerName.ifBlank { "Friend" }
                     val myAvatarB64 = _uiState.value.localAvatarBase64
@@ -367,8 +387,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             )
                         )
                     }
+                    // Token-free first JoinHello (H3): a same-name spoofed
+                    // host must never receive the reclaim token.
                     val helloJson = DakSyncCodec.encodeClientPacket(
-                        DakSyncCodec.ClientPacket.JoinHello(localPlayerId, myName, myAvatarB64, reclaimToken = myBluetoothReclaimToken)
+                        DakSyncCodec.ClientPacket.JoinHello(localPlayerId, myName, myAvatarB64)
                     )
                     nearbyBluetoothManager.broadcastJson(helloJson)
                 }
@@ -377,6 +399,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 val lostSeat = nearbyEndpointBySeat.entries.firstOrNull { it.value == endpointId }?.key
                 if (lostSeat != null) {
                     nearbyEndpointBySeat.remove(lostSeat)
+                    // A disconnected seat can no longer consent to a swap (M6).
+                    pendingBluetoothSwaps.entries.removeAll { (_, pending) ->
+                        pending.fromSeat == lostSeat || pending.toSeat == lostSeat
+                    }
                 }
                 val room = _uiState.value.privateRoom
                 if (room.isHost) {
@@ -1009,7 +1035,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         if (room.isHost) {
                             broadcastPeerLobbySync()
                         } else {
-                            sendClientPacket(DakSyncCodec.ClientPacket.JoinHello(localPlayerId, cleanName, newAvatarBase64, reclaimToken = myBluetoothReclaimToken))
+                            // Same-endpoint profile update: token-free (H3);
+                            // the host recognises the seated endpoint.
+                            sendClientPacket(DakSyncCodec.ClientPacket.JoinHello(localPlayerId, cleanName, newAvatarBase64))
                         }
                     }
                 }
@@ -1499,6 +1527,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
             if (room.isHost) {
                 val targetEp = nearbyEndpointBySeat[targetSeat] ?: return
+                // Record before sending (M6): the guest's SwapResponse is
+                // only honoured against this pending entry.
+                recordPendingBluetoothSwap(req.requestId, req.fromSeat, req.toSeat)
                 val packetJson = DakSyncCodec.encodeClientPacket(
                     DakSyncCodec.ClientPacket.SwapRequest(
                         requestId = req.requestId,
@@ -1574,6 +1605,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         if (room.channel == PrivateChannel.BLUETOOTH_NEARBY) {
             if (room.isHost) {
+                // Host is the responder here (no SwapResponse follows);
+                // drop the pending record either way (M6).
+                pendingBluetoothSwaps.remove(req.requestId)
                 if (accepted) {
                     swapNearbySeatsAsHost(req.fromSeat, room.localSeat)
                     broadcastPeerLobbySync()
@@ -1687,6 +1721,20 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         playerIdBySeat.clear()
         playerIdBySeat.putAll(newPidBySeat)
 
+        // Reclaim-token hashes follow their seat (M5): without this a
+        // swapped/shuffled guest could never reclaim its new seat.
+        val newReclaimHashes = bluetoothReclaimHashBySeat.entries
+            .associate { (oldSeat, hash) -> (oldToNew[oldSeat] ?: oldSeat) to hash }
+        bluetoothReclaimHashBySeat.clear()
+        bluetoothReclaimHashBySeat.putAll(newReclaimHashes)
+        val newReclaimPrevHashes = bluetoothReclaimPrevHashBySeat.entries
+            .associate { (oldSeat, hash) -> (oldToNew[oldSeat] ?: oldSeat) to hash }
+        bluetoothReclaimPrevHashBySeat.clear()
+        bluetoothReclaimPrevHashBySeat.putAll(newReclaimPrevHashes)
+
+        // Seat meanings just changed: no pending swap survives a remap (M6).
+        pendingBluetoothSwaps.clear()
+
         val newBots = room.botSeats.mapNotNull { oldToNew[it] }.toSet()
         val newLocalSeat = oldToNew[room.localSeat] ?: room.localSeat
 
@@ -1721,6 +1769,36 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 ),
             )
         }
+    }
+
+    /** Records a Bluetooth swap this host sent/forwarded (M6, 60s expiry). */
+    private fun recordPendingBluetoothSwap(requestId: String, fromSeat: SeatId, toSeat: SeatId) {
+        if (requestId.isBlank()) return
+        pendingBluetoothSwaps[requestId] = PendingBluetoothSwap(
+            requestId = requestId,
+            fromSeat = fromSeat,
+            toSeat = toSeat,
+            expiresAtElapsedMs = SystemClock.elapsedRealtime() + 60_000L,
+        )
+    }
+
+    /**
+     * Consumes the pending swap matching a SwapResponse (M6). Returns true
+     * only for an exact requestId/from/to match sent by the target seat
+     * before expiry; a matching response is consumed once whether it
+     * accepts or declines. Mismatched/unsolicited responses change nothing.
+     */
+    private fun consumePendingBluetoothSwap(
+        requestId: String,
+        fromSeat: SeatId,
+        toSeat: SeatId,
+        senderSeat: SeatId,
+    ): Boolean {
+        val pending = pendingBluetoothSwaps[requestId] ?: return false
+        if (pending.fromSeat != fromSeat || pending.toSeat != toSeat) return false
+        if (senderSeat != toSeat) return false
+        pendingBluetoothSwaps.remove(requestId)
+        return SystemClock.elapsedRealtime() <= pending.expiresAtElapsedMs
     }
 
     fun regeneratePrivateRoomCode() {
@@ -2048,8 +2126,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     /**
      * Guest mid-match rejoin (P1-8): rediscover the same host (it
-     * re-advertises on disconnect) and auto-connect; JoinHello then
-     * presents the reclaim token so the host restores the exact seat.
+     * re-advertises on disconnect) and auto-connect; the token-free
+     * JoinHello draws a SEAT_RECLAIM_CHALLENGE and only a hostId match
+     * releases the reclaim token that restores the exact seat (H3).
      */
     fun reconnectNearbyHost() {
         val room = _uiState.value.privateRoom
@@ -2107,6 +2186,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         peerSeatByPlayerId.clear()
         bluetoothReclaimHashBySeat.clear()
         bluetoothReclaimPrevHashBySeat.clear()
+        pendingBluetoothSwaps.clear()
+        // Voluntary disconnect ends the reclaim binding (H3): the token,
+        // its hostId and the host name are forgotten in memory and on
+        // disk, so joining another table can never present the previous
+        // host's token. Involuntary disconnects/Reconnect do not come
+        // through here and keep the token.
+        myBluetoothReclaimToken = null
+        myBluetoothReclaimHostId = ""
+        nearbyHostName = ""
+        prefsRepo.clearBluetoothReclaimSync()
         nearbyHostEndpointId = null
         awaitingNearbyReconnect = false
         nearbyEndpointBySeat.clear()
@@ -2285,6 +2374,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             onlineRoomManager.disconnect()
             nearbyBluetoothManager.stopAll()
             peerSeatByPlayerId.clear()
+            pendingBluetoothSwaps.clear()
             nearbyEndpointBySeat.clear()
             remoteHumanSeats.clear()
             playerIdBySeat.clear()
@@ -3101,6 +3191,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         nearbyEndpointBySeat.entries.firstOrNull { it.value == ep }?.key
                     }
                     if (senderSeat == null || senderSeat != reqPacket.fromSeat) return
+                    // Record before showing/forwarding (M6): only a
+                    // SwapResponse matching this entry can swap seats.
+                    recordPendingBluetoothSwap(
+                        reqPacket.requestId,
+                        reqPacket.fromSeat,
+                        reqPacket.toSeat,
+                    )
                     if (reqPacket.toSeat == curr.localSeat) {
                         _uiState.update {
                             it.copy(
@@ -3158,10 +3255,67 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             "SEAT_TOKEN" -> {
-                val (seat, token) = DakSyncCodec.decodeSeatToken(json) ?: return
-                if (seat == _uiState.value.localSeat || _uiState.value.phase == GamePhase.TITLE) {
-                    myBluetoothReclaimToken = token
-                    prefsRepo.saveBluetoothReclaimSync(token, nearbyHostName)
+                val payload = DakSyncCodec.decodeSeatToken(json) ?: return
+                if (payload.seat == _uiState.value.localSeat || _uiState.value.phase == GamePhase.TITLE) {
+                    myBluetoothReclaimToken = payload.token
+                    myBluetoothReclaimHostId = payload.hostId
+                    prefsRepo.saveBluetoothReclaimSync(
+                        payload.token,
+                        nearbyHostName,
+                        payload.hostId,
+                    )
+                }
+            }
+            "SEAT_RECLAIM_CHALLENGE" -> {
+                // Two-phase reclaim (H3): present the token only when the
+                // challenging hostId is the host that issued it. A
+                // mismatch means a same-name spoof (or a different table):
+                // keep the token, show an error and disconnect.
+                val challenge = DakSyncCodec.decodeSeatReclaimChallenge(json) ?: return
+                if (myBluetoothReclaimToken.isNullOrBlank()) {
+                    prefsRepo.loadBluetoothReclaimSync()?.let { (token, _, hostId) ->
+                        myBluetoothReclaimToken = token
+                        myBluetoothReclaimHostId = hostId
+                    }
+                }
+                val token = myBluetoothReclaimToken
+                if (!token.isNullOrBlank() &&
+                    myBluetoothReclaimHostId.isNotBlank() &&
+                    challenge.hostId == myBluetoothReclaimHostId
+                ) {
+                    val curr = _uiState.value
+                    val helloJson = DakSyncCodec.encodeClientPacket(
+                        DakSyncCodec.ClientPacket.JoinHello(
+                            localPlayerId,
+                            curr.localPlayerName.ifBlank { "Friend" },
+                            curr.localAvatarBase64,
+                            reclaimToken = token,
+                        ),
+                    )
+                    val targetEndpoint = senderEndpointId ?: nearbyHostEndpointId
+                    if (targetEndpoint != null) {
+                        nearbyBluetoothManager.sendJsonTo(targetEndpoint, helloJson)
+                    } else {
+                        nearbyBluetoothManager.broadcastJson(helloJson)
+                    }
+                } else {
+                    nearbyHostEndpointId = null
+                    awaitingNearbyReconnect = false
+                    nearbyBluetoothManager.stopAll()
+                    _uiState.update { curr ->
+                        curr.copy(
+                            privateRoom = curr.privateRoom.copy(
+                                isConnected = false,
+                                isBusy = false,
+                                isNearbyScanning = false,
+                                nearbyReconnectAvailable =
+                                    curr.phase != GamePhase.TITLE &&
+                                        curr.phase != GamePhase.MATCH_OVER,
+                                statusMessage = null,
+                                errorMessage = "This host could not be verified as your original table, so your seat was not reclaimed. Reconnect to the original host to rejoin.",
+                            ),
+                        )
+                    }
                 }
             }
             "JOIN_REJECTED" -> {
@@ -3505,7 +3659,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(bgCodecDispatcher) {
             if (isActiveMultiplayerHost()) return@launch
             if (moveJson.length > OnlineProtocol.MAX_PACKET_BYTES) return@launch
-            val decodedEngine = DakSyncCodec.decodeEngineAction(moveJson)
+            // Authority packets first where the two codecs overlap: a
+            // redacted SHOW carries the revealed card in "c", and decoding
+            // it as an EngineAction RevealTrump silently dropped the card
+            // (the guest has no seed/hidden card to derive it from).
+            // RDEAL/HIDE/W23/HOST_MIG exist only as authority moves.
+            // BID/PASS/PLAY/COL keep the engine path (pure-state sync).
+            val moveObj = runCatching { JSONObject(moveJson) }.getOrNull()
+            val moveType = moveObj?.optString("t").orEmpty()
+            val isAuthorityPacket = moveType in setOf("RDEAL", "HIDE", "W23", "HOST_MIG") ||
+                (moveType == "SHOW" && !moveObj?.optString("c").isNullOrBlank())
+            val decodedEngine = if (isAuthorityPacket) {
+                null
+            } else {
+                DakSyncCodec.decodeEngineAction(moveJson)
+            }
             if (decodedEngine != null) {
                 val (pktSeq, engineAction) = decodedEngine
                 val effectiveSeq = if (pktSeq > 0L) pktSeq else keySeq
@@ -3624,9 +3792,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         },
                         playerNames = names,
                         teamNames = mapOf(TeamId.X to move.teamXName, TeamId.Y to move.teamYName),
-                        // Redacted online deal: our own hand arrives via
-                        // private/{uid} and may already be here — never wipe
-                        // it. Other seats' cards are never sent (P0-1).
+                        // Redacted deal (online + Bluetooth, H2): our own
+                        // hand arrives via the private unicast and may
+                        // already be here — never wipe it. Other seats'
+                        // cards are never sent (P0-1).
                         hands = SeatId.entries.associateWith { seat ->
                             if (redactedDeal && seat == mySeat) {
                                 curr.hands[seat].orEmpty()
@@ -3891,7 +4060,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     animateWavePacketsOnClient(dealOrder, queue, mySeat, cardsPerSeat = 4)
                     if (redactedDeal) {
                         // Our full hand (12 as bidder, 13 otherwise) arrives
-                        // via private/{uid}; don't start trick play short.
+                        // via the private unicast; don't start trick play short.
                         val expected = if (mySeat == _uiState.value.highestBidder) 12 else 13
                         var waitedMs = 0L
                         while (_uiState.value.hands[mySeat].orEmpty().size < expected &&
@@ -4157,8 +4326,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         cardsPerSeat: Int,
     ) {
         dealOrder.forEachIndexed { seatIdx, seat ->
-            // Redacted online deal: queue is empty, but the deal flights
-            // still animate; cards themselves arrive via private/{uid}.
+            // Redacted deal: queue is empty, but the deal flights still
+            // animate; cards themselves arrive via the private unicast.
             val take = cardsPerSeat.coerceAtMost(queue.size)
             val packet = ArrayList<Card>(take)
             repeat(take) { packet.add(queue.removeAt(0)) }
@@ -5256,15 +5425,30 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         }
 
                         val existingSeat = peerSeatByPlayerId[packet.playerId]
-                        // Seat reclaim (P1-7/P1-8): playerId is visible to
-                        // the room, so it alone never reclaims a seat. If
-                        // the seat exists and this is a new endpoint (or a
-                        // match is running), the host-issued reclaim token
-                        // must match. Same-endpoint re-hello (profile
-                        // update) is the only token-free path.
+                        // Seat reclaim (P1-7/P1-8, H3 two-phase): playerId
+                        // is visible to the room, so it alone never
+                        // reclaims a seat. Same-endpoint re-hello (profile
+                        // update) is token-free. A new endpoint first
+                        // sends a token-free JoinHello; the host answers
+                        // with a SEAT_RECLAIM_CHALLENGE naming its hostId
+                        // and the guest presents the token only if that
+                        // hostId matches the one bound to its token — a
+                        // same-name spoofed host never receives it.
                         if (existingSeat != null) {
                             val sameEndpoint = senderEndpointId != null &&
                                 nearbyEndpointBySeat[existingSeat] == senderEndpointId
+                            if (!sameEndpoint && packet.reclaimToken.isNullOrBlank()) {
+                                if (senderEndpointId != null) {
+                                    nearbyBluetoothManager.sendJsonTo(
+                                        senderEndpointId,
+                                        DakSyncCodec.encodeSeatReclaimChallenge(
+                                            hostId = localPlayerId,
+                                            seat = existingSeat,
+                                        ),
+                                    )
+                                }
+                                return@withContext
+                            }
                             val tokenOk = BluetoothProtocol.reclaimTokenMatchesAny(
                                 packet.reclaimToken,
                                 bluetoothReclaimHashBySeat[existingSeat],
@@ -5310,7 +5494,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 BluetoothProtocol.reclaimTokenHash(freshToken)
                             nearbyBluetoothManager.sendJsonTo(
                                 senderEndpointId,
-                                DakSyncCodec.encodeSeatToken(seatToAssign, freshToken),
+                                DakSyncCodec.encodeSeatToken(
+                                    seatToAssign,
+                                    freshToken,
+                                    hostId = localPlayerId,
+                                ),
                             )
                         }
                         remoteHumanSeats.add(seatToAssign)
@@ -5377,6 +5565,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             nearbyEndpointBySeat.entries.firstOrNull { it.value == ep }?.key
                         }
                         if (senderSeat == null || senderSeat != packet.fromSeat) return@withContext
+                        // Record before showing/forwarding (M6).
+                        recordPendingBluetoothSwap(
+                            packet.requestId,
+                            packet.fromSeat,
+                            packet.toSeat,
+                        )
                         if (packet.toSeat == curr.localSeat) {
                             _uiState.update {
                                 it.copy(
@@ -5405,6 +5599,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             nearbyEndpointBySeat.entries.firstOrNull { it.value == ep }?.key
                         }
                         if (senderSeat == null || senderSeat != packet.toSeat) return@withContext
+                        // Only a response to a swap this host actually
+                        // sent/forwarded, unexpired, consumed once (M6) —
+                        // an unsolicited SwapResponse swaps nothing.
+                        val pendingOk = consumePendingBluetoothSwap(
+                            requestId = packet.requestId,
+                            fromSeat = packet.fromSeat,
+                            toSeat = packet.toSeat,
+                            senderSeat = senderSeat,
+                        )
+                        if (!pendingOk) return@withContext
                         if (packet.accepted) {
                             swapNearbySeatsAsHost(packet.fromSeat, packet.toSeat)
                             broadcastPeerLobbySync()
@@ -5713,27 +5917,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Broadcasts a compact `< 60 byte` `EngineAction` packet (`SR`, `BID`, `PASS`, `TRUMP`, `SHOW`, `PLAY`, `COL`)
-     * to all connected Online Room or Nearby Bluetooth peers BEFORE local animation delays.
-     */
-    /**
-     * Host -> guests move emission.
+     * Host -> guests move emission, BEFORE local animation delays.
      *
-     * Bluetooth keeps the deterministic EngineAction stream (seed included;
-     * Nearby is a physically-present channel — audit P1-7 tracks its own
-     * hardening). Online (P0-1) the seed and the hidden trump card must
-     * never reach guests, so StartRound/SelectTrump/RevealTrump are
-     * translated to redacted authority moves and each guest's cards are
-     * delivered separately under `private/{uid}`:
+     * Both channels (P0-1 online, H2 Bluetooth): the deal seed and the
+     * hidden trump card must never reach guests — a Bluetooth guest with
+     * the seed could reconstruct every hand and the hidden trump before
+     * reveal. StartRound/SelectTrump/RevealTrump are translated to
+     * redacted authority moves and each guest's own cards are delivered
+     * separately by private unicast (online `private/{uid}`, Bluetooth
+     * per-endpoint):
      * - StartRound  -> RoundDeal with NO cards (names/teams/target only)
      * - SelectTrump -> HideTrump (seat only) + Wave23Deal with NO cards
      * - RevealTrump -> ShowTrump with the card (legitimate reveal)
-     * Bid/Pass/PlayCard/CollectTrick carry no secret and stay as-is.
+     * Bid/Pass/PlayCard/CollectTrick carry no secret and stay as compact
+     * EngineAction packets.
      */
     private fun emitEngineActionMove(action: EngineAction) {
         if (!isActiveMultiplayerHost()) return
         val room = _uiState.value.privateRoom
-        if (room.channel == PrivateChannel.ONLINE_ROOM) {
+        run {
             when (action) {
                 is EngineAction.StartRound -> {
                     val state = _uiState.value
@@ -5757,7 +5959,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             },
                         ),
                     )
-                    distributePrivateHandsOnline()
+                    distributePrivateHands()
                     return
                 }
                 is EngineAction.SelectTrump -> {
@@ -5774,7 +5976,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             seq = hostMoveSeq.incrementAndGet(),
                         ),
                     )
-                    distributePrivateHandsOnline()
+                    distributePrivateHands()
                     return
                 }
                 is EngineAction.RevealTrump -> {
@@ -5882,33 +6084,70 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Deal-time private distribution (online host): every guest human seat
-     * gets exactly its own hand under `private/{uid}`, taken from the pure
-     * authoritative state (full wave-1 / post-trump hands even while the
-     * host UI is still animating the deal), plus a fresh escrow snapshot.
+     * Deal-time private distribution (host, both channels — H2): every
+     * guest human seat gets exactly its own hand by private unicast
+     * (online under `private/{uid}`, Bluetooth to that seat's endpoint
+     * only), taken from the pure authoritative state (full wave-1 /
+     * post-trump hands even while the host UI is still animating the
+     * deal). Online also writes a fresh escrow snapshot. Bluetooth is
+     * fail-closed: a seat with no endpoint gets nothing broadcast, and
+     * its sent-signature is forgotten so the hand is re-sent unicast
+     * when the guest reconnects and reclaims its seat.
      */
-    private fun distributePrivateHandsOnline() {
+    private fun distributePrivateHands() {
         // Escrow-null host: never overwrite private hands with empty ones.
         if (!authoritativeHandsKnown) return
         val state = _uiState.value
         val room = state.privateRoom
-        if (room.channel != PrivateChannel.ONLINE_ROOM ||
-            !OnlineProtocol.isValidRoomCode(room.roomCode)
-        ) {
-            return
-        }
         val pure = _pureState.value
-        val handsByUid = mutableMapOf<String, String>()
-        for (seat in remoteHumanSeats.toSet()) {
-            val uid = playerIdBySeat[seat]?.takeIf { it.isNotBlank() } ?: continue
-            val cards = pure.hands[seat.seatIndex].orEmpty()
-            handsByUid[uid] = DakSyncCodec.encodePrivateHand(seat, cards, state.roundNumber)
-            lastBroadcastHandSigBySeat[seat] =
-                "${state.roundNumber}:${cards.joinToString(",") { it.id }}"
-        }
-        val escrowJson = currentEscrowJson(state, hostMoveSeq.get(), hostStateSeq.get())
-        viewModelScope.launch(bgCodecDispatcher) {
-            onlineRoomManager.writePrivateDistribution(room.roomCode, handsByUid, escrowJson)
+        val humanSeats = remoteHumanSeats.toSet()
+        when (room.channel) {
+            PrivateChannel.ONLINE_ROOM -> {
+                if (!OnlineProtocol.isValidRoomCode(room.roomCode)) return
+                val handsByUid = mutableMapOf<String, String>()
+                for (seat in humanSeats) {
+                    val uid = playerIdBySeat[seat]?.takeIf { it.isNotBlank() } ?: continue
+                    val cards = pure.hands[seat.seatIndex].orEmpty()
+                    handsByUid[uid] =
+                        DakSyncCodec.encodePrivateHand(seat, cards, state.roundNumber)
+                    lastBroadcastHandSigBySeat[seat] =
+                        "${state.roundNumber}:${cards.joinToString(",") { it.id }}"
+                }
+                val escrowJson =
+                    currentEscrowJson(state, hostMoveSeq.get(), hostStateSeq.get())
+                viewModelScope.launch(bgCodecDispatcher) {
+                    onlineRoomManager.writePrivateDistribution(
+                        room.roomCode,
+                        handsByUid,
+                        escrowJson,
+                    )
+                }
+            }
+            PrivateChannel.BLUETOOTH_NEARBY -> {
+                val endpointSnapshot = nearbyEndpointBySeat.toMap()
+                val handsByEndpoint = mutableMapOf<String, String>()
+                for (seat in humanSeats) {
+                    val endpointId = endpointSnapshot[seat]
+                    if (endpointId == null) {
+                        // Fail closed: never broadcast a private hand.
+                        lastBroadcastHandSigBySeat.remove(seat)
+                        continue
+                    }
+                    val cards = pure.hands[seat.seatIndex].orEmpty()
+                    handsByEndpoint[endpointId] =
+                        DakSyncCodec.encodePrivateHand(seat, cards, state.roundNumber)
+                    lastBroadcastHandSigBySeat[seat] =
+                        "${state.roundNumber}:${cards.joinToString(",") { it.id }}"
+                }
+                // Queued on the same serial codec dispatcher as the
+                // redacted authority moves, so RoundDeal/HideTrump/Wave23
+                // reach the guest before its private hand.
+                viewModelScope.launch(bgCodecDispatcher) {
+                    handsByEndpoint.forEach { (endpointId, handJson) ->
+                        nearbyBluetoothManager.sendJsonTo(endpointId, handJson)
+                    }
+                }
+            }
         }
     }
 
@@ -5942,14 +6181,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
             val changedHandsBySeat = mutableMapOf<SeatId, String>()
             for (seat in SeatId.entries) {
-                // Online private hands come from the pure authoritative
-                // state (never a mid-animation UI hand); Bluetooth keeps
-                // the UI hand so its wave animation timing is unchanged.
-                val cards = if (room.channel == PrivateChannel.ONLINE_ROOM) {
-                    pureSnapshot.hands[seat.seatIndex].orEmpty()
-                } else {
-                    state.hands[seat].orEmpty()
-                }
+                // Private hands come from the pure authoritative state on
+                // both channels (H2), never a mid-animation UI hand: a
+                // partial wave hand would shrink a guest's already
+                // delivered full hand until the next checkpoint.
+                val cards = pureSnapshot.hands[seat.seatIndex].orEmpty()
                 val sig = "${state.roundNumber}:${cards.joinToString(",") { it.id }}"
                 if (includeStaticMeta || lastBroadcastHandSigBySeat[seat] != sig) {
                     lastBroadcastHandSigBySeat[seat] = sig
@@ -6866,17 +7102,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
         if (mode == MatchMode.PRIVATE && _uiState.value.privateRoom.isHost && _uiState.value.privateRoom.isConnected) {
             val room = _uiState.value.privateRoom
+            // Fresh host deal on either channel: hands are authoritative
+            // here, so private distribution may run (H2).
+            authoritativeHandsKnown = true
             if (room.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(room.roomCode)) {
-                authoritativeHandsKnown = true
                 onlineRoomManager.clearMovesForNewRound(room.roomCode)
                 prefsRepo.saveHostDeckBackupSync(DakSyncCodec.encodeDeckList(deckQueue))
             }
             // Move seq stays MONOTONIC across rounds: resetting it here
             // made guests drop the RoundDeal + every later move/checkpoint
             // at their seq gate (seq <= lastApplied), so nobody could play.
-            // Broadcast the round-start move BEFORE local deal animation.
-            // Online this is a redacted RoundDeal (no seed/cards, P0-1);
-            // Bluetooth keeps the deterministic StartRound packet.
+            // Broadcast the round-start move BEFORE local deal animation:
+            // a redacted RoundDeal on both channels (no seed/cards, H2).
             emitEngineActionMove(startAction)
         }
 
@@ -7215,11 +7452,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         autoPlayJob?.cancel()
         countdownTickJob?.cancel()
 
-        // Broadcast compact < 60B TRUMP packet BEFORE local animation delays
+        // Broadcast BEFORE local animation delays
         if (isActiveMultiplayerHost()) {
-            // Online: emitEngineActionMove translates this to a redacted
-            // HideTrump + Wave23Deal and distributes private hands; the
-            // hidden card itself only ever goes into the host escrow.
+            // Both channels (H2): emitEngineActionMove translates this to
+            // a redacted HideTrump + Wave23Deal and distributes private
+            // hands; the hidden card itself never reaches guests.
             emitEngineActionMove(
                 EngineAction.SelectTrump(
                     seat = seat.seatIndex,
@@ -7348,11 +7585,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (isActiveMultiplayerHost()) {
                 emitEngineActionMove(revealAction)
             }
-        } else if (isActiveMultiplayerHost() &&
-            curr.privateRoom.channel == PrivateChannel.ONLINE_ROOM
-        ) {
-            // Trick-13 auto-reveal: online guests have no seed/pure state
-            // to derive the card from, so the host must send the reveal.
+        } else if (isActiveMultiplayerHost()) {
+            // Trick-13 auto-reveal: redacted guests on BOTH channels have
+            // no seed/hidden card to derive the reveal from (H2), so the
+            // host must send ShowTrump with the card here too.
             emitEngineActionMove(EngineAction.RevealTrump(seat = triggeredBy.seatIndex))
         }
 
