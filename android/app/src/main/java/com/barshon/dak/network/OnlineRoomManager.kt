@@ -40,8 +40,9 @@ import java.util.concurrent.atomic.AtomicInteger
  *   derives the sender's seat from the uid path, never from packet fields.
  * - Private hands live under `private/{uid}` (own hand only); the full
  *   authoritative snapshot lives under `escrow`, readable per rules only
- *   by the host (or a seated player while the host is offline, for
- *   migration). The round seed and the hidden trump card are never sent
+ *   by the current host (H1 — migration transacts `hostId` first, then
+ *   the new host fetches it; a guest never reads it). The round seed and
+ *   the hidden trump card are never sent
  *   to guests. Residual: the host device necessarily knows every hand
  *   (host-authoritative, no server) — see docs.
  * - Room codes are 6 unambiguous alphanumeric chars (~887M possibilities).
@@ -741,8 +742,9 @@ class OnlineRoomManager(
             }
 
             // Occupancy from roster + seat map, minus ghost seats (claim
-            // with no player row, or lobby player offline + stale heartbeat,
-            // e.g. after a reinstall changed the uid). Ghosts are cleaned
+            // with no player row, or lobby player offline / stale heartbeat
+            // / no heartbeat past the join grace, e.g. after a reinstall
+            // changed the uid). Ghosts are cleaned
             // up opportunistically; rules allow deleting such claims.
             val seatsBySeat = mutableMapOf<SeatId, String>()
             meta.seatsSnap?.children?.forEach { child ->
@@ -774,6 +776,7 @@ class OnlineRoomManager(
                 lastSeenByUid = lastSeenByUid,
                 nowMs = currentServerTimeMs(),
                 lobby = true,
+                joinedAtByUid = joinedAtByUid,
             )
             if (ghosts.isNotEmpty()) {
                 val cleanup = mutableMapOf<String, Any?>()
@@ -1196,8 +1199,8 @@ class OnlineRoomManager(
             } else {
                 PrivateFormat.TWO_FRIENDS_TWO_BOTS
             }
-            // Escrow is fetched only when we are the host; rules deny it to
-            // guests while the host is online, so don't even ask.
+            // Escrow is fetched only when we are the host; rules deny it
+            // to everyone else (H1), so don't even ask as a guest.
             val extraNames = mutableListOf("gameState", "moves", "private/$playerId")
             if (actualIsHost) extraNames.add("escrow")
             fetchChildren(ref, extraNames) { map ->
@@ -1518,14 +1521,29 @@ class OnlineRoomManager(
                 return@fetchRoomMeta
             }
             val playerKeys = meta.playersSnap?.children?.mapNotNull { it.key }.orEmpty()
-            if (playerKeys.size < 2) {
+            // M4: validate the composition and write the FULL seat
+            // permutation in one multi-path update. Seats nobody is
+            // assigned get an explicit null — writing only the assigned
+            // seats left stale duplicate claims behind whenever the lobby
+            // held fewer than 4 players (host + 2 bots, 2 humans, ...),
+            // making the room look full and breaking presence validation.
+            val assignment = OnlineProtocol.lobbyShuffleAssignment(
+                playerIds = playerKeys,
+                hostId = meta.hostId,
+                mode = meta.mode,
+                shuffledSeats = SeatId.entries.shuffled(),
+            ) ?: run {
                 onDone(false)
                 return@fetchRoomMeta
             }
-            val shuffledSeats = SeatId.entries.shuffled()
             val updates = mutableMapOf<String, Any?>("swapRequests" to null)
-            playerKeys.forEachIndexed { idx, pid ->
-                val seat = shuffledSeats[idx % shuffledSeats.size]
+            val assignedSeats = assignment.values.toSet()
+            for (seat in SeatId.entries) {
+                if (seat !in assignedSeats) {
+                    updates["seats/${seat.name}"] = null
+                }
+            }
+            for ((pid, seat) in assignment) {
                 updates["players/$pid/seat"] = seat.seatIndex
                 updates["players/$pid/seatName"] = seat.name
                 updates["seats/${seat.name}"] = pid
@@ -1596,9 +1614,12 @@ class OnlineRoomManager(
     /**
      * Atomic Firebase transaction claiming the Host role if the current
      * `hostId` is still `expectedOldHostId`. Rules additionally require
-     * the old host to be offline, so a seated guest cannot usurp a live
-     * host and then read the escrow. On success the escrow snapshot and
-     * public move stream are returned for state reconstruction.
+     * the old host to be offline/stale, so a seated guest cannot usurp a
+     * live host. The escrow is fetched only AFTER the `hostId`
+     * transaction commits (H1): escrow read is host-only in the rules,
+     * and by fetch time the caller is the current host. On success the
+     * escrow snapshot and public move stream are returned for state
+     * reconstruction.
      */
     fun tryMigrateHost(
         code: String,

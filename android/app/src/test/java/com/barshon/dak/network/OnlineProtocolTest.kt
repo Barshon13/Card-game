@@ -98,17 +98,16 @@ class OnlineProtocolTest {
     }
 
     @Test
-    fun escrowReadableOnlyByHostOrSeatedWhileHostOffline() {
-        val seated = setOf("host-uid", "guest-uid")
-        assertTrue(OnlineProtocol.canReadEscrow("host-uid", "host-uid", seated, hostOnline = true))
-        assertTrue(OnlineProtocol.canReadEscrow("host-uid", "host-uid", seated, hostOnline = false))
-        // The P0-1 leak: a seated guest must not read it while host is live.
-        assertFalse(OnlineProtocol.canReadEscrow("guest-uid", "host-uid", seated, hostOnline = true))
-        // Migration window: host offline, seated guest may take over.
-        assertTrue(OnlineProtocol.canReadEscrow("guest-uid", "host-uid", seated, hostOnline = false))
-        assertFalse(OnlineProtocol.canReadEscrow("stranger", "host-uid", seated, hostOnline = false))
-        assertFalse(OnlineProtocol.canReadEscrow(null, "host-uid", seated, hostOnline = false))
-        assertFalse(OnlineProtocol.canReadEscrow("", "host-uid", seated, hostOnline = false))
+    fun escrowReadableOnlyByCurrentHost() {
+        assertTrue(OnlineProtocol.canReadEscrow("host-uid", "host-uid"))
+        // H1: a seated guest must never read it — not while the host is
+        // live, and not while the host is offline/stale either. Migration
+        // transacts hostId first; only then does the new host fetch it.
+        assertFalse(OnlineProtocol.canReadEscrow("guest-uid", "host-uid"))
+        assertFalse(OnlineProtocol.canReadEscrow("stranger", "host-uid"))
+        assertFalse(OnlineProtocol.canReadEscrow(null, "host-uid"))
+        assertFalse(OnlineProtocol.canReadEscrow("", "host-uid"))
+        assertFalse(OnlineProtocol.canReadEscrow("host-uid", ""))
     }
 
     private fun card(suit: Suit, rank: Int) =
@@ -371,6 +370,118 @@ class OnlineProtocolTest {
         assertEquals(
             setOf(SeatId.WEST),
             OnlineProtocol.ghostSeats(seats, players, online, seen, now, lobby = false),
+        )
+    }
+
+    @Test
+    fun ghostSeatsOfflineStaleOrMissingHeartbeatInLobby() {
+        // M8: client definition mirrored in database.rules.json.
+        val now = 1_000_000L
+        val seats = mapOf(
+            SeatId.SOUTH to "host-uid",
+            SeatId.WEST to "offline-uid",
+            SeatId.NORTH to "frozen-uid",
+            SeatId.EAST to "no-heartbeat-uid",
+        )
+        val players = seats.values.toSet()
+        val online = mapOf(
+            "host-uid" to true,
+            "offline-uid" to false,
+            "frozen-uid" to true,
+            "no-heartbeat-uid" to true,
+        )
+        val seen = mapOf<String, Long?>(
+            "host-uid" to now,
+            // Offline with a FRESH heartbeat is still a lobby ghost.
+            "offline-uid" to now,
+            // Frozen app: online=true but heartbeat stale.
+            "frozen-uid" to now - 120_000L,
+            "no-heartbeat-uid" to null,
+        )
+        val joined = mapOf("no-heartbeat-uid" to now - 120_000L)
+        assertEquals(
+            setOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST),
+            OnlineProtocol.ghostSeats(seats, players, online, seen, now, lobby = true, joinedAtByUid = joined),
+        )
+        // Just joined, first heartbeat still in flight: not a ghost.
+        val justJoined = mapOf("no-heartbeat-uid" to now - 5_000L)
+        assertEquals(
+            setOf(SeatId.WEST, SeatId.NORTH),
+            OnlineProtocol.ghostSeats(seats, players, online, seen, now, lobby = true, joinedAtByUid = justJoined),
+        )
+        // Mid-match: none of these are ghosts (rejoin stays possible).
+        assertEquals(
+            emptySet<SeatId>(),
+            OnlineProtocol.ghostSeats(seats, players, online, seen, now, lobby = false, joinedAtByUid = joined),
+        )
+    }
+
+    @Test
+    fun lobbyShuffleAssignmentValidatesComposition() {
+        val shuffled = listOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST, SeatId.SOUTH)
+        // Host + 2 bots (M4 repro): full permutation over 3 players, the
+        // 4th seat is left for the caller's explicit null.
+        val assignment = OnlineProtocol.lobbyShuffleAssignment(
+            playerIds = listOf("host-uid", "bot_north", "bot_east"),
+            hostId = "host-uid",
+            mode = "2_HUMANS_2_BOTS",
+            shuffledSeats = shuffled,
+        )
+        assertEquals(
+            mapOf(
+                "host-uid" to SeatId.WEST,
+                "bot_north" to SeatId.NORTH,
+                "bot_east" to SeatId.EAST,
+            ),
+            assignment,
+        )
+        assertEquals(3, assignment!!.values.distinct().size)
+        // 2 humans in 4-human mode.
+        assertNotNull(
+            OnlineProtocol.lobbyShuffleAssignment(
+                listOf("host-uid", "guest-uid"), "host-uid", "4_HUMANS", shuffled,
+            ),
+        )
+        // Invalid compositions are rejected, never partially shuffled.
+        assertNull(OnlineProtocol.lobbyShuffleAssignment(listOf("host-uid"), "host-uid", "4_HUMANS", shuffled))
+        assertNull(
+            OnlineProtocol.lobbyShuffleAssignment(
+                listOf("host-uid", "a", "b", "c", "d"), "host-uid", "4_HUMANS", shuffled,
+            ),
+        )
+        assertNull(
+            OnlineProtocol.lobbyShuffleAssignment(
+                listOf("host-uid", "host-uid"), "host-uid", "4_HUMANS", shuffled,
+            ),
+        )
+        assertNull(
+            OnlineProtocol.lobbyShuffleAssignment(
+                listOf("guest-uid", "other-uid"), "host-uid", "4_HUMANS", shuffled,
+            ),
+        )
+        // 3 humans cannot belong to a 2-humans room; bots cannot belong
+        // to a 4-humans room; unknown mode never shuffles.
+        assertNull(
+            OnlineProtocol.lobbyShuffleAssignment(
+                listOf("host-uid", "a", "b"), "host-uid", "2_HUMANS_2_BOTS", shuffled,
+            ),
+        )
+        assertNull(
+            OnlineProtocol.lobbyShuffleAssignment(
+                listOf("host-uid", "bot_1"), "host-uid", "4_HUMANS", shuffled,
+            ),
+        )
+        assertNull(
+            OnlineProtocol.lobbyShuffleAssignment(
+                listOf("host-uid", "guest-uid"), "host-uid", "SOMETHING_ELSE", shuffled,
+            ),
+        )
+        // A non-permutation seat list is rejected.
+        assertNull(
+            OnlineProtocol.lobbyShuffleAssignment(
+                listOf("host-uid", "guest-uid"), "host-uid", "4_HUMANS",
+                listOf(SeatId.WEST, SeatId.WEST, SeatId.EAST, SeatId.SOUTH),
+            ),
         )
     }
 

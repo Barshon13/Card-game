@@ -153,9 +153,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     @Volatile private var migrationInFlight = false
     @Volatile private var migrationAttempts = 0
     @Volatile private var nextMigrationAttemptElapsedMs = 0L
-    // False after an escrow-null migration/host-rejoin: guest hands are
-    // unknown locally, so private hands/escrow must be preserved, never
-    // overwritten with the empty guest view.
+    // False only transiently while an escrow-null/corrupt migration or
+    // host-rejoin is being recovered (H4): guest hands are unknown
+    // locally, so private hands/escrow must be preserved, never
+    // overwritten with the empty guest view. Recovery restarts the round
+    // fresh (see restartRoundAfterEscrowLoss), which sets this true again
+    // with a deal this host actually knows.
     @Volatile private var authoritativeHandsKnown = true
     private var optimisticRollbackState: DakUiState? = null
     private var hostClockOffsetMs: Long = 0L
@@ -2519,11 +2522,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
                 if (payload.isHost) {
                     authoritativeHandsKnown = escrow != null ||
-                        workingState.phase in setOf(
-                            GamePhase.TITLE,
-                            GamePhase.ROUND_SUMMARY,
-                            GamePhase.MATCH_OVER,
-                        )
+                        !isMidRoundPhase(workingState.phase)
                 }
                 var foldAfterSeq = stateMoveSeq
                 if (escrow != null) {
@@ -2569,21 +2568,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
 
                 if (payload.isHost && escrow == null) {
-                    val restoredDeck = prefsRepo.loadHostDeckBackupSync()
-                        ?.let { DakSyncCodec.decodeDeckList(it) }
-                    if (restoredDeck != null && restoredDeck.isNotEmpty()) {
-                        deckQueue = restoredDeck.toMutableList()
-                    } else if (workingPure.deckQueue.isNotEmpty()) {
-                        deckQueue = workingPure.deckQueue.toMutableList()
-                    } else if (workingState.phase in setOf(
-                            GamePhase.DEALING_WAVE_1,
-                            GamePhase.BIDDING,
-                            GamePhase.HIDE_TRUMP,
-                        )
-                    ) {
-                        deckQueue = reconstructMissingDeck(workingState)
-                    }
-                    workingPure = workingPure.copy(deckQueue = deckQueue.toList())
+                    // H4: no escrow = other seats' hands are unknowable.
+                    // Never reconstruct a deck around the hands we happen
+                    // to see (that duplicated cards guests already held);
+                    // the round is restarted fresh below instead.
+                    deckQueue = mutableListOf()
+                    workingPure = workingPure.copy(deckQueue = emptyList())
                 } else if (payload.isHost) {
                     workingPure = workingPure.copy(deckQueue = deckQueue.toList())
                 }
@@ -2604,7 +2594,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         ensureHostMigrationWatchdog()
                     }
                     if (payload.isHost) {
-                        when (workingState.phase) {
+                        if (escrow == null && isMidRoundPhase(workingState.phase)) {
+                            restartRoundAfterEscrowLoss(workingState)
+                        } else when (workingState.phase) {
                             GamePhase.DEALING_WAVE_1 -> {
                                 startRound(
                                     roundNumber = workingState.roundNumber,
@@ -2673,13 +2665,50 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun reconstructMissingDeck(state: DakUiState): MutableList<Card> {
-        val usedIds = HashSet<String>()
-        state.hands.values.forEach { cards -> cards.forEach { usedIds.add(it.id) } }
-        state.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }?.let { usedIds.add(it.id) }
-        return DeckEngine.createUnbiasedShuffledDeck()
-            .filter { it.id !in usedIds }
-            .toMutableList()
+    /** Phases where a live round needs every seat's real hand to proceed. */
+    private fun isMidRoundPhase(phase: GamePhase): Boolean = phase in setOf(
+        GamePhase.DEALING_WAVE_1,
+        GamePhase.BIDDING,
+        GamePhase.HIDE_TRUMP,
+        GamePhase.DEALING_WAVE_2,
+        GamePhase.DEALING_WAVE_3,
+        GamePhase.TRICK_PLAY,
+    )
+
+    /**
+     * H4 recovery: escrow missing/corrupt mid-round (migration or host
+     * rejoin) means the other seats' hands and the hidden trump are
+     * unknowable — continuing would reject every guest HideTrump/PlayCard
+     * ("not in your hand") and freeze the match, and reconstructing a deck
+     * around the visible hands duplicated cards guests already held.
+     * Treat the round as unrecoverable and restart it fresh as host:
+     * same round number and dealer, scores/history kept, brand-new deal
+     * distributed privately + a fresh escrow. Guests get the redacted
+     * RoundDeal (same round) and their new private hand replaces the old
+     * one; no guest move is validated against a hand we do not know.
+     * [state] must already be installed as the UI state with isHost=true.
+     */
+    private fun restartRoundAfterEscrowLoss(state: DakUiState) {
+        authoritativeHandsKnown = true
+        startRound(
+            roundNumber = state.roundNumber.coerceAtLeast(1),
+            dealerSeat = state.dealerSeat,
+            mode = MatchMode.PRIVATE,
+            names = state.playerNames,
+            teams = state.teamNames,
+            keepHistory = true,
+        )
+        _uiState.update {
+            it.copy(
+                privateRoom = it.privateRoom.copy(
+                    statusMessage = "Previous host data was incomplete — " +
+                        "this round was restarted with a fresh deal. " +
+                        "Scores are unchanged.",
+                    errorMessage = null,
+                ),
+            )
+        }
+        broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
     }
 
     fun dismissSavedOnlineSessionPrompt() {
@@ -4942,21 +4971,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             viewModelScope.launch(bgCodecDispatcher) {
                 var workingState = _uiState.value
                 // Escrow is the full authoritative snapshot (all hands,
-                // deck, hidden trump), readable by the new host after
-                // takeover. Without it (e.g. rules not yet deployed and
-                // the old host never wrote one, or a stall-migration the
-                // rules rejected escrow for) migration degrades to the
-                // public state + own hand with a reconstructed deck —
-                // documented in docs/ONLINE_SECURITY.md.
+                // deck, hidden trump), fetched by the new host only after
+                // the hostId transaction commits (H1: host-only read).
+                // Without it — missing, blank, or corrupt (decode rejects
+                // any deck/hands that are not exactly consistent) — the
+                // round is unrecoverable mid-round and is restarted fresh
+                // below (H4), never continued on a reconstructed deck.
                 val escrow = escrowJson?.takeIf { it.isNotBlank() }?.let {
                     DakSyncCodec.decodeHostEscrow(it, workingState)
                 }
                 authoritativeHandsKnown = escrow != null ||
-                    workingState.phase in setOf(
-                        GamePhase.TITLE,
-                        GamePhase.ROUND_SUMMARY,
-                        GamePhase.MATCH_OVER,
-                    )
+                    !isMidRoundPhase(workingState.phase)
                 var foldAfterSeq = lastAppliedMoveSeq
                 if (escrow != null) {
                     if (escrow.extras.hasPlayedHistory) {
@@ -4993,15 +5018,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     maxOf(hostStateSeq.get(), workingState.stateSeq, escrow?.stateSeq ?: 0L),
                 )
 
-                if (escrow == null &&
-                    workingState.phase in setOf(
-                        GamePhase.DEALING_WAVE_1,
-                        GamePhase.BIDDING,
-                        GamePhase.HIDE_TRUMP,
-                    )
-                ) {
-                    deckQueue = reconstructMissingDeck(workingState)
-                    workingPure = workingPure.copy(deckQueue = deckQueue.toList())
+                if (escrow == null) {
+                    // H4: drop any stale deck; restartRoundAfterEscrowLoss
+                    // deals a fresh one. No reconstructed deck, ever.
+                    deckQueue = mutableListOf()
+                    workingPure = workingPure.copy(deckQueue = emptyList())
                 } else {
                     workingPure = workingPure.copy(deckQueue = deckQueue.toList())
                 }
@@ -5044,23 +5065,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             seq = hostMoveSeq.incrementAndGet(),
                         )
                     )
-                    when (promoted.phase) {
-                        GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY -> activateTurnTimerAndAi()
-                        GamePhase.ROUND_SUMMARY -> startNextRound()
-                        else -> Unit
-                    }
-                    if (promoted.phase != GamePhase.TITLE) {
-                        broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
-                    }
-                    if (!authoritativeHandsKnown) {
-                        _uiState.update {
-                            it.copy(
-                                privateRoom = it.privateRoom.copy(
-                                    statusMessage = "Host switched to you, but the " +
-                                        "previous host data was incomplete — " +
-                                        "other players' hands were preserved.",
-                                ),
-                            )
+                    if (escrow == null && isMidRoundPhase(promoted.phase)) {
+                        // H4: unrecoverable round — fresh deal as the new
+                        // host, scores kept (also broadcasts + writes a
+                        // fresh escrow/private hands).
+                        restartRoundAfterEscrowLoss(promoted)
+                    } else {
+                        when (promoted.phase) {
+                            GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY -> activateTurnTimerAndAi()
+                            GamePhase.ROUND_SUMMARY -> startNextRound()
+                            else -> Unit
+                        }
+                        if (promoted.phase != GamePhase.TITLE) {
+                            broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
                         }
                     }
                 }
@@ -5815,11 +5832,24 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun currentEscrowJson(state: DakUiState, moveSeq: Long, stateSeq: Long): String {
         if (state.phase == GamePhase.TITLE || state.phase == GamePhase.MATCH_OVER) return ""
         val pure = _pureState.value
+        // History/score from the authoritative pure state so the escrow
+        // snapshot passes the same consistency validation as an offline
+        // save on decode. A migrated/restarted host's pure history can lag
+        // the UI history it inherited from the public checkpoint (H4);
+        // writing that lagging history would make the fresh escrow fail
+        // decode validation (history size / cumulative mismatch) and
+        // re-trigger escrow loss at the next migration, so fall back to
+        // the UI history whenever the pure one is not the complete
+        // sequence for this round.
+        val pureHistoryComplete =
+            pure.roundHistory.map { it.roundNumber } ==
+                (1 until state.roundNumber).toList() ||
+                pure.roundHistory.map { it.roundNumber } ==
+                (1..state.roundNumber).toList()
         val escrowState = applyPureStateToUiStateInstant(state, pure, state.localSeat).copy(
-            // History/score from the authoritative pure state so the
-            // escrow snapshot passes the same consistency validation as
-            // an offline save on decode.
-            roundHistory = pure.roundHistory.map { h ->
+            roundHistory = if (!pureHistoryComplete) {
+                state.roundHistory
+            } else pure.roundHistory.map { h ->
                 RoundHistoryEntry(
                     roundNumber = h.roundNumber,
                     bid = h.bid,

@@ -489,6 +489,22 @@ object DakPureEngine {
             return EngineResult.Rejected("Seat ${action.seat} is not the highest bidder ($bidderSeat)")
         }
 
+        // H4: waves 2/3 are only dealt from an exactly consistent deal —
+        // 5 cards in every hand plus exactly the 32 undealt, no duplicate
+        // card anywhere. Anything else is corrupt authoritative state
+        // (e.g. escrow loss); reject instead of dealing duplicate/short
+        // hands that freeze the round.
+        val allDealCards = (0..3).flatMap { state.hands[it].orEmpty() } + state.deckQueue
+        if (state.deckQueue.size != 32 ||
+            (0..3).any { state.hands[it].orEmpty().size != 5 } ||
+            allDealCards.map { it.id }.toSet().size != allDealCards.size
+        ) {
+            return EngineResult.Rejected(
+                "Authoritative deal is incomplete (deck=${state.deckQueue.size}, " +
+                    "hands=${(0..3).map { state.hands[it].orEmpty().size }})",
+            )
+        }
+
         val bidderHand = state.hands[bidderSeat].orEmpty()
         val chosenCard = if (!action.cardId.isNullOrBlank()) {
             bidderHand.firstOrNull { it.id == action.cardId && it.suit == action.suit }

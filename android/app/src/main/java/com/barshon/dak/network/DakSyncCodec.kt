@@ -656,9 +656,10 @@ object DakSyncCodec {
      * Host escrow snapshot (online only, P0-1): the full authoritative
      * state — every hand, the undealt deck and the hidden trump card —
      * written by the host to `rooms/{code}/escrow`. Database rules let
-     * only the host read it, plus a seated player while the host is
-     * offline so host migration can take over without the seed ever
-     * being broadcast. The snapshot body reuses the offline-save codec
+     * only the current host read it (H1): migration transacts `hostId`
+     * first, then the new host fetches it, so the seed is never broadcast
+     * and no guest ever reads another seat's hand. The snapshot body
+     * reuses the offline-save codec
      * (with its validation/repair on decode); the wrapper carries the
      * move/state sequence counters so a promoted host resumes the exact
      * stream position.

@@ -325,7 +325,11 @@ object DeckEngine {
         trumpSuit: Suit,
         maxAttempts: Int = 60,
     ): List<Card> {
-        if (undealt32Cards.size < 32) return undealt32Cards
+        // Exactly 32 undealt cards: a larger deck means the authoritative
+        // state is corrupt (H4 — e.g. a deck reconstructed around visible
+        // hands); never deal waves 2/3 from it. Callers validate and
+        // reject/restart before reaching here.
+        if (undealt32Cards.size != 32) return undealt32Cards
 
         val rng = Random(seed xor (trumpSuit.ordinal.toLong() shl 16) xor (bidderSeat.toLong() shl 8) xor -0x3A5C8F124E7B901DL)
         val dealOrder = intArrayOf(

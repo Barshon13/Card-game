@@ -38,6 +38,44 @@ class DakPureEngineTest {
         return Triple(state, bidder, chosen.suit)
     }
 
+    @Test
+    fun selectTrumpRejectsCorruptDealInsteadOfDealingDuplicates() {
+        // H4: escrow-loss states (reconstructed ~47-card deck, short or
+        // duplicate hands) must never deal waves 2/3.
+        var state = start()
+        val bidder = 1
+        state = success(state, EngineAction.PlaceBid(bidder, 7))
+        state = success(state, EngineAction.PassBid(2))
+        state = success(state, EngineAction.PassBid(3))
+        state = success(state, EngineAction.PassBid(0))
+        assertEquals(32, state.deckQueue.size)
+        val chosen = state.hands[bidder]!!.first()
+        val action = EngineAction.SelectTrump(bidder, chosen.suit, chosen.id)
+
+        val oversizedDeck = state.copy(
+            deckQueue = state.deckQueue + state.hands.values.flatten().take(15),
+        )
+        assertTrue(DakPureEngine.reduce(oversizedDeck, action) is EngineResult.Rejected)
+
+        val shortDeck = state.copy(deckQueue = state.deckQueue.drop(1))
+        assertTrue(DakPureEngine.reduce(shortDeck, action) is EngineResult.Rejected)
+
+        val shortHand = state.copy(
+            hands = state.hands + (2 to state.hands[2]!!.drop(1)),
+        )
+        assertTrue(DakPureEngine.reduce(shortHand, action) is EngineResult.Rejected)
+
+        val duplicate = state.copy(
+            deckQueue = state.deckQueue.drop(1) + chosen,
+        )
+        assertTrue(DakPureEngine.reduce(duplicate, action) is EngineResult.Rejected)
+
+        // The intact deal still selects trump and deals 13/12+hidden.
+        val dealt = success(state, action)
+        assertEquals(0, dealt.deckQueue.size)
+        assertEquals(12, dealt.hands[bidder]!!.size)
+    }
+
     /** Final 13-card hands: the bidder's 12 dealt cards + the hidden trump card. */
     private fun fullThirteenHands(state: PureGameState, bidder: Int): Map<Int, List<Card>> =
         (0..3).associateWith { seat ->
