@@ -1815,8 +1815,30 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     /**
      * 1. ONLINE ROOM (Firebase Realtime Database): Host generates a unique 6-character room code.
      */
+    /** Admin maintenance mode: online blocked, offline/Bluetooth unaffected. */
+    private fun maintenanceBlockMessage(): String? {
+        val cfg = RemoteAdsManager.config.value
+        if (!cfg.maintenanceEnabled) return null
+        return cfg.maintenanceMessage.ifBlank {
+            "Online play is temporarily under maintenance. Please try again later."
+        }
+    }
+
     fun createOnlineRoom() {
         sfx.haptic(14)
+        maintenanceBlockMessage()?.let { msg ->
+            _uiState.update {
+                it.copy(
+                    privateRoom = it.privateRoom.copy(
+                        isBusy = false,
+                        isConnected = false,
+                        errorMessage = msg,
+                        statusMessage = msg,
+                    )
+                )
+            }
+            return
+        }
         disconnectPrivateRoom(keepInputs = true)
         val curr = _uiState.value
         val room = curr.privateRoom
@@ -1902,6 +1924,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      */
     fun joinOnlineRoom(codeInput: String) {
         sfx.haptic(14)
+        maintenanceBlockMessage()?.let { msg ->
+            _uiState.update {
+                it.copy(
+                    privateRoom = it.privateRoom.copy(
+                        isBusy = false,
+                        isConnected = false,
+                        errorMessage = msg,
+                        statusMessage = msg,
+                    )
+                )
+            }
+            return
+        }
         disconnectPrivateRoom(keepInputs = true)
         val cleanCode = OnlineProtocol.normalizeRoomCode(codeInput)
         val currSnapshot = _uiState.value

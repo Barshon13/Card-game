@@ -1,0 +1,579 @@
+package com.barshon.dak.admin
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseError
+import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ServerValue
+import com.google.firebase.database.ValueEventListener
+
+/**
+ * Dak Admin — Barshon's private control app. NOT for Play Store.
+ *
+ * Security model:
+ * - Login is Firebase Auth email/password (enable the provider in the
+ *   Firebase console, create ONE admin account there).
+ * - Only [ADMIN_UID] gets controls in this UI, and database.rules.json
+ *   independently allows /adminConfig writes + room deletes ONLY for
+ *   that uid. The UI check is convenience; the rules are the real gate.
+ * - Until Barshon creates the admin account and sends its uid, both
+ *   this constant and the rules keep the placeholder below, so no
+ *   account can write anything. The login screen shows the signed-in
+ *   uid so he can copy and send it.
+ */
+const val ADMIN_UID = "REPLACE_WITH_ADMIN_UID"
+
+private const val DATABASE_URL =
+    "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
+
+/** Full /adminConfig shape. Ads OFF by default (Barshon, 2026-12-20). */
+data class AdminConfig(
+    val enabled: Boolean = false,
+    val admobEnabled: Boolean = false,
+    val bannerEnabled: Boolean = false,
+    val showBannerOnHome: Boolean = false,
+    val showInterstitialAfterMatch: Boolean = false,
+    val interstitialCooldownSec: Int = 180,
+    val rewardedThemeEnabled: Boolean = false,
+    val rewardedCooldownSec: Int = 900,
+    val rewardedDailyCap: Int = 8,
+    val bannerAdUnitId: String = "ca-app-pub-5199665754619722/6076513556",
+    val interstitialAdUnitId: String = "ca-app-pub-5199665754619722/3287853631",
+    val rewardedAdUnitId: String = "ca-app-pub-5199665754619722/1280637398",
+    val minRequiredVersionCode: Int = 31,
+    val latestVersionCode: Int = 37,
+    val updateTitle: String = "Update Available",
+    val updateMessage: String =
+        "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
+    val announcementEnabled: Boolean = false,
+    val announcementText: String = "",
+    val maintenanceEnabled: Boolean = false,
+    val maintenanceMessage: String = "",
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "enabled" to enabled,
+        "admobEnabled" to admobEnabled,
+        "bannerEnabled" to bannerEnabled,
+        "showBannerOnHome" to showBannerOnHome,
+        "showInterstitialAfterMatch" to showInterstitialAfterMatch,
+        "interstitialCooldownSec" to interstitialCooldownSec,
+        "rewardedThemeEnabled" to rewardedThemeEnabled,
+        "rewardedCooldownSec" to rewardedCooldownSec,
+        "rewardedDailyCap" to rewardedDailyCap,
+        "bannerAdUnitId" to bannerAdUnitId.trim(),
+        "interstitialAdUnitId" to interstitialAdUnitId.trim(),
+        "rewardedAdUnitId" to rewardedAdUnitId.trim(),
+        "minRequiredVersionCode" to minRequiredVersionCode,
+        "latestVersionCode" to latestVersionCode,
+        "updateTitle" to updateTitle.trim().take(80),
+        "updateMessage" to updateMessage.trim().take(240),
+        "title" to "",
+        "subtitle" to "",
+        "imageUrl" to "",
+        "clickUrl" to "",
+        "showOnHome" to false,
+        "showAfterMatch" to false,
+        "announcement" to mapOf(
+            "enabled" to announcementEnabled,
+            "text" to announcementText.trim().take(300),
+        ),
+        "maintenance" to mapOf(
+            "enabled" to maintenanceEnabled,
+            "message" to maintenanceMessage.trim().take(300),
+        ),
+        "updatedAt" to ServerValue.TIMESTAMP,
+    )
+
+    companion object {
+        fun fromSnapshot(snap: DataSnapshot): AdminConfig {
+            val d = AdminConfig()
+            if (!snap.exists()) return d
+            fun bool(key: String, fallback: Boolean) =
+                snap.child(key).getValue(Boolean::class.java) ?: fallback
+            fun int(key: String, fallback: Int) =
+                snap.child(key).getValue(Long::class.java)?.toInt() ?: fallback
+            fun str(key: String, fallback: String) =
+                snap.child(key).getValue(String::class.java) ?: fallback
+            val ann = snap.child("announcement")
+            val maint = snap.child("maintenance")
+            return AdminConfig(
+                enabled = bool("enabled", d.enabled),
+                admobEnabled = bool("admobEnabled", d.admobEnabled),
+                bannerEnabled = bool("bannerEnabled", d.bannerEnabled),
+                showBannerOnHome = bool("showBannerOnHome", d.showBannerOnHome),
+                showInterstitialAfterMatch =
+                    bool("showInterstitialAfterMatch", d.showInterstitialAfterMatch),
+                interstitialCooldownSec = int("interstitialCooldownSec", d.interstitialCooldownSec),
+                rewardedThemeEnabled = bool("rewardedThemeEnabled", d.rewardedThemeEnabled),
+                rewardedCooldownSec = int("rewardedCooldownSec", d.rewardedCooldownSec),
+                rewardedDailyCap = int("rewardedDailyCap", d.rewardedDailyCap),
+                bannerAdUnitId = str("bannerAdUnitId", d.bannerAdUnitId),
+                interstitialAdUnitId = str("interstitialAdUnitId", d.interstitialAdUnitId),
+                rewardedAdUnitId = str("rewardedAdUnitId", d.rewardedAdUnitId),
+                minRequiredVersionCode = int("minRequiredVersionCode", d.minRequiredVersionCode),
+                latestVersionCode = int("latestVersionCode", d.latestVersionCode),
+                updateTitle = str("updateTitle", d.updateTitle),
+                updateMessage = str("updateMessage", d.updateMessage),
+                announcementEnabled =
+                    ann.child("enabled").getValue(Boolean::class.java) ?: false,
+                announcementText = ann.child("text").getValue(String::class.java) ?: "",
+                maintenanceEnabled =
+                    maint.child("enabled").getValue(Boolean::class.java) ?: false,
+                maintenanceMessage = maint.child("message").getValue(String::class.java) ?: "",
+            )
+        }
+    }
+}
+
+data class RoomInfo(
+    val code: String,
+    val status: String,
+    val hostName: String,
+    val playersOnline: Int,
+    val playersTotal: Int,
+    val createdAt: Long,
+    val expiresAt: Long,
+)
+
+class AdminMainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val firebaseReady = runCatching {
+            if (FirebaseApp.getApps(this).isEmpty()) FirebaseApp.initializeApp(this)
+            FirebaseApp.getApps(this).isNotEmpty()
+        }.getOrDefault(false)
+        setContent {
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    if (firebaseReady) AdminRoot() else FirebaseSetupScreen()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FirebaseSetupScreen() {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Dak Admin — setup বাকি", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            "Firebase config এই build-এ নেই। Firebase console-এ project dak-be904-তে " +
+                "Android app হিসেবে com.barshon.dak.admin যোগ করে নতুন google-services.json " +
+                "নামিয়ে GOOGLE_SERVICES_JSON secret আপডেট করলেই পরের build-এ login চালু হবে।"
+        )
+        Text(
+            "Add com.barshon.dak.admin as an Android app in the Firebase console " +
+                "(project dak-be904), download the updated google-services.json and " +
+                "update the GOOGLE_SERVICES_JSON GitHub secret."
+        )
+    }
+}
+
+@Composable
+private fun AdminRoot() {
+    val auth = remember { FirebaseAuth.getInstance() }
+    var uid by remember { mutableStateOf(auth.currentUser?.uid) }
+    DisposableEffect(auth) {
+        val listener = FirebaseAuth.AuthStateListener { uid = it.currentUser?.uid }
+        auth.addAuthStateListener(listener)
+        onDispose { auth.removeAuthStateListener(listener) }
+    }
+    when {
+        uid == null -> LoginScreen(auth)
+        uid != ADMIN_UID -> DeniedScreen(uid.orEmpty()) { auth.signOut() }
+        else -> AdminHome(auth)
+    }
+}
+
+@Composable
+private fun LoginScreen(auth: FirebaseAuth) {
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Dak Admin", style = MaterialTheme.typography.headlineMedium)
+        Text("Admin login / অ্যাডমিন লগইন")
+        OutlinedTextField(
+            value = email,
+            onValueChange = { email = it },
+            label = { Text("Email") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = { Text("Password") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(
+            enabled = !busy && email.isNotBlank() && password.isNotBlank(),
+            onClick = {
+                busy = true
+                error = null
+                auth.signInWithEmailAndPassword(email.trim(), password)
+                    .addOnCompleteListener { task ->
+                        busy = false
+                        if (!task.isSuccessful) {
+                            error = "Login failed: ${task.exception?.message ?: "unknown"}. " +
+                                "Firebase console-এ Email/Password provider চালু আর admin " +
+                                "account তৈরি আছে কিনা দেখো।"
+                        }
+                    }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(if (busy) "…" else "Login / লগইন") }
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    }
+}
+
+@Composable
+private fun DeniedScreen(uid: String, onSignOut: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Access denied / অনুমতি নেই", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            "এই account admin হিসেবে সেট করা নেই। নিচের uid-টা কপি করে পাঠাও — " +
+                "admin app আর database rules-এ এই uid বসিয়ে নতুন build দিলেই control খুলবে।"
+        )
+        Text("Your uid:")
+        Text(uid, style = MaterialTheme.typography.titleMedium)
+        Button(onClick = { clipboard.setText(AnnotatedString(uid)) }) {
+            Text("Copy uid / uid কপি করো")
+        }
+        OutlinedButton(onClick = onSignOut) { Text("Sign out") }
+    }
+}
+
+@Composable
+private fun AdminHome(auth: FirebaseAuth) {
+    val db = remember { FirebaseDatabase.getInstance(DATABASE_URL) }
+    var config by remember { mutableStateOf(AdminConfig()) }
+    var configLoaded by remember { mutableStateOf(false) }
+    var rooms by remember { mutableStateOf<List<RoomInfo>>(emptyList()) }
+    var roomsError by remember { mutableStateOf<String?>(null) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var roomToClose by remember { mutableStateOf<RoomInfo?>(null) }
+
+    LaunchedEffect(Unit) {
+        db.getReference("adminConfig").get()
+            .addOnSuccessListener { snap ->
+                config = AdminConfig.fromSnapshot(snap)
+                configLoaded = true
+                if (!snap.exists()) {
+                    status = "/adminConfig এখনো নেই — Save করলেই তৈরি হবে " +
+                        "(rules publish + admin uid বসানো থাকতে হবে)।"
+                }
+            }
+            .addOnFailureListener { e ->
+                configLoaded = true
+                status = "Config পড়া যায়নি: ${e.message}. Rules publish হয়েছে কিনা দেখো।"
+            }
+    }
+
+    DisposableEffect(Unit) {
+        val ref = db.getReference("rooms")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snap: DataSnapshot) {
+                roomsError = null
+                rooms = snap.children.map { room ->
+                    val players = room.child("players").children.toList()
+                    val hostId = room.child("hostId").getValue(String::class.java) ?: ""
+                    RoomInfo(
+                        code = room.key ?: "?",
+                        status = room.child("status").getValue(String::class.java) ?: "?",
+                        hostName = players.firstOrNull { it.key == hostId }
+                            ?.child("name")?.getValue(String::class.java) ?: "?",
+                        playersOnline = players.count {
+                            it.child("online").getValue(Boolean::class.java) == true &&
+                                it.child("isBot").getValue(Boolean::class.java) != true
+                        },
+                        playersTotal = players.count {
+                            it.child("isBot").getValue(Boolean::class.java) != true
+                        },
+                        createdAt = room.child("createdAt").getValue(Long::class.java) ?: 0L,
+                        expiresAt = room.child("expiresAt").getValue(Long::class.java) ?: 0L,
+                    )
+                }.sortedByDescending { it.createdAt }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                roomsError = "Rooms পড়া যায়নি: ${error.message}. " +
+                    "Database rules publish + admin uid বসানো না থাকলে এমন হবে।"
+            }
+        }
+        ref.addValueEventListener(listener)
+        onDispose { ref.removeEventListener(listener) }
+    }
+
+    fun save() {
+        saving = true
+        status = null
+        db.getReference("adminConfig").setValue(config.toMap())
+            .addOnSuccessListener {
+                saving = false
+                status = "Saved ✓ Dak app-এ সঙ্গে সঙ্গে apply হবে (live listener)।"
+            }
+            .addOnFailureListener { e ->
+                saving = false
+                status = "Save ব্যর্থ: ${e.message}. সম্ভবত rules publish হয়নি বা " +
+                    "admin uid বসানো নেই — Firebase console-এ database.rules.json publish করো।"
+            }
+    }
+
+    val now = System.currentTimeMillis()
+    val liveRooms = rooms.filter { it.expiresAt == 0L || it.expiresAt > now }
+    val playersOnline = liveRooms.sumOf { it.playersOnline }
+
+    Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Dak Admin", style = MaterialTheme.typography.headlineSmall)
+            OutlinedButton(onClick = { auth.signOut() }) { Text("Sign out") }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Live / এখনকার অবস্থা", style = MaterialTheme.typography.titleMedium)
+                Text("Live rooms: ${liveRooms.size}  (মোট record: ${rooms.size})")
+                Text("Players online (estimate / আনুমানিক): $playersOnline")
+                Text("Matches today: data নেই — Dak match শেষের হিসাব সার্ভারে রাখে না।")
+                roomsError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        }
+
+        if (!configLoaded) Text("Config loading…")
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Ads / বিজ্ঞাপন", style = MaterialTheme.typography.titleMedium)
+                ToggleRow("সব ads (master)", config.enabled) {
+                    config = config.copy(enabled = it)
+                }
+                ToggleRow("AdMob", config.admobEnabled) {
+                    config = config.copy(admobEnabled = it)
+                }
+                ToggleRow("Banner", config.bannerEnabled) {
+                    config = config.copy(bannerEnabled = it)
+                }
+                ToggleRow("Banner on Home", config.showBannerOnHome) {
+                    config = config.copy(showBannerOnHome = it)
+                }
+                ToggleRow("Interstitial after match", config.showInterstitialAfterMatch) {
+                    config = config.copy(showInterstitialAfterMatch = it)
+                }
+                ToggleRow("Rewarded theme unlock", config.rewardedThemeEnabled) {
+                    config = config.copy(rewardedThemeEnabled = it)
+                }
+                NumberField("Interstitial cooldown (sec)", config.interstitialCooldownSec) {
+                    config = config.copy(interstitialCooldownSec = it.coerceIn(15, 600))
+                }
+                NumberField("Rewarded cooldown (sec)", config.rewardedCooldownSec) {
+                    config = config.copy(rewardedCooldownSec = it.coerceIn(0, 86_400))
+                }
+                NumberField("Rewarded daily cap", config.rewardedDailyCap) {
+                    config = config.copy(rewardedDailyCap = it.coerceIn(1, 100))
+                }
+                TextField("Banner unit ID", config.bannerAdUnitId) {
+                    config = config.copy(bannerAdUnitId = it)
+                }
+                TextField("Interstitial unit ID", config.interstitialAdUnitId) {
+                    config = config.copy(interstitialAdUnitId = it)
+                }
+                TextField("Rewarded unit ID", config.rewardedAdUnitId) {
+                    config = config.copy(rewardedAdUnitId = it)
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Version / Update", style = MaterialTheme.typography.titleMedium)
+                NumberField("Min required versionCode (force update)", config.minRequiredVersionCode) {
+                    config = config.copy(minRequiredVersionCode = it.coerceAtLeast(1))
+                }
+                NumberField("Latest versionCode (soft prompt)", config.latestVersionCode) {
+                    config = config.copy(latestVersionCode = it.coerceAtLeast(1))
+                }
+                TextField("Update title", config.updateTitle) {
+                    config = config.copy(updateTitle = it)
+                }
+                TextField("Update message", config.updateMessage) {
+                    config = config.copy(updateMessage = it)
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Announcement / ঘোষণা", style = MaterialTheme.typography.titleMedium)
+                ToggleRow("ঘোষণা দেখাও", config.announcementEnabled) {
+                    config = config.copy(announcementEnabled = it)
+                }
+                TextField("ঘোষণার লেখা", config.announcementText) {
+                    config = config.copy(announcementText = it)
+                }
+                Spacer(Modifier.height(4.dp))
+                Text("Maintenance / রক্ষণাবেক্ষণ", style = MaterialTheme.typography.titleMedium)
+                Text("চালু থাকলে online বন্ধ, offline/Bluetooth চলবে।")
+                ToggleRow("Maintenance mode", config.maintenanceEnabled) {
+                    config = config.copy(maintenanceEnabled = it)
+                }
+                TextField("Maintenance message", config.maintenanceMessage) {
+                    config = config.copy(maintenanceMessage = it)
+                }
+            }
+        }
+
+        Button(
+            enabled = !saving && configLoaded,
+            onClick = { save() },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(if (saving) "Saving…" else "Save / সংরক্ষণ করো") }
+        status?.let { Text(it) }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Rooms / রুমসমূহ", style = MaterialTheme.typography.titleMedium)
+                if (rooms.isEmpty()) Text("কোনো room নেই (বা পড়ার অনুমতি নেই)।")
+                rooms.forEach { room ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("#${room.code} · ${room.status} · host: ${room.hostName}")
+                            Text(
+                                "players online ${room.playersOnline}/${room.playersTotal}" +
+                                    if (room.expiresAt in 1..now) " · expired" else ""
+                            )
+                        }
+                        OutlinedButton(onClick = { roomToClose = room }) {
+                            Text("Close")
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+
+    roomToClose?.let { room ->
+        AlertDialog(
+            onDismissRequest = { roomToClose = null },
+            title = { Text("Room #${room.code} বন্ধ করবে?") },
+            text = { Text("Room-টা মুছে যাবে, ভেতরের খেলোয়াড়দের match ভেঙে যাবে।") },
+            confirmButton = {
+                TextButton(onClick = {
+                    roomToClose = null
+                    db.getReference("rooms").child(room.code).removeValue()
+                        .addOnSuccessListener { status = "Room #${room.code} বন্ধ হয়েছে ✓" }
+                        .addOnFailureListener { e ->
+                            status = "Room বন্ধ ব্যর্থ: ${e.message}. Rules publish/" +
+                                "admin uid যাচাই করো।"
+                        }
+                }) { Text("Close room") }
+            },
+            dismissButton = {
+                TextButton(onClick = { roomToClose = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun NumberField(label: String, value: Int, onChange: (Int) -> Unit) {
+    var text by remember(value) { mutableStateOf(value.toString()) }
+    OutlinedTextField(
+        value = text,
+        onValueChange = { raw ->
+            text = raw.filter { it.isDigit() }.take(9)
+            text.toIntOrNull()?.let(onChange)
+        },
+        label = { Text(label) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun TextField(label: String, value: String, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        modifier = Modifier.fillMaxWidth(),
+    )
+}

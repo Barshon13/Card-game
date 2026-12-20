@@ -24,3 +24,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "DakNative"
 include(":app")
+include(":admin")

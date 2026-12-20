@@ -394,6 +394,10 @@ fun DakGameRoot(
     // never snoozed and never dismissible — the player must update to play.
     var updatePromptReady by remember { mutableStateOf(false) }
     var updatePromptSnoozed by remember { mutableStateOf(false) }
+    // Admin announcement/maintenance dialogs: dismissed per exact text, so
+    // a new announcement shows again but the same one does not nag.
+    var dismissedAnnouncement by rememberSaveable { mutableStateOf("") }
+    var dismissedMaintenance by rememberSaveable { mutableStateOf("") }
 
     // Every overlay that can cover Home. While any is open the Home banner
     // (the only banner placement) is not composed at all, so it cannot
@@ -408,6 +412,11 @@ fun DakGameRoot(
         state.privateRoom.pendingNearbyApprovalEndpointId != null ||
         (state.privateRoom.nearbyReconnectAvailable && !state.privateRoom.isConnected) ||
         fullscreenAdShowing ||
+        (state.phase == GamePhase.TITLE && remoteConfigLoaded &&
+            ((remoteAd.announcementEnabled && remoteAd.announcementText.isNotBlank() &&
+                dismissedAnnouncement != remoteAd.announcementText) ||
+                (remoteAd.maintenanceEnabled &&
+                    dismissedMaintenance != remoteAd.maintenanceMessage))) ||
         (updatePromptReady && state.phase == GamePhase.TITLE &&
             (updateConfig.isForceUpdateRequired ||
                 (!updatePromptSnoozed &&
@@ -927,6 +936,55 @@ fun DakGameRoot(
                     // fires for them — no snooze for a major update.
                 },
             )
+        }
+
+        // Admin announcement (dismissible) + maintenance notice. Home
+        // only, never over a match or the update prompt. Maintenance
+        // itself is enforced in the ViewModel online create/join gate;
+        // offline/Bluetooth remain playable.
+        val updateModalShowing = updatePromptReady && state.phase == GamePhase.TITLE &&
+            (showForceUpdate || (!updatePromptSnoozed &&
+                (showSoftUpdate || !versionMismatchMsg.isNullOrBlank())))
+        if (!updateModalShowing && state.phase == GamePhase.TITLE && remoteConfigLoaded) {
+            if (remoteAd.maintenanceEnabled &&
+                dismissedMaintenance != remoteAd.maintenanceMessage
+            ) {
+                AlertDialog(
+                    onDismissRequest = {
+                        dismissedMaintenance = remoteAd.maintenanceMessage
+                    },
+                    title = { Text("Maintenance / রক্ষণাবেক্ষণ") },
+                    text = {
+                        Text(
+                            remoteAd.maintenanceMessage.ifBlank {
+                                "Online play is temporarily under maintenance. " +
+                                    "Offline and Bluetooth play still work."
+                            }
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            dismissedMaintenance = remoteAd.maintenanceMessage
+                        }) { Text("OK") }
+                    },
+                )
+            } else if (remoteAd.announcementEnabled &&
+                remoteAd.announcementText.isNotBlank() &&
+                dismissedAnnouncement != remoteAd.announcementText
+            ) {
+                AlertDialog(
+                    onDismissRequest = {
+                        dismissedAnnouncement = remoteAd.announcementText
+                    },
+                    title = { Text("Announcement / ঘোষণা") },
+                    text = { Text(remoteAd.announcementText) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            dismissedAnnouncement = remoteAd.announcementText
+                        }) { Text("OK") }
+                    },
+                )
+            }
         }
     }
     }

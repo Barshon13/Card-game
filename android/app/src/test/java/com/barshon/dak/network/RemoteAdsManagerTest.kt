@@ -416,6 +416,38 @@ class RemoteAdsManagerTest {
     }
 
     @Test
+    fun `admin announcement and maintenance parse nested and flat, ads stay off`() {
+        val nested = RemoteAdsManager.parseJson(
+            """{"enabled":false,"announcement":{"enabled":true,"text":"Hello"},
+               "maintenance":{"enabled":true,"message":"Back soon"}}""",
+        )
+        assertTrue(nested.announcementEnabled)
+        assertEquals("Hello", nested.announcementText)
+        assertTrue(nested.maintenanceEnabled)
+        assertEquals("Back soon", nested.maintenanceMessage)
+        assertFalse(nested.isAdMobEnabled)
+
+        val flat = RemoteAdsManager.parseJson(
+            """{"announcementEnabled":true,"announcementText":"Hi",
+               "maintenanceEnabled":false,"maintenanceMessage":""}""",
+        )
+        assertTrue(flat.announcementEnabled)
+        assertEquals("Hi", flat.announcementText)
+        assertFalse(flat.maintenanceEnabled)
+
+        // Round-trip through the last-known-good cache shape.
+        val roundTrip = RemoteAdsManager.parseJson(nested.toJsonString())
+        assertEquals(nested.announcementText, roundTrip.announcementText)
+        assertEquals(nested.maintenanceMessage, roundTrip.maintenanceMessage)
+        assertTrue(roundTrip.maintenanceEnabled)
+
+        // Defaults: no announcement, no maintenance.
+        val defaults = RemoteAdsManager.parseJson("{}")
+        assertFalse(defaults.announcementEnabled)
+        assertFalse(defaults.maintenanceEnabled)
+    }
+
+    @Test
     fun `next rewarded daily state increments today and resets tomorrow`() {
         assertEquals(
             "2026-12-13" to 4,
