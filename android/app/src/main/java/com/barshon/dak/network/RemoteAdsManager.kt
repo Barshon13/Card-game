@@ -14,8 +14,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import kotlin.coroutines.resume
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -53,6 +56,12 @@ data class RemoteAdConfig(
     val clickUrl: String = "",
     val showOnHome: Boolean = false,
     val showAfterMatch: Boolean = false,
+    /** Admin announcement (RTDB /adminConfig): dismissible dialog on Home. */
+    val announcementEnabled: Boolean = false,
+    val announcementText: String = "",
+    /** Admin maintenance mode: blocks ONLINE create/join; offline/Bluetooth stay playable. */
+    val maintenanceEnabled: Boolean = false,
+    val maintenanceMessage: String = "",
 ) {
     val isDisplayable: Boolean
         get() = enabled && !admobEnabled && (title.isNotBlank() || subtitle.isNotBlank() || imageUrl.isNotBlank())
@@ -106,6 +115,14 @@ data class RemoteAdConfig(
         .put("clickUrl", clickUrl)
         .put("showOnHome", showOnHome)
         .put("showAfterMatch", showAfterMatch)
+        .put(
+            "announcement",
+            JSONObject().put("enabled", announcementEnabled).put("text", announcementText),
+        )
+        .put(
+            "maintenance",
+            JSONObject().put("enabled", maintenanceEnabled).put("message", maintenanceMessage),
+        )
         .toString()
 
     companion object {
@@ -265,6 +282,19 @@ object RemoteAdsManager {
 
     const val REMOTE_ADS_URL =
         "https://raw.githubusercontent.com/Barshon13/Card-game/main/remote-ads.json"
+
+    /**
+     * Primary config source since v37: Firebase RTDB `/adminConfig`,
+     * written only by the Dak Admin app (rules: public read, admin-uid
+     * write). GitHub `remote-ads.json` remains the fallback when the node
+     * is absent/unreadable (e.g. rules not yet published), and the
+     * fail-closed defaults remain the last resort. Ads are OFF by default
+     * in both sources until Barshon turns them on in the admin app.
+     */
+    private const val ADMIN_CONFIG_PATH = "adminConfig"
+    private const val DATABASE_URL =
+        "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
+    private const val ADMIN_CONFIG_TIMEOUT_MS = 4_000L
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 5_000
     private const val MAX_IMAGE_BYTES = 1_500_000
@@ -367,6 +397,16 @@ object RemoteAdsManager {
                 return@withLock _config.value
             }
             withContext(Dispatchers.IO) {
+                // 1) RTDB /adminConfig (admin app) is primary.
+                val adminFetched = fetchAdminConfig(context)
+                if (adminFetched != null) {
+                    lastSuccessfulFetchElapsedMs = SystemClock.elapsedRealtime()
+                    appliedCacheFetchedAtMs = 0L
+                    applyConfig(adminFetched)
+                    persistLastKnownGood(context, adminFetched)
+                    return@withContext adminFetched
+                }
+                // 2) GitHub remote-ads.json fallback.
                 val fetched = runCatching {
                     val conn = (URL(REMOTE_ADS_URL).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
@@ -426,6 +466,88 @@ object RemoteAdsManager {
             }
         }
     }
+
+    @Volatile
+    private var adminConfigListenerRegistered: Boolean = false
+
+    /**
+     * Reads RTDB `/adminConfig` once (4s cap) and, on success, keeps a
+     * live listener so admin changes (ads toggle, announcement,
+     * maintenance, version) apply without an app restart. Returns null
+     * when Firebase is unavailable, the node is absent/empty, or rules
+     * deny the read (not yet published) — caller falls back to GitHub.
+     * Blank ad unit IDs are filled from the last-known-good cache only;
+     * with no cache they stay blank (fail-closed).
+     */
+    private suspend fun fetchAdminConfig(context: Context?): RemoteAdConfig? {
+        if (context == null) return null
+        val ref = runCatching {
+            if (com.google.firebase.FirebaseApp.getApps(context).isEmpty()) {
+                com.google.firebase.FirebaseApp.initializeApp(context)
+            }
+            com.google.firebase.database.FirebaseDatabase.getInstance(DATABASE_URL)
+                .getReference(ADMIN_CONFIG_PATH)
+        }.getOrNull() ?: return null
+
+        val snapshot = withTimeoutOrNull(ADMIN_CONFIG_TIMEOUT_MS) {
+            suspendCancellableCoroutine<com.google.firebase.database.DataSnapshot?> { cont ->
+                ref.get()
+                    .addOnSuccessListener { if (cont.isActive) cont.resume(it) }
+                    .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+            }
+        } ?: return null
+        if (!snapshot.exists() || snapshot.childrenCount == 0L) return null
+        val parsed = parseAdminSnapshot(snapshot) ?: return null
+
+        if (!adminConfigListenerRegistered) {
+            adminConfigListenerRegistered = true
+            runCatching {
+                ref.addValueEventListener(object :
+                    com.google.firebase.database.ValueEventListener {
+                    override fun onDataChange(snap: com.google.firebase.database.DataSnapshot) {
+                        if (!snap.exists() || snap.childrenCount == 0L) return
+                        val updated = parseAdminSnapshot(snap) ?: return
+                        lastSuccessfulFetchElapsedMs = SystemClock.elapsedRealtime()
+                        appliedCacheFetchedAtMs = 0L
+                        applyConfig(updated)
+                        persistLastKnownGood(context, updated)
+                    }
+
+                    override fun onCancelled(
+                        error: com.google.firebase.database.DatabaseError,
+                    ) {
+                        // Rules revoked/denied: keep current config; the
+                        // next fetchConfig falls back to GitHub.
+                        adminConfigListenerRegistered = false
+                    }
+                })
+            }.onFailure { adminConfigListenerRegistered = false }
+        }
+        return parsed
+    }
+
+    /** RTDB snapshot -> JSONObject -> same fail-closed [parseJson] path. */
+    private fun parseAdminSnapshot(
+        snapshot: com.google.firebase.database.DataSnapshot,
+    ): RemoteAdConfig? = runCatching {
+        fun toJson(value: Any?): Any? = when (value) {
+            is Map<*, *> -> JSONObject().apply {
+                value.forEach { (k, v) -> put(k.toString(), toJson(v)) }
+            }
+            is List<*> -> org.json.JSONArray().apply { value.forEach { put(toJson(it)) } }
+            else -> value
+        }
+        val raw = snapshot.value as? Map<*, *> ?: return@runCatching null
+        val parsed = parseJson((toJson(raw) as JSONObject).toString())
+        val cached = _config.value
+        parsed.copy(
+            bannerAdUnitId = parsed.bannerAdUnitId.ifBlank { cached.bannerAdUnitId },
+            interstitialAdUnitId = parsed.interstitialAdUnitId.ifBlank {
+                cached.interstitialAdUnitId
+            },
+            rewardedAdUnitId = parsed.rewardedAdUnitId.ifBlank { cached.rewardedAdUnitId },
+        )
+    }.getOrNull()
 
     /** Backwards-compatible name for the sponsor-ad load path. */
     suspend fun fetchSponsorAd(context: Context? = null): RemoteAdConfig = fetchConfig(context)
@@ -549,6 +671,16 @@ object RemoteAdsManager {
             clickUrl = obj.optString("clickUrl", "").trim(),
             showOnHome = obj.optBoolean("showOnHome", false),
             showAfterMatch = obj.optBoolean("showAfterMatch", false),
+            // Admin announcement/maintenance: nested {enabled,text|message}
+            // (RTDB /adminConfig shape) or flat announcementEnabled/... keys.
+            announcementEnabled = obj.optJSONObject("announcement")?.optBoolean("enabled", false)
+                ?: obj.optBoolean("announcementEnabled", false),
+            announcementText = (obj.optJSONObject("announcement")?.optString("text", "")
+                ?: obj.optString("announcementText", "")).trim().take(300),
+            maintenanceEnabled = obj.optJSONObject("maintenance")?.optBoolean("enabled", false)
+                ?: obj.optBoolean("maintenanceEnabled", false),
+            maintenanceMessage = (obj.optJSONObject("maintenance")?.optString("message", "")
+                ?: obj.optString("maintenanceMessage", "")).trim().take(300),
         )
     }
 

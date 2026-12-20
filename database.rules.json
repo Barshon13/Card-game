@@ -6,14 +6,113 @@
     },
     ".read": false,
     ".write": false,
+    "adminConfig": {
+      ".read": true,
+      ".write": "auth != null && auth.uid === 'REPLACE_WITH_ADMIN_UID'",
+      "$other": {
+        ".validate": false
+      },
+      "enabled": {
+        ".validate": "newData.isBoolean()"
+      },
+      "admobEnabled": {
+        ".validate": "newData.isBoolean()"
+      },
+      "bannerEnabled": {
+        ".validate": "newData.isBoolean()"
+      },
+      "showBannerOnHome": {
+        ".validate": "newData.isBoolean()"
+      },
+      "showInterstitialAfterMatch": {
+        ".validate": "newData.isBoolean()"
+      },
+      "rewardedThemeEnabled": {
+        ".validate": "newData.isBoolean()"
+      },
+      "showOnHome": {
+        ".validate": "newData.isBoolean()"
+      },
+      "showAfterMatch": {
+        ".validate": "newData.isBoolean()"
+      },
+      "interstitialCooldownSec": {
+        ".validate": "newData.isNumber() && newData.val() >= 15 && newData.val() <= 600"
+      },
+      "rewardedCooldownSec": {
+        ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 86400"
+      },
+      "rewardedDailyCap": {
+        ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100"
+      },
+      "bannerAdUnitId": {
+        ".validate": "newData.isString() && newData.val().length <= 128"
+      },
+      "interstitialAdUnitId": {
+        ".validate": "newData.isString() && newData.val().length <= 128"
+      },
+      "rewardedAdUnitId": {
+        ".validate": "newData.isString() && newData.val().length <= 128"
+      },
+      "minRequiredVersionCode": {
+        ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
+      },
+      "latestVersionCode": {
+        ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
+      },
+      "updateTitle": {
+        ".validate": "newData.isString() && newData.val().length <= 80"
+      },
+      "updateMessage": {
+        ".validate": "newData.isString() && newData.val().length <= 240"
+      },
+      "title": {
+        ".validate": "newData.isString() && newData.val().length <= 60"
+      },
+      "subtitle": {
+        ".validate": "newData.isString() && newData.val().length <= 90"
+      },
+      "imageUrl": {
+        ".validate": "newData.isString() && newData.val().length <= 500"
+      },
+      "clickUrl": {
+        ".validate": "newData.isString() && newData.val().length <= 500"
+      },
+      "announcement": {
+        "$other": {
+          ".validate": false
+        },
+        "enabled": {
+          ".validate": "newData.isBoolean()"
+        },
+        "text": {
+          ".validate": "newData.isString() && newData.val().length <= 300"
+        }
+      },
+      "maintenance": {
+        "$other": {
+          ".validate": false
+        },
+        "enabled": {
+          ".validate": "newData.isBoolean()"
+        },
+        "message": {
+          ".validate": "newData.isString() && newData.val().length <= 300"
+        }
+      },
+      "updatedAt": {
+        ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 9999999999999"
+      }
+    },
     "rooms": {
+      ".read": "auth != null && auth.uid === 'REPLACE_WITH_ADMIN_UID'",
       "$code": {
         "$other": {
           ".validate": false
         },
         ".read": false,
         ".validate": "$code.matches(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/) && newData.hasChildren(['hostId', 'hostSeat', 'mode', 'status', 'protocolVersion', 'appVersionCode', 'teamXName', 'teamYName', 'createdAt', 'expiresAt', 'players', 'seats'])",
-        ".write": "auth != null && ((!newData.exists() && data.exists() && ((data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now) || data.child('status').val() === 'DISMISSED')) || (newData.exists() && newData.child('hostId').val() === auth.uid && newData.child('protocolVersion').val() === 2 && (!data.exists() || data.child('status').val() === 'DISMISSED' || (data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now))))",
+        ".write": "(auth != null && ((!newData.exists() && data.exists() && ((data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now) || data.child('status').val() === 'DISMISSED')) || (newData.exists() && newData.child('hostId').val() === auth.uid && newData.child('protocolVersion').val() === 2 && (!data.exists() || data.child('status').val() === 'DISMISSED' || (data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now))))) || (auth != null && auth.uid === 'REPLACE_WITH_ADMIN_UID' && !newData.exists() && data.exists())",
         "actionRejections": {
           "$uid": {
             "$push": {
