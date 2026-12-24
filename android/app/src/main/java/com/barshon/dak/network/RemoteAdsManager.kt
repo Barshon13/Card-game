@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import com.barshon.dak.BuildConfig
+import com.barshon.dak.data.AvatarLimits
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -582,7 +583,23 @@ object RemoteAdsManager {
                     }
                     out.toByteArray()
                 }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                // Bounds before pixels: a sponsor image is remote input.
+                // Reject absurd dimensions (>4096px) outright and sample
+                // accepted images to <=1024px so decode cannot OOM.
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth !in 1..4096 || bounds.outHeight !in 1..4096) {
+                    return@runCatching null
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = AvatarLimits.sampleSizeForMaxEdge(
+                        bounds.outWidth,
+                        bounds.outHeight,
+                        1024,
+                    )
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             } finally {
                 conn.disconnect()
             }

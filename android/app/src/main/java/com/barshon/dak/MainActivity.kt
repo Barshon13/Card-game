@@ -190,8 +190,13 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        DakMessagingService.handleNotificationTapIntentIfPresent(this, intent)
-        handleInviteDeepLinkIntentIfPresent(intent)
+        // Same guards as onCreate: a malformed/spoofed intent must never
+        // crash the running activity, and one handler failing must not
+        // block the other.
+        runCatching { DakMessagingService.handleNotificationTapIntentIfPresent(this, intent) }
+            .onFailure { Log.w("DakMain", "notification intent failed: ${it.message}") }
+        runCatching { handleInviteDeepLinkIntentIfPresent(intent) }
+            .onFailure { Log.w("DakMain", "deep-link intent failed: ${it.message}") }
     }
 
     private fun handleInviteDeepLinkIntentIfPresent(incoming: Intent?) {

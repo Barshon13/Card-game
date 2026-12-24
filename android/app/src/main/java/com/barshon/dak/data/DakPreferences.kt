@@ -373,7 +373,19 @@ class DakPreferencesRepository(private val context: Context) {
     }
 
     fun clearActiveOnlineSessionSync() {
-        runCatching { syncSessionPrefs.edit().clear().commit() }
+        // Remove ONLY the online-session keys. This prefs file also holds
+        // the Bluetooth reclaim token and the host deck backup; the old
+        // clear() wiped those too, breaking BT seat reclaim / host
+        // recovery whenever an online session ended.
+        runCatching {
+            syncSessionPrefs.edit()
+                .remove(SyncKeys.ACTIVE_ROOM_CODE)
+                .remove(SyncKeys.MY_PLAYER_ID)
+                .remove(SyncKeys.MY_SEAT)
+                .remove(SyncKeys.MY_TEAM_ID)
+                .remove(SyncKeys.IS_HOST)
+                .commit()
+        }
     }
 
     fun saveHostDeckBackupSync(deckJson: String) {

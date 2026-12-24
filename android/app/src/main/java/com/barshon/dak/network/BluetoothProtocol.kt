@@ -102,23 +102,37 @@ object BluetoothProtocol {
     /**
      * FCM / remote click URLs may only open Dak's own destinations:
      * `dak://join|room` deep links, the Play Store listing, the privacy
-     * page and barshon.me. Anything else (incl. plain http and lookalike
-     * hosts) is rejected and the caller falls back to the Play Store.
+     * page and barshon.me's home/privacy pages only. Anything else
+     * (incl. plain http, lookalike hosts, userInfo tricks such as
+     * `https://barshon.me@evil.example/`, and prefix paths such as
+     * `/store/apps/details-evil`) is rejected and the caller falls back
+     * to the Play Store.
      */
     fun isAllowedClickUrl(raw: String?): Boolean {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed.length > 512) return false
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        // userInfo is never part of a Dak destination; its presence is a
+        // host-spoofing attempt (real host hides after the '@').
+        if (uri.userInfo != null || uri.rawUserInfo != null) return false
         val scheme = uri.scheme?.lowercase() ?: return false
         val host = uri.host?.lowercase()
+        val path = uri.path.orEmpty()
         return when (scheme) {
             "dak" -> host == "join" || host == "room"
             "market" -> host == "details" &&
                 uri.rawQuery.orEmpty().split('&').any { it == "id=com.barshon.dak" }
             "https" -> when (host) {
-                "play.google.com" -> uri.path.orEmpty().startsWith("/store/apps/details")
-                "sites.google.com" -> uri.path.orEmpty().startsWith("/view/dak-2v2cardgame")
-                "barshon.me", "www.barshon.me" -> true
+                // Exact path: "/store/apps/details-evil" must not pass.
+                "play.google.com" -> path == "/store/apps/details"
+                // Path boundary: the site itself or a page under it, not
+                // "/view/dak-2v2cardgame-evil".
+                "sites.google.com" -> path == "/view/dak-2v2cardgame" ||
+                    path.startsWith("/view/dak-2v2cardgame/")
+                // Only Dak's own pages on barshon.me, not any path there.
+                "barshon.me", "www.barshon.me" -> path in setOf(
+                    "", "/", "/index.html", "/dak-privacy.html",
+                )
                 else -> false
             }
             else -> false

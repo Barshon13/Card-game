@@ -8,6 +8,49 @@ if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
 }
 
+// Release signing inputs (CI provides these from secrets; see workflow).
+val keystorePath = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() } ?: "release-keystore.jks"
+val releaseKeystoreFile = file(keystorePath)
+val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("KEY_ALIAS")
+val releaseKeyPassword = System.getenv("KEY_PASSWORD")
+val hasReleaseSigning = releaseKeystoreFile.exists() &&
+    !keystorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+val hasGoogleServices = file("google-services.json").exists()
+
+// A release build without signing or google-services.json must FAIL, not
+// silently produce an unsigned / Firebase-less artifact that looks
+// shippable. Local compile-only checks may opt out explicitly with
+// -PallowUnsignedRelease=true (never use that artifact). Debug/unit-test
+// tasks and the :admin module are unaffected (only :app Release tasks in
+// the graph trigger the check); CI supplies both, so CI stays green.
+val allowUnsignedRelease = providers.gradleProperty("allowUnsignedRelease")
+    .map { it.toBoolean() }
+    .getOrElse(false)
+gradle.taskGraph.whenReady {
+    val appReleaseTasks = allTasks.filter {
+        it.project == project && it.name.contains("Release")
+    }
+    if (appReleaseTasks.isNotEmpty() && !allowUnsignedRelease) {
+        val missing = mutableListOf<String>()
+        if (!hasReleaseSigning) {
+            missing += "release signing (keystore file + KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD)"
+        }
+        if (!hasGoogleServices) {
+            missing += "google-services.json"
+        }
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "Release build blocked: missing " + missing.joinToString(" and ") +
+                    ". CI provides these from secrets. For a local compile-only " +
+                    "check, re-run with -PallowUnsignedRelease=true (do not ship that artifact).",
+            )
+        }
+    }
+}
+
 android {
     namespace = "com.barshon.dak"
     compileSdk = 36
@@ -23,16 +66,6 @@ android {
             useSupportLibrary = true
         }
     }
-
-    val keystorePath = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() } ?: "release-keystore.jks"
-    val releaseKeystoreFile = file(keystorePath)
-    val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
-    val releaseKeyAlias = System.getenv("KEY_ALIAS")
-    val releaseKeyPassword = System.getenv("KEY_PASSWORD")
-    val hasReleaseSigning = releaseKeystoreFile.exists() &&
-        !keystorePassword.isNullOrBlank() &&
-        !releaseKeyAlias.isNullOrBlank() &&
-        !releaseKeyPassword.isNullOrBlank()
 
     signingConfigs {
         if (hasReleaseSigning) {
@@ -100,7 +133,6 @@ dependencies {
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.animation:animation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")

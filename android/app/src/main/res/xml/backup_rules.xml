@@ -7,4 +7,6 @@
     <exclude domain="file" path="dak_crash_report.txt" />
     <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
     <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
+    <exclude domain="sharedpref" path="dak_ad_state.xml" />
+    <exclude domain="sharedpref" path="dak_remote_ads.xml" />
 </full-backup-content>
