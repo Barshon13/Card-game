@@ -65,6 +65,11 @@ jobs:
             echo "::warning::GOOGLE_SERVICES_JSON secret is not set. Add it in GitHub Repo Settings -> Secrets and variables -> Actions to enable Firebase in the APK/AAB."
           fi
 
+      - name: Copy google-services.json to admin module
+        run: |
+          if [ -f "android/app/google-services.json" ]; then
+            cp android/app/google-services.json android/admin/google-services.json
+          fi
       - name: Decode Release Keystore from GitHub Secret
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -106,4 +111,11 @@ jobs:
         with:
           name: DAK-Signed-Release-AAB
           path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+
+      - name: Upload DAK-Admin-APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DAK-Admin-APK
+          path: android/admin/build/outputs/apk/release/admin-release.apk
           if-no-files-found: error
