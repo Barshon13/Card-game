@@ -104,6 +104,100 @@
         ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 9999999999999"
       }
     },
+    "stats": {
+      ".read": "auth != null && auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82'",
+      "daily": {
+        "$day": {
+          "$other": {
+            ".validate": false
+          },
+          ".validate": "$day.matches(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)",
+          "firstOpens": {
+            ".write": "auth != null && newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000000 && ((!data.exists() && newData.val() === 1) || (data.isNumber() && newData.val() === data.val() + 1))",
+            ".validate": "newData.isNumber()"
+          },
+          "opens": {
+            ".write": "auth != null && newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000000 && ((!data.exists() && newData.val() === 1) || (data.isNumber() && newData.val() === data.val() + 1))",
+            ".validate": "newData.isNumber()"
+          },
+          "matches": {
+            ".write": "auth != null && newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000000 && ((!data.exists() && newData.val() === 1) || (data.isNumber() && newData.val() === data.val() + 1))",
+            ".validate": "newData.isNumber()"
+          }
+        }
+      }
+    },
+    "crashReports": {
+      ".read": "auth != null && auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82'",
+      ".indexOn": [
+        "timestamp"
+      ],
+      "$id": {
+        "$other": {
+          ".validate": false
+        },
+        ".validate": "newData.hasChildren(['timestamp','appVersionCode','appVersionName','deviceModel','androidVersion','exceptionClass','message','stackTrace'])",
+        ".write": "auth != null && ((!data.exists() && newData.exists()) || (auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82' && !newData.exists() && data.exists()))",
+        "timestamp": {
+          ".validate": "newData.isNumber() && newData.val() >= now - 2592000000 && newData.val() <= now + 300000"
+        },
+        "appVersionCode": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
+        },
+        "appVersionName": {
+          ".validate": "newData.isString() && newData.val().length <= 20"
+        },
+        "deviceModel": {
+          ".validate": "newData.isString() && newData.val().length <= 80"
+        },
+        "androidVersion": {
+          ".validate": "newData.isString() && newData.val().length <= 40"
+        },
+        "exceptionClass": {
+          ".validate": "newData.isString() && newData.val().length <= 200"
+        },
+        "message": {
+          ".validate": "newData.isString() && newData.val().length <= 500"
+        },
+        "stackTrace": {
+          ".validate": "newData.isString() && newData.val().length <= 6000"
+        }
+      }
+    },
+    "feedback": {
+      ".read": "auth != null && auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82'",
+      ".indexOn": [
+        "timestamp"
+      ],
+      "$id": {
+        "$other": {
+          ".validate": false
+        },
+        ".validate": "newData.hasChildren(['timestamp','category','message','contact','appVersionCode','appVersionName','read'])",
+        ".write": "auth != null && ((!data.exists() && newData.exists() && newData.child('read').val() === false) || (auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82' && data.exists()))",
+        "timestamp": {
+          ".validate": "newData.isNumber() && newData.val() >= now - 300000 && newData.val() <= now + 300000"
+        },
+        "category": {
+          ".validate": "newData.val() === 'bug' || newData.val() === 'suggestion' || newData.val() === 'other'"
+        },
+        "message": {
+          ".validate": "newData.isString() && newData.val().length >= 3 && newData.val().length <= 1000"
+        },
+        "contact": {
+          ".validate": "newData.isString() && newData.val().length <= 120"
+        },
+        "appVersionCode": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
+        },
+        "appVersionName": {
+          ".validate": "newData.isString() && newData.val().length <= 20"
+        },
+        "read": {
+          ".validate": "newData.isBoolean()"
+        }
+      }
+    },
     "rooms": {
       ".read": "auth != null && auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82'",
       "$code": {

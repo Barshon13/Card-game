@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.barshon.dak.network.StatsReporter
 import java.io.File
 import kotlin.system.exitProcess
 
@@ -79,6 +80,9 @@ class CrashReportActivity : ComponentActivity() {
                     previousHandler?.uncaughtException(thread, throwable)
                     return@setDefaultUncaughtExceptionHandler
                 }
+                // Queue an anonymous crash report for Dak Admin; it is
+                // uploaded on the next launch (works offline too).
+                runCatching { StatsReporter.queueCrash(appContext, throwable) }
                 try {
                     val trace = saveTrace(appContext, throwable)
                     val intent = Intent(appContext, CrashReportActivity::class.java).apply {

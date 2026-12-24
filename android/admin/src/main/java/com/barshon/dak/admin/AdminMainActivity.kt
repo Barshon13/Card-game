@@ -65,7 +65,7 @@ const val ADMIN_UID = "mtdNbsRRNSTqEArYNyGWZd6SQS82"
 private const val DATABASE_URL =
     "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
 
-/** Full /adminConfig shape. Real ads ON by default; minRequired = latest = 39 (Barshon, 2026-12-24). */
+/** Full /adminConfig shape. Real ads ON by default; minRequired 39, latest 40 (v40 stats/crash/feedback, 2026-12-24). */
 data class AdminConfig(
     val enabled: Boolean = true,
     val admobEnabled: Boolean = true,
@@ -80,7 +80,7 @@ data class AdminConfig(
     val interstitialAdUnitId: String = "ca-app-pub-5199665754619722/3287853631",
     val rewardedAdUnitId: String = "ca-app-pub-5199665754619722/1280637398",
     val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 39,
+    val latestVersionCode: Int = 40,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
@@ -395,10 +395,12 @@ private fun AdminHome(auth: FirebaseAuth) {
                 Text("Live / এখনকার অবস্থা", style = MaterialTheme.typography.titleMedium)
                 Text("Live rooms: ${liveRooms.size}  (মোট record: ${rooms.size})")
                 Text("Players online (estimate / আনুমানিক): $playersOnline")
-                Text("Matches today: data নেই — Dak match শেষের হিসাব সার্ভারে রাখে না।")
+                Text("Matches today: নিচের Stats অংশে দেখো (v40 থেকে হিসাব আসে)।")
                 roomsError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         }
+
+        StatsCrashFeedbackSections(db)
 
         if (!configLoaded) Text("Config loading…")
 
@@ -578,4 +580,280 @@ private fun TextField(label: String, value: String, onChange: (String) -> Unit) 
         label = { Text(label) },
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+/** One day of anonymous counters from /stats/daily/<yyyy-MM-dd>. */
+data class DayStats(
+    val day: String,
+    val firstOpens: Long,
+    val opens: Long,
+    val matches: Long,
+)
+
+/** One anonymous crash report from /crashReports. */
+data class CrashInfo(
+    val id: String,
+    val timestamp: Long,
+    val appVersion: String,
+    val deviceModel: String,
+    val androidVersion: String,
+    val exceptionClass: String,
+    val message: String,
+    val stackTrace: String,
+)
+
+/** One user feedback entry from /feedback. */
+data class FeedbackInfo(
+    val id: String,
+    val timestamp: Long,
+    val category: String,
+    val message: String,
+    val contact: String,
+    val appVersion: String,
+    val read: Boolean,
+)
+
+private fun formatTimestamp(ts: Long): String =
+    if (ts <= 0L) "?" else java.text.SimpleDateFormat(
+        "yyyy-MM-dd HH:mm",
+        java.util.Locale.US,
+    ).format(java.util.Date(ts))
+
+/**
+ * Stats / Crash / Feedback sections (2026-12-24). Data comes from the
+ * Dak app's anonymous counters (/stats), queued crash reports
+ * (/crashReports) and Settings feedback (/feedback). All three paths
+ * are admin-read-only in database.rules.json, so these sections show
+ * an error until the updated rules are published.
+ */
+@Composable
+private fun StatsCrashFeedbackSections(db: FirebaseDatabase) {
+    var days by remember { mutableStateOf<List<DayStats>>(emptyList()) }
+    var statsError by remember { mutableStateOf<String?>(null) }
+    var crashes by remember { mutableStateOf<List<CrashInfo>>(emptyList()) }
+    var crashError by remember { mutableStateOf<String?>(null) }
+    var expandedCrash by remember { mutableStateOf<String?>(null) }
+    var feedback by remember { mutableStateOf<List<FeedbackInfo>>(emptyList()) }
+    var feedbackError by remember { mutableStateOf<String?>(null) }
+    var actionStatus by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        val statsRef = db.getReference("stats/daily").orderByKey().limitToLast(7)
+        val statsListener = object : ValueEventListener {
+            override fun onDataChange(snap: DataSnapshot) {
+                statsError = null
+                days = snap.children.map { day ->
+                    DayStats(
+                        day = day.key ?: "?",
+                        firstOpens = day.child("firstOpens")
+                            .getValue(Long::class.java) ?: 0L,
+                        opens = day.child("opens")
+                            .getValue(Long::class.java) ?: 0L,
+                        matches = day.child("matches")
+                            .getValue(Long::class.java) ?: 0L,
+                    )
+                }.sortedByDescending { it.day }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                statsError = "Stats পড়া যায়নি: ${error.message}. " +
+                    "নতুন database rules publish হয়েছে কিনা দেখো।"
+            }
+        }
+        statsRef.addValueEventListener(statsListener)
+
+        val crashRef = db.getReference("crashReports")
+            .orderByChild("timestamp").limitToLast(30)
+        val crashListener = object : ValueEventListener {
+            override fun onDataChange(snap: DataSnapshot) {
+                crashError = null
+                crashes = snap.children.map { c ->
+                    CrashInfo(
+                        id = c.key ?: "?",
+                        timestamp = c.child("timestamp")
+                            .getValue(Long::class.java) ?: 0L,
+                        appVersion = "${c.child("appVersionName")
+                            .getValue(String::class.java) ?: "?"} (" +
+                            "${c.child("appVersionCode")
+                                .getValue(Long::class.java) ?: "?"})",
+                        deviceModel = c.child("deviceModel")
+                            .getValue(String::class.java) ?: "?",
+                        androidVersion = c.child("androidVersion")
+                            .getValue(String::class.java) ?: "?",
+                        exceptionClass = c.child("exceptionClass")
+                            .getValue(String::class.java) ?: "?",
+                        message = c.child("message")
+                            .getValue(String::class.java) ?: "",
+                        stackTrace = c.child("stackTrace")
+                            .getValue(String::class.java) ?: "",
+                    )
+                }.sortedByDescending { it.timestamp }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                crashError = "Crash report পড়া যায়নি: ${error.message}. " +
+                    "নতুন database rules publish হয়েছে কিনা দেখো।"
+            }
+        }
+        crashRef.addValueEventListener(crashListener)
+
+        val feedbackRef = db.getReference("feedback")
+            .orderByChild("timestamp").limitToLast(50)
+        val feedbackListener = object : ValueEventListener {
+            override fun onDataChange(snap: DataSnapshot) {
+                feedbackError = null
+                feedback = snap.children.map { f ->
+                    FeedbackInfo(
+                        id = f.key ?: "?",
+                        timestamp = f.child("timestamp")
+                            .getValue(Long::class.java) ?: 0L,
+                        category = f.child("category")
+                            .getValue(String::class.java) ?: "other",
+                        message = f.child("message")
+                            .getValue(String::class.java) ?: "",
+                        contact = f.child("contact")
+                            .getValue(String::class.java) ?: "",
+                        appVersion = "${f.child("appVersionName")
+                            .getValue(String::class.java) ?: "?"} (" +
+                            "${f.child("appVersionCode")
+                                .getValue(Long::class.java) ?: "?"})",
+                        read = f.child("read")
+                            .getValue(Boolean::class.java) ?: false,
+                    )
+                }.sortedByDescending { it.timestamp }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                feedbackError = "Feedback পড়া যায়নি: ${error.message}. " +
+                    "নতুন database rules publish হয়েছে কিনা দেখো।"
+            }
+        }
+        feedbackRef.addValueEventListener(feedbackListener)
+
+        onDispose {
+            statsRef.removeEventListener(statsListener)
+            crashRef.removeEventListener(crashListener)
+            feedbackRef.removeEventListener(feedbackListener)
+        }
+    }
+
+    val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        .format(java.util.Date())
+    val todayStats = days.firstOrNull { it.day == today }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Stats / হিসাব (শেষ ৭ দিন)", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "আজ ($today): নতুন install/first open " +
+                    "${todayStats?.firstOpens ?: 0}, খুলেছে (install) " +
+                    "${todayStats?.opens ?: 0}, শেষ হওয়া match " +
+                    "${todayStats?.matches ?: 0}"
+            )
+            if (days.isEmpty() && statsError == null) {
+                Text("এখনো কোনো হিসাব আসেনি — v40 ব্যবহার শুরু হলে আসবে।")
+            }
+            days.forEach { d ->
+                Text(
+                    "${d.day}: first open ${d.firstOpens} · " +
+                        "opens ${d.opens} · matches ${d.matches}"
+                )
+            }
+            Text(
+                "এগুলো anonymous install-এর হিসাব, মানুষের সংখ্যা নয়। " +
+                    "একই ফোনে reinstall হলে আবার first open ধরা হবে।"
+            )
+            statsError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "Feedback / মতামত (${feedback.count { !it.read }} unread)",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (feedback.isEmpty() && feedbackError == null) {
+                Text("কোনো feedback নেই।")
+            }
+            feedback.forEach { f ->
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        (if (f.read) "" else "● ") +
+                            "[${f.category}] ${formatTimestamp(f.timestamp)} · v${f.appVersion}"
+                    )
+                    Text(f.message)
+                    if (f.contact.isNotBlank()) Text("Contact: ${f.contact}")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!f.read) {
+                            OutlinedButton(onClick = {
+                                db.getReference("feedback").child(f.id)
+                                    .child("read").setValue(true)
+                                    .addOnFailureListener { e ->
+                                        actionStatus = "Mark read ব্যর্থ: ${e.message}"
+                                    }
+                            }) { Text("Mark read") }
+                        }
+                        OutlinedButton(onClick = {
+                            db.getReference("feedback").child(f.id).removeValue()
+                                .addOnSuccessListener {
+                                    actionStatus = "Feedback মুছে গেছে ✓"
+                                }
+                                .addOnFailureListener { e ->
+                                    actionStatus = "Feedback মোছা ব্যর্থ: ${e.message}"
+                                }
+                        }) { Text("Delete") }
+                    }
+                }
+            }
+            feedbackError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "Crashes / ক্র্যাশ (${crashes.size} latest)",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (crashes.isEmpty() && crashError == null) {
+                Text("কোনো crash report নেই — ভালো খবর!")
+            }
+            crashes.forEach { c ->
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "${formatTimestamp(c.timestamp)} · v${c.appVersion} · " +
+                            "${c.deviceModel} · Android ${c.androidVersion}"
+                    )
+                    Text(
+                        c.exceptionClass.substringAfterLast('.') +
+                            if (c.message.isNotBlank()) ": ${c.message}" else ""
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            expandedCrash = if (expandedCrash == c.id) null else c.id
+                        }) {
+                            Text(if (expandedCrash == c.id) "Hide" else "Details")
+                        }
+                        OutlinedButton(onClick = {
+                            db.getReference("crashReports").child(c.id).removeValue()
+                                .addOnSuccessListener {
+                                    actionStatus = "Crash report মুছে গেছে ✓"
+                                }
+                                .addOnFailureListener { e ->
+                                    actionStatus = "Crash মোছা ব্যর্থ: ${e.message}"
+                                }
+                        }) { Text("Delete") }
+                    }
+                    if (expandedCrash == c.id) {
+                        Text(c.exceptionClass)
+                        Text(c.stackTrace)
+                    }
+                }
+            }
+            crashError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }
+
+    actionStatus?.let { Text(it) }
 }
