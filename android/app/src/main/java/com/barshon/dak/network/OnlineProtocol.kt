@@ -193,6 +193,52 @@ object OnlineProtocol {
     fun rateGateOk(lastMs: Long, nowMs: Long, minIntervalMs: Long): Boolean =
         lastMs <= 0L || nowMs - lastMs >= minIntervalMs
 
+    /**
+     * Per-sender token bucket (M9): the online host consumes guest
+     * packets from `lastAction/{uid}` serially, and every invalid packet
+     * used to amplify into a rejection write plus a full checkpoint
+     * broadcast. A seated guest flooding packets could therefore freeze
+     * the host and grow RTDB without bound. The host now spends one
+     * token per packet from that sender's bucket and silently drops
+     * (already deleted from RTDB) packets it cannot pay for — no VM
+     * dispatch, no rejection, no checkpoint. Capacity absorbs a legit
+     * reconnect flush (pending queue is 8) plus normal human move pace;
+     * refill is far above any real turn rate. Mirrored count caps live
+     * in database.rules.json (lastAction/alerts/actionRejections).
+     */
+    class TokenBucket(
+        private val capacity: Double = 16.0,
+        private val refillPerMs: Double = 1.0 / 500.0,
+    ) {
+        private var tokens: Double = capacity
+        private var lastRefillMs: Long = -1L
+
+        @Synchronized
+        fun tryAcquire(nowMs: Long): Boolean {
+            if (lastRefillMs < 0L) {
+                lastRefillMs = nowMs
+            } else if (nowMs > lastRefillMs) {
+                tokens = minOf(capacity, tokens + (nowMs - lastRefillMs) * refillPerMs)
+                lastRefillMs = nowMs
+            }
+            if (tokens < 1.0) return false
+            tokens -= 1.0
+            return true
+        }
+    }
+
+    /** Host-side per-sender packet budget (M9); see [TokenBucket]. */
+    fun newGuestPacketBucket(): TokenBucket = TokenBucket()
+
+    /**
+     * Private-hand freshness (M12): a versioned hand applies only when
+     * strictly newer than the last applied version. Version 0 is a
+     * legacy (pre-v38) hand with no version tag — accepted under the
+     * round check alone so old hosts still work.
+     */
+    fun isPrivateHandVersionFresh(version: Long, lastAppliedVersion: Long): Boolean =
+        version <= 0L || version > lastAppliedVersion
+
     /** Extended expiry on activity, using server time (clock-skew safe). */
     fun extendedExpiryMs(serverNowMs: Long, currentExpiryMs: Long?): Long =
         maxOf(currentExpiryMs ?: 0L, serverNowMs + ROOM_EXPIRY_MS)

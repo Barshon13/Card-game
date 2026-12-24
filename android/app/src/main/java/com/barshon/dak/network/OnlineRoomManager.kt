@@ -3,6 +3,7 @@ package com.barshon.dak.network
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.barshon.dak.BuildConfig
 import com.barshon.dak.engine.PendingSeatSwapRequest
 import com.barshon.dak.engine.PrivateFormat
@@ -173,10 +174,104 @@ class OnlineRoomManager(
     private val pendingPackets = ArrayDeque<Pair<String, String>>()
     // Nested per-uid child listeners (lastAction/{uid}/..., alerts/{uid}/...)
     private val nestedListeners = mutableMapOf<String, Pair<DatabaseReference, ChildEventListener>>()
-    private val seenQuickChatIds = HashSet<String>()
+    private val seenQuickChatIds = LinkedHashSet<String>()
 
-    private val seenAlertKeys = HashSet<String>()
-    private val seenMoveKeys = HashSet<String>()
+    private val seenAlertKeys = LinkedHashSet<String>()
+    private val seenMoveKeys = LinkedHashSet<String>()
+    // M9 host-side flood control: one token bucket per guest uid for
+    // lastAction packets, plus receiver-side dispatch gates for
+    // quickChat/alerts (rules cap the stored counts; these cap the
+    // work each packet can make every other phone do).
+    private val guestPacketBuckets = mutableMapOf<String, OnlineProtocol.TokenBucket>()
+    private val lastQuickChatDispatchMsByUid = mutableMapOf<String, Long>()
+    private val lastAlertDispatchMsByUid = mutableMapOf<String, Long>()
+    @Volatile private var lastSwapRequestSentMs: Long = 0L
+
+    /**
+     * M11 gameplay-event gate. During rejoin / host migration /
+     * demotion, Firebase replays the checkpoint, move stream, private
+     * hand and queued guest packets the moment listeners attach —
+     * before the ViewModel has installed the folded snapshot and set
+     * its seq floors. Dispatching that replay immediately rewound
+     * state, duplicated animations, or rejected queued moves against
+     * the pre-migration guest state. While [gameplayBuffering] is on,
+     * events queue in arrival order and flush only when the VM calls
+     * [markGameplayStateInstalled] (15s failsafe so a missed call can
+     * never freeze the room).
+     */
+    private sealed interface GameplayEvent {
+        data class State(val json: String) : GameplayEvent
+        data class PrivateHand(val json: String) : GameplayEvent
+        data class Move(val seq: Long, val json: String) : GameplayEvent
+        data class Rejection(val json: String) : GameplayEvent
+        data class Packet(val senderUid: String, val json: String) : GameplayEvent
+    }
+
+    private val gameplayBuffer = ArrayDeque<GameplayEvent>()
+    @Volatile private var gameplayBuffering: Boolean = false
+
+    private fun dispatchGameplay(event: GameplayEvent) {
+        synchronized(gameplayBuffer) {
+            if (gameplayBuffering) {
+                if (gameplayBuffer.size >= 512) gameplayBuffer.removeFirst()
+                gameplayBuffer.addLast(event)
+                return
+            }
+        }
+        gameplayScope.launch { deliverGameplay(event) }
+    }
+
+    private fun deliverGameplay(event: GameplayEvent) {
+        when (event) {
+            is GameplayEvent.State -> onStateReceived(event.json)
+            is GameplayEvent.PrivateHand -> onPrivateHandReceived(event.json)
+            is GameplayEvent.Move -> onMoveAdded(event.seq, event.json)
+            is GameplayEvent.Rejection -> onActionRejected(event.json)
+            is GameplayEvent.Packet -> onPacketReceived(event.senderUid, event.json)
+        }
+    }
+
+    private fun beginGameplayBuffering() {
+        synchronized(gameplayBuffer) {
+            gameplayBuffering = true
+            gameplayBuffer.clear()
+        }
+        val codeAtStart = activeRoomCode
+        mainHandler.postDelayed({
+            // Failsafe: never let a missed VM signal freeze gameplay.
+            if (gameplayBuffering && activeRoomCode == codeAtStart) {
+                markGameplayStateInstalled()
+            }
+        }, 15_000L)
+    }
+
+    /**
+     * VM signal (M11): the rejoin/migration/demotion snapshot is
+     * installed and seq floors are set — flush buffered gameplay
+     * events in arrival order.
+     */
+    fun markGameplayStateInstalled() {
+        val queued = synchronized(gameplayBuffer) {
+            gameplayBuffering = false
+            val copy = gameplayBuffer.toList()
+            gameplayBuffer.clear()
+            copy
+        }
+        if (queued.isEmpty()) return
+        gameplayScope.launch {
+            queued.forEach { deliverGameplay(it) }
+        }
+    }
+
+    /** Bounds a dedupe set's growth (M9) by dropping oldest entries. */
+    private fun trimSeen(set: LinkedHashSet<String>, cap: Int = 512) {
+        while (set.size > cap) {
+            val it = set.iterator()
+            if (!it.hasNext()) break
+            it.next()
+            it.remove()
+        }
+    }
     private var listenStartedServerMs: Long = 0L
     private var lastDispatchedStateJson: String? = null
     private var dismissedNotified = AtomicBoolean(false)
@@ -1228,7 +1323,16 @@ class OnlineRoomManager(
                 cachedHostSeat = serverHostSeat
                 cachedBotSeats = extracted.botSeats
 
-                listenToRoom(cleanCode, isHost = actualIsHost, localSeat = mySeat, playerId = playerId)
+                // M11: listeners attach (and Firebase replays) before
+                // the VM folds/installs this payload; buffer gameplay
+                // events until it signals markGameplayStateInstalled().
+                listenToRoom(
+                    cleanCode,
+                    isHost = actualIsHost,
+                    localSeat = mySeat,
+                    playerId = playerId,
+                    bufferGameplayUntilReady = true,
+                )
                 onRejoined(
                     RejoinRoomPayload(
                         status = meta.status,
@@ -1419,6 +1523,9 @@ class OnlineRoomManager(
     fun sendSwapRequest(code: String, targetPlayerId: String, request: PendingSeatSwapRequest) {
         if (!OnlineProtocol.isValidRoomCode(code) || targetPlayerId.isBlank()) return
         val uid = currentUid() ?: return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!OnlineProtocol.rateGateOk(lastSwapRequestSentMs, nowMs, 1_000L)) return
+        lastSwapRequestSentMs = nowMs
         // Sender identity is the uid; any claimed fromPlayerId is replaced.
         db?.child(OnlineProtocol.normalizeRoomCode(code))
             ?.child("swapRequests")?.child(targetPlayerId)?.setValue(
@@ -1745,6 +1852,9 @@ class OnlineRoomManager(
 
     private fun switchToHostRole(code: String, newHostId: String, newHostSeat: SeatId) {
         val ref = activeRoomRef ?: db?.child(code) ?: return
+        // M11: queued guest packets replay on attach; hold them until
+        // the VM installs the migrated host state.
+        beginGameplayBuffering()
         currentIsHost = true
         currentLocalSeat = newHostSeat
         cachedHostId = newHostId
@@ -1774,6 +1884,9 @@ class OnlineRoomManager(
      */
     private fun demoteToGuestRole(code: String, newHostId: String, newHostSeat: SeatId) {
         val ref = activeRoomRef ?: db?.child(code) ?: return
+        // M11: checkpoint/moves/private replay on attach; hold them
+        // until the VM finishes demotion (isHost=false, seq floors).
+        beginGameplayBuffering()
         currentIsHost = false
         cachedHostId = newHostId
         cachedHostSeat = newHostSeat
@@ -1797,16 +1910,25 @@ class OnlineRoomManager(
         publicStateJson: String,
         changedPrivateHandsByUid: Map<String, String>,
         escrowJson: String? = null,
+        onPrivateHandsWritten: (Set<String>) -> Unit = {},
     ) {
         if (!OnlineProtocol.isValidRoomCode(code) || !currentIsHost) return
-        if (publicStateJson.length > 32_768) return
         val updates = HashMap<String, Any?>()
-        updates["gameState"] = publicStateJson
+        // M12: checkpoint, private hands and escrow are separate
+        // writes. Previously one atomic update meant an oversized
+        // escrow (rules cap 65,536) or checkpoint denied the WHOLE
+        // delivery — guests stuck with empty/wrong hands while the
+        // host believed they were sent.
+        if (publicStateJson.length <= 32_768) {
+            updates["gameState"] = publicStateJson
+        }
+        val privateUids = mutableSetOf<String>()
         changedPrivateHandsByUid.forEach { (uid, handJson) ->
             if (uid.isNotBlank() && handJson.isNotBlank() &&
                 handJson.length <= OnlineProtocol.MAX_PACKET_BYTES
             ) {
                 updates["private/$uid"] = handJson
+                privateUids.add(uid)
             }
         }
         val nowMs = currentServerTimeMs()
@@ -1819,10 +1941,27 @@ class OnlineRoomManager(
                 )
             }
         }
-        if (escrowJson != null) {
-            updates["escrow"] = escrowJson.ifBlank { null }
+        val roomRef = db?.child(OnlineProtocol.normalizeRoomCode(code)) ?: return
+        if (updates.isNotEmpty()) {
+            roomRef.updateChildren(updates)
+                .addOnSuccessListener {
+                    // M12: only now may the VM mark these hands sent.
+                    if (privateUids.isNotEmpty()) onPrivateHandsWritten(privateUids)
+                }
         }
-        db?.child(OnlineProtocol.normalizeRoomCode(code))?.updateChildren(updates)
+        writeEscrowSeparate(roomRef, escrowJson)
+    }
+
+    /**
+     * Escrow in its own write (M12): a cap/permission failure here can
+     * never block private-hand or checkpoint delivery. An oversized
+     * escrow is skipped (previous escrow stays) rather than denying
+     * the whole broadcast; blank clears it (match over).
+     */
+    private fun writeEscrowSeparate(roomRef: DatabaseReference, escrowJson: String?) {
+        if (escrowJson == null) return
+        if (escrowJson.isNotBlank() && escrowJson.length > 65_536) return
+        roomRef.child("escrow").setValue(escrowJson.ifBlank { null })
     }
 
     /**
@@ -1833,21 +1972,28 @@ class OnlineRoomManager(
         code: String,
         privateHandsByUid: Map<String, String>,
         escrowJson: String?,
+        onPrivateHandsWritten: (Set<String>) -> Unit = {},
     ) {
         if (!OnlineProtocol.isValidRoomCode(code) || !currentIsHost) return
         if (privateHandsByUid.isEmpty() && escrowJson == null) return
         val updates = HashMap<String, Any?>()
+        val privateUids = mutableSetOf<String>()
         privateHandsByUid.forEach { (uid, handJson) ->
             if (uid.isNotBlank() && handJson.isNotBlank() &&
                 handJson.length <= OnlineProtocol.MAX_PACKET_BYTES
             ) {
                 updates["private/$uid"] = handJson
+                privateUids.add(uid)
             }
         }
-        if (escrowJson != null) {
-            updates["escrow"] = escrowJson.ifBlank { null }
+        val roomRef = db?.child(OnlineProtocol.normalizeRoomCode(code)) ?: return
+        if (updates.isNotEmpty()) {
+            roomRef.updateChildren(updates)
+                .addOnSuccessListener {
+                    if (privateUids.isNotEmpty()) onPrivateHandsWritten(privateUids)
+                }
         }
-        db?.child(OnlineProtocol.normalizeRoomCode(code))?.updateChildren(updates)
+        writeEscrowSeparate(roomRef, escrowJson)
     }
 
     /**
@@ -2048,7 +2194,17 @@ class OnlineRoomManager(
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
                 val senderUid = snapshot.key ?: return
                 attachNestedPacketListener("lastAction/$senderUid", snapshot.ref) { payload ->
-                    onPacketReceived(senderUid, payload)
+                    // M9: per-seat token bucket. Excess packets are
+                    // dropped here — already deleted from RTDB, never
+                    // dispatched, so they cannot amplify into a
+                    // rejection + checkpoint broadcast on the host.
+                    val bucket = synchronized(guestPacketBuckets) {
+                        guestPacketBuckets.getOrPut(senderUid) {
+                            OnlineProtocol.newGuestPacketBucket()
+                        }
+                    }
+                    if (!bucket.tryAcquire(SystemClock.elapsedRealtime())) return@attachNestedPacketListener
+                    dispatchGameplay(GameplayEvent.Packet(senderUid, payload))
                 }
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
@@ -2074,7 +2230,7 @@ class OnlineRoomManager(
                 val payload = snapshot.getValue(String::class.java) ?: return
                 snapshot.ref.removeValue()
                 if (!OnlineProtocol.isPacketSizeOk(payload)) return
-                gameplayScope.launch { onPayload(payload) }
+                onPayload(payload)
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
             override fun onChildRemoved(snapshot: DataSnapshot) {}
@@ -2101,9 +2257,8 @@ class OnlineRoomManager(
         val hListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val json = snapshot.getValue(String::class.java) ?: return
-                gameplayScope.launch {
-                    onPrivateHandReceived(json)
-                }
+                if (json.length > OnlineProtocol.MAX_PACKET_BYTES) return
+                dispatchGameplay(GameplayEvent.PrivateHand(json))
             }
             override fun onCancelled(error: DatabaseError) {}
         }
@@ -2119,10 +2274,9 @@ class OnlineRoomManager(
             override fun onDataChange(snapshot: DataSnapshot) {
                 val stateJson = snapshot.getValue(String::class.java) ?: return
                 if (stateJson.isBlank() || stateJson == lastDispatchedStateJson) return
+                if (stateJson.length > 32_768) return
                 lastDispatchedStateJson = stateJson
-                gameplayScope.launch {
-                    onStateReceived(stateJson)
-                }
+                dispatchGameplay(GameplayEvent.State(stateJson))
             }
             override fun onCancelled(error: DatabaseError) = onError(error.message)
         }
@@ -2140,11 +2294,11 @@ class OnlineRoomManager(
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
                 val key = snapshot.key ?: return
                 if (!seenMoveKeys.add(key)) return
+                trimSeen(seenMoveKeys, cap = 4_096)
                 val moveJson = snapshot.getValue(String::class.java) ?: return
+                if (moveJson.length > OnlineProtocol.MAX_PACKET_BYTES) return
                 val seq = key.toLongOrNull() ?: 0L
-                gameplayScope.launch {
-                    onMoveAdded(seq, moveJson)
-                }
+                dispatchGameplay(GameplayEvent.Move(seq, moveJson))
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
             override fun onChildRemoved(snapshot: DataSnapshot) {
@@ -2165,9 +2319,8 @@ class OnlineRoomManager(
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
                 val json = snapshot.getValue(String::class.java) ?: return
                 snapshot.ref.removeValue()
-                gameplayScope.launch {
-                    onActionRejected(json)
-                }
+                if (json.length > 2_048) return
+                dispatchGameplay(GameplayEvent.Rejection(json))
             }
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {}
             override fun onChildRemoved(snapshot: DataSnapshot) {}
@@ -2183,6 +2336,7 @@ class OnlineRoomManager(
         isHost: Boolean,
         localSeat: SeatId,
         playerId: String,
+        bufferGameplayUntilReady: Boolean = false,
     ) {
         disconnect()
         dismissedNotified.set(false)
@@ -2190,6 +2344,7 @@ class OnlineRoomManager(
         currentIsHost = isHost
         currentPlayerId = playerId
         currentLocalSeat = localSeat
+        if (bufferGameplayUntilReady) beginGameplayBuffering()
 
         val offsetListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
@@ -2466,9 +2621,16 @@ class OnlineRoomManager(
                     val chatText = child.child("text").getValue(String::class.java)
                     if (chatText.isNullOrBlank()) continue
                     if (chatTs < listenStartedServerMs - 2_000L) continue
-                    if (!seenQuickChatIds.add(chatId)) continue
                     val chatSeat = OnlineProtocol.seatForUid(cachedPlayerIdsBySeat, senderUid)
                         ?: continue
+                    // M9 receiver gate: a modified client ignoring the
+                    // sender-side 1s gate cannot spam reactions here.
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val lastDispatch = lastQuickChatDispatchMsByUid[senderUid] ?: 0L
+                    if (!OnlineProtocol.rateGateOk(lastDispatch, nowElapsed, 800L)) continue
+                    if (!seenQuickChatIds.add(chatId)) continue
+                    trimSeen(seenQuickChatIds)
+                    lastQuickChatDispatchMsByUid[senderUid] = nowElapsed
                     val cleanText = chatText.trim().take(OnlineProtocol.MAX_QUICK_CHAT_CHARS)
                     bgScope.launch {
                         onQuickChatReceived(chatId, chatSeat, cleanText)
@@ -2496,12 +2658,18 @@ class OnlineRoomManager(
                         val pushKey = alertSnap.key ?: return
                         val dedupeKey = "$senderUid/$pushKey"
                         if (!seenAlertKeys.add(dedupeKey)) return
+                        trimSeen(seenAlertKeys)
                         val type = alertSnap.child("type").getValue(String::class.java) ?: return
                         if (type != "SCREENSHOT_ALERT") return
                         val ts = alertSnap.child("timestamp").getValue(Long::class.java)
                             ?: alertSnap.child("timestamp").getValue(Double::class.java)?.toLong()
                             ?: currentServerTimeMs()
                         if (ts < listenStartedServerMs - 6_000L) return
+                        // M9 receiver gate (sender gate is 5s).
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        val lastDispatch = lastAlertDispatchMsByUid[senderUid] ?: 0L
+                        if (!OnlineProtocol.rateGateOk(lastDispatch, nowElapsed, 4_000L)) return
+                        lastAlertDispatchMsByUid[senderUid] = nowElapsed
                         val seat = OnlineProtocol.seatForUid(cachedPlayerIdsBySeat, senderUid)
                         val username = seat?.let { cachedPlayers[it] }
                             ?.takeIf { it.isNotBlank() } ?: "A player"
@@ -2609,6 +2777,13 @@ class OnlineRoomManager(
         seenAlertKeys.clear()
         seenMoveKeys.clear()
         seenQuickChatIds.clear()
+        synchronized(gameplayBuffer) {
+            gameplayBuffering = false
+            gameplayBuffer.clear()
+        }
+        synchronized(guestPacketBuckets) { guestPacketBuckets.clear() }
+        lastQuickChatDispatchMsByUid.clear()
+        lastAlertDispatchMsByUid.clear()
         lastDispatchedStateJson = null
         activeRoomCode = ""
         currentPlayerId = ""
