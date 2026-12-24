@@ -3,7 +3,10 @@ package com.barshon.dak.admin
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +21,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -33,6 +38,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
@@ -182,12 +195,103 @@ class AdminMainActivity : ComponentActivity() {
             FirebaseApp.getApps(this).isNotEmpty()
         }.getOrDefault(false)
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    if (firebaseReady) AdminRoot() else FirebaseSetupScreen()
+            // Modern casino restyle (v41): same deep-emerald felt, gold
+            // foil and serif headings as the Dak app home.
+            MaterialTheme(
+                colorScheme = AdminCasinoColors,
+                typography = AdminCasinoTypography,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.radialGradient(
+                                listOf(
+                                    Color(0xFF0E5139),
+                                    Color(0xFF093A29),
+                                    Color(0xFF05261A),
+                                    Color(0xFF02120B),
+                                )
+                            )
+                        ),
+                ) {
+                    // Thin gold-foil frame inset, matching Dak Home.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(10.dp)
+                            .border(
+                                1.dp,
+                                Color(0xFFE8C974).copy(alpha = 0.40f),
+                                RoundedCornerShape(24.dp),
+                            ),
+                    )
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = Color.Transparent,
+                        contentColor = Color(0xFFF3EAD2),
+                    ) {
+                        if (firebaseReady) AdminRoot() else FirebaseSetupScreen()
+                    }
                 }
             }
         }
+    }
+}
+
+// Modern casino tokens (v41) — mirrors DakColors in the main app.
+private val AdminCasinoColors = darkColorScheme(
+    primary = Color(0xFFE8C974),
+    onPrimary = Color(0xFF2A1D05),
+    secondary = Color(0xFFD4AF37),
+    onSecondary = Color(0xFF2A1D05),
+    background = Color(0xFF02120B),
+    onBackground = Color(0xFFF3EAD2),
+    surface = Color(0xFF05261A),
+    onSurface = Color(0xFFF3EAD2),
+    surfaceVariant = Color(0xFF093A29),
+    onSurfaceVariant = Color(0xFFD6C48C),
+    outline = Color(0xFFE8C974).copy(alpha = 0.45f),
+    error = Color(0xFFF87171),
+)
+
+private val AdminCasinoTypography = Typography(
+    headlineMedium = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Black,
+        fontSize = 28.sp,
+        letterSpacing = 4.sp,
+    ),
+    headlineSmall = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 22.sp,
+        letterSpacing = 2.sp,
+    ),
+    titleMedium = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 16.sp,
+        letterSpacing = 0.5.sp,
+    ),
+)
+
+/** Serif gold-foil wordmark header, same voice as Dak Home. */
+@Composable
+private fun AdminCasinoHeader(subtitle: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = "DAK ADMIN",
+            style = MaterialTheme.typography.headlineMedium,
+            color = Color(0xFFE8C974),
+        )
+        Text(
+            text = subtitle,
+            color = Color(0xFFD6C48C),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 3.sp,
+        )
     }
 }
 
@@ -197,7 +301,7 @@ private fun FirebaseSetupScreen() {
         modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Dak Admin — setup বাকি", style = MaterialTheme.typography.headlineSmall)
+        AdminCasinoHeader("SETUP বাকি")
         Text(
             "Firebase config এই build-এ নেই। Firebase console-এ project dak-be904-তে " +
                 "Android app হিসেবে com.barshon.dak.admin যোগ করে নতুন google-services.json " +
@@ -237,8 +341,7 @@ private fun LoginScreen(auth: FirebaseAuth) {
         modifier = Modifier.fillMaxSize().padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Dak Admin", style = MaterialTheme.typography.headlineMedium)
-        Text("Admin login / অ্যাডমিন লগইন")
+        AdminCasinoHeader("ADMIN LOGIN / অ্যাডমিন লগইন")
         OutlinedTextField(
             value = email,
             onValueChange = { email = it },
@@ -386,7 +489,7 @@ private fun AdminHome(auth: FirebaseAuth) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Dak Admin", style = MaterialTheme.typography.headlineSmall)
+            AdminCasinoHeader("CONTROL ROOM")
             OutlinedButton(onClick = { auth.signOut() }) { Text("Sign out") }
         }
 

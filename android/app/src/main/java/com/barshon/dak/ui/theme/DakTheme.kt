@@ -21,22 +21,30 @@ import androidx.compose.ui.unit.sp
 import com.barshon.dak.engine.TableTheme
 
 object DakColors {
-    // Hand-picked warm palette (deliberately off the stock Tailwind grid):
-    // deeper club green with an olive undertone, brass instead of lemon gold,
-    // oxblood-tinged mahogany, warm paper ivory, classic playing-card red.
-    val BgDeepWood = Color(0xFF04140C)
-    val FeltCenter = Color(0xFF1C6E48)
-    val FeltMid = Color(0xFF12573B)
-    val FeltEdge = Color(0xFF0B3A26)
+    // Modern casino palette (v41, from the approved home mockup v2):
+    // deep emerald felt, gold-foil accents, warm cream text, glass panels.
+    val BgDeepWood = Color(0xFF02120B)
+    val FeltCenter = Color(0xFF0E5139)
+    val FeltMid = Color(0xFF093A29)
+    val FeltEdge = Color(0xFF05261A)
+    // Gold foil ramp + cream ink + glass, shared by Home/Admin-style panels.
+    val GoldFoilLight = Color(0xFFFFF7D6)
+    val GoldFoil = Color(0xFFE8C974)
+    val GoldFoilMid = Color(0xFFD4AF37)
+    val GoldFoilDeep = Color(0xFF8A6414)
+    val CreamText = Color(0xFFF3EAD2)
+    val CreamMuted = Color(0xFFD6C48C)
+    val GlassFill = Color.White.copy(alpha = 0.10f)
+    val GlassBorder = Color(0xFFE8C974).copy(alpha = 0.45f)
     val MahoganyOuter = Color(0xFF542A15)
     val MahoganyMid = Color(0xFF7A4020)
     val MahoganyDark = Color(0xFF2C1508)
-    val GoldBright = Color(0xFFEFB93C)
-    val GoldSoft = Color(0xFFF5DC7E)
-    val GoldWarm = Color(0xFFC9A227)
+    val GoldBright = Color(0xFFE8C974)
+    val GoldSoft = Color(0xFFF3D98B)
+    val GoldWarm = Color(0xFFD4AF37)
     val GoldDeep = Color(0xFF9A6B1F)
-    val PanelDark = Color(0xFF071710)
-    val PanelDarkAlpha = Color(0xD9071710)
+    val PanelDark = Color(0xFF05261A)
+    val PanelDarkAlpha = Color(0xD905261A)
     val ScoreBlueHeader = Color(0xFF2A4E9E)
     val ScoreBlueSurface = Color(0xFF122A5E)
     val ScoreBlueDeep = Color(0xFF0B1C46)
@@ -63,7 +71,7 @@ object DakColors {
  * the warmed hand-picked values; the five premium themes keep their spec colours.
  */
 fun tableThemeFeltColors(theme: TableTheme): List<Color> = when (theme) {
-    TableTheme.LIQUID_GLASS -> listOf(Color(0xFF17603F), Color(0xFF12573B), Color(0xFF0B3A26), Color(0xFF06231A))
+    TableTheme.LIQUID_GLASS -> listOf(Color(0xFF0E5139), Color(0xFF093A29), Color(0xFF05261A), Color(0xFF02120B))
     TableTheme.CASINO_ROYALE -> listOf(Color(0xFF5C1220), Color(0xFF430B16), Color(0xFF2A060D), Color(0xFF1A0409))
     TableTheme.MINIMAL_LIGHT -> listOf(Color(0xFFEDF3E6), Color(0xFFE4EED8), Color(0xFFDFEAD2), Color(0xFFD2E0BE))
     TableTheme.NEON_NIGHT -> listOf(Color(0xFF101C52), Color(0xFF0B1440), Color(0xFF070D2E), Color(0xFF04071F))
@@ -138,11 +146,12 @@ fun tableThemePanelColors(theme: TableTheme): ThemePanelColors = when (theme) {
     // Liquid Glass fill white@12% over #17603F ~= #337356: pale-gold accent
     // #FFE9A8 is 4.69:1 and white@88% muted is 4.78:1 (was ~2.9:1 / ~3.5:1).
     TableTheme.LIQUID_GLASS -> ThemePanelColors(
-        fill = Color.White.copy(alpha = 0.12f),
-        border = Color.White.copy(alpha = 0.42f),
-        ink = Color.White,
-        muted = Color.White.copy(alpha = 0.88f),
-        accent = Color(0xFFFFE9A8),
+        // Modern casino glass: translucent fill, gold-foil hairline, cream ink.
+        fill = Color.White.copy(alpha = 0.10f),
+        border = Color(0xFFE8C974).copy(alpha = 0.45f),
+        ink = Color(0xFFF3EAD2),
+        muted = Color(0xFFD6C48C),
+        accent = Color(0xFFE8C974),
         positive = Color(0xFFBBF7D0),
     )
     TableTheme.CASINO_ROYALE -> ThemePanelColors(
@@ -194,15 +203,24 @@ val DakTabularStyle = TextStyle(
     fontFeatureSettings = "tnum",
 )
 
+/** Serif display face for the DAK wordmark and headings (modern casino). */
+val DakSerifFont: FontFamily = FontFamily.Serif
+
 val DakTypography = Typography(
     displayLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold,
+        fontFamily = DakSerifFont,
+        fontWeight = FontWeight.Black,
         fontSize = 44.sp,
-        letterSpacing = 3.sp,
+        letterSpacing = 6.sp,
+    ),
+    headlineMedium = TextStyle(
+        fontFamily = DakSerifFont,
+        fontWeight = FontWeight.Bold,
+        fontSize = 24.sp,
+        letterSpacing = 1.sp,
     ),
     titleLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = DakSerifFont,
         fontWeight = FontWeight.Bold,
         fontSize = 18.sp,
         letterSpacing = 0.5.sp,
@@ -265,9 +283,9 @@ private val DakDarkColorScheme = darkColorScheme(
     secondary = DakColors.FeltCenter,
     onSecondary = Color.White,
     background = DakColors.BgDeepWood,
-    onBackground = Color(0xFFF5F2E9),
+    onBackground = DakColors.CreamText,
     surface = DakColors.PanelDark,
-    onSurface = Color(0xFFF5F2E9),
+    onSurface = DakColors.CreamText,
 )
 
 @Composable
