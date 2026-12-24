@@ -516,12 +516,28 @@ fun ProfileModal(
     var avatarDraft by remember(currentAvatarIndex) { mutableIntStateOf(currentAvatarIndex) }
     var rejectedInvalidChars by remember { mutableStateOf(false) }
 
+    // Own avatar: cached instantly, otherwise decoded off-main (the
+    // higher-res disk copy below then replaces the thumb if present).
     var customBitmapDraft by remember(localAvatarBase64) {
-        mutableStateOf(AvatarStorage.decodeAvatarBase64(localAvatarBase64))
+        mutableStateOf(AvatarStorage.peekCachedAvatarBase64(localAvatarBase64))
     }
     var newPickedBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var pendingRemoveCustom by remember { mutableStateOf(false) }
     var isProcessingPhoto by remember { mutableStateOf(false) }
+
+    LaunchedEffect(localAvatarBase64) {
+        if (customBitmapDraft == null && !localAvatarBase64.isNullOrBlank()) {
+            val decoded = withContext(Dispatchers.Default) {
+                AvatarStorage.decodeAvatarBase64(localAvatarBase64)
+            }
+            // Do not overwrite a picked/disk bitmap or resurrect a removed photo.
+            if (decoded != null && customBitmapDraft == null &&
+                newPickedBitmap == null && !pendingRemoveCustom
+            ) {
+                customBitmapDraft = decoded
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         val diskBmp = withContext(Dispatchers.IO) { AvatarStorage.loadLocalCustomAvatarBitmap(context) }

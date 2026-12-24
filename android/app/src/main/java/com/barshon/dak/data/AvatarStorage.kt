@@ -7,12 +7,51 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
+import android.util.Log
 import android.util.LruCache
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.max
 import kotlin.math.min
+
+/**
+ * Pure (JVM-testable) limits for untrusted avatar payloads. A remote
+ * avatar is a 72x72 JPEG thumb (< 7.5 KB, ~10k Base64 chars); anything
+ * far beyond that is hostile/corrupt and must be rejected BEFORE decode
+ * so a crafted payload cannot OOM the table (decompression bomb).
+ */
+object AvatarLimits {
+    const val MAX_BASE64_CHARS = 16_384
+    const val MAX_DECODED_BYTES = 12_288
+    const val MAX_DIMENSION_PX = 512
+    const val DISPLAY_MAX_EDGE_PX = 128
+    const val LOCAL_MAX_EDGE_PX = 256
+    const val CACHE_MAX_BYTES = 512 * 1024
+
+    fun isBase64LengthAllowed(length: Int): Boolean = length in 1..MAX_BASE64_CHARS
+
+    fun isDecodedByteCountAllowed(byteCount: Int): Boolean =
+        byteCount in 1..MAX_DECODED_BYTES
+
+    fun areDimensionsAllowed(width: Int, height: Int): Boolean =
+        width in 1..MAX_DIMENSION_PX && height in 1..MAX_DIMENSION_PX
+
+    /**
+     * Smallest power-of-two BitmapFactory sample size that brings the
+     * longest edge to at most [maxEdgePx] (ceil division, so the decoded
+     * bitmap never exceeds the cap). Invalid input samples by 1.
+     */
+    fun sampleSizeForMaxEdge(width: Int, height: Int, maxEdgePx: Int): Int {
+        val longest = maxOf(width, height)
+        if (longest <= 0 || maxEdgePx <= 0) return 1
+        var sample = 1
+        while ((longest + sample - 1) / sample > maxEdgePx) {
+            sample *= 2
+        }
+        return sample
+    }
+}
 
 /**
  * Handles picking, center-cropping, resizing, persisting (`filesDir/custom_avatar.jpg`),
@@ -25,7 +64,11 @@ object AvatarStorage {
     private const val SYNC_THUMB_PX = 72
     private const val MAX_SYNC_BYTES = 7_500
 
-    private val decodedCache = object : LruCache<String, Bitmap>(24) {}
+    /** Byte-sized cache (512 KB): entry count alone let 24 large bitmaps pin tens of MB. */
+    private val decodedCache = object : LruCache<String, Bitmap>(AvatarLimits.CACHE_MAX_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            value.allocationByteCount.coerceAtLeast(1)
+    }
 
     fun customAvatarFile(context: Context): File = File(context.filesDir, CUSTOM_AVATAR_FILE)
 
@@ -34,7 +77,22 @@ object AvatarStorage {
     fun loadLocalCustomAvatarBitmap(context: Context): Bitmap? {
         val file = customAvatarFile(context)
         if (!file.exists() || file.length() <= 0L) return null
-        return runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+        // Bounds first + sample to <=256px: a replaced/corrupt local file
+        // must not decode at full (possibly huge) resolution on the UI path.
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = AvatarLimits.sampleSizeForMaxEdge(
+                    bounds.outWidth,
+                    bounds.outHeight,
+                    AvatarLimits.LOCAL_MAX_EDGE_PX,
+                )
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }.getOrNull()
     }
 
     fun loadLocalAvatarBase64(context: Context): String? {
@@ -42,14 +100,45 @@ object AvatarStorage {
         return encodeAvatarBase64(bmp)
     }
 
-    fun decodeAvatarBase64(base64: String?): Bitmap? {
-        val clean = base64?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        decodedCache.get(clean)?.let { cached ->
-            if (!cached.isRecycled) return cached
+    /**
+     * Cache-only lookup (no decode): lets Compose show a known avatar
+     * instantly and decode misses off the main thread instead.
+     */
+    fun peekCachedAvatarBase64(base64: String?): Bitmap? {
+        val clean = base64?.trim()?.takeIf { AvatarLimits.isBase64LengthAllowed(it.length) }
+            ?: return null
+        val cached = decodedCache.get(clean) ?: return null
+        if (cached.isRecycled) {
+            decodedCache.remove(clean)
+            return null
         }
+        return cached
+    }
+
+    fun decodeAvatarBase64(base64: String?): Bitmap? {
+        val clean = base64?.trim()?.takeIf { AvatarLimits.isBase64LengthAllowed(it.length) }
+            ?: return null
+        peekCachedAvatarBase64(clean)?.let { return it }
         return runCatching {
             val bytes = Base64.decode(clean, Base64.DEFAULT)
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            if (!AvatarLimits.isDecodedByteCountAllowed(bytes.size)) return@runCatching null
+            // Bounds before pixels: reject >512x512 outright, then sample
+            // the accepted image down to <=128px for display.
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (!AvatarLimits.areDimensionsAllowed(bounds.outWidth, bounds.outHeight)) {
+                return@runCatching null
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = AvatarLimits.sampleSizeForMaxEdge(
+                    bounds.outWidth,
+                    bounds.outHeight,
+                    AvatarLimits.DISPLAY_MAX_EDGE_PX,
+                )
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                ?: return@runCatching null
             decodedCache.put(clean, bmp)
             bmp
         }.getOrNull()
@@ -90,9 +179,18 @@ object AvatarStorage {
                 square.compress(Bitmap.CompressFormat.JPEG, 90, out)
                 out.flush()
             }
-            if (destFile.exists()) destFile.delete()
-            tmpFile.renameTo(destFile)
-        }
+            // Do not delete the old avatar first: if the rename fails the
+            // previous photo must survive. renameTo can fail across some
+            // OEM filesystems; fall back to a copy, and log either failure
+            // instead of silently keeping a stale/missing avatar.
+            if (!tmpFile.renameTo(destFile)) {
+                Log.w("AvatarStorage", "avatar rename failed, falling back to copy")
+                tmpFile.inputStream().use { input ->
+                    FileOutputStream(destFile).use { out -> input.copyTo(out) }
+                }
+                tmpFile.delete()
+            }
+        }.onFailure { Log.w("AvatarStorage", "avatar save failed: ${it.message}") }
         return encodeAvatarBase64(square)
     }
 

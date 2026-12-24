@@ -97,17 +97,24 @@ class DakMessagingService : FirebaseMessagingService() {
 
         fun handleNotificationTapIntentIfPresent(context: Context, intent: Intent?): Boolean {
             val extras = intent?.extras ?: return false
+            // MainActivity is exported, so ANY app can send it an intent
+            // with forged extras. The old "dak_open_play_store" boolean
+            // and "clickUrl" extra were therefore spoofable trust: both
+            // are removed. A genuine FCM notification-payload tap carries
+            // google.message_id / gcm.notification.body and now always
+            // opens Dak's own Play Store listing; a custom clickUrl is
+            // only honored on the server-sent data-payload path
+            // (onMessageReceived), never from activity extras.
             val isFcmNotificationTap =
                 extras.containsKey("google.message_id") ||
-                    extras.containsKey("gcm.notification.body") ||
-                    extras.getBoolean("dak_open_play_store", false)
+                    extras.containsKey("gcm.notification.body")
             if (!isFcmNotificationTap) return false
 
-            val customUrl = extras.getString("clickUrl")?.takeIf { BluetoothProtocol.isAllowedClickUrl(it) }
             intent.removeExtra("google.message_id")
             intent.removeExtra("gcm.notification.body")
             intent.removeExtra("dak_open_play_store")
-            openPlayStore(context, customUrl)
+            intent.removeExtra("clickUrl")
+            openPlayStore(context)
             return true
         }
 

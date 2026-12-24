@@ -66,6 +66,32 @@ class BluetoothProtocolTest {
     }
 
     @Test
+    fun fcmClickUrlBarshonMeOnlyOwnPagesAndNoUserInfo() {
+        assertTrue(BluetoothProtocol.isAllowedClickUrl("https://barshon.me"))
+        assertTrue(BluetoothProtocol.isAllowedClickUrl("https://barshon.me/index.html"))
+        assertTrue(BluetoothProtocol.isAllowedClickUrl("https://barshon.me/dak-privacy.html"))
+        assertTrue(BluetoothProtocol.isAllowedClickUrl("https://www.barshon.me/dak-privacy.html"))
+        // Any other path on barshon.me is not a Dak destination.
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://barshon.me/evil"))
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://barshon.me/dak-privacy.html.evil"))
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://barshon.me/dak-privacy.html/extra"))
+        // userInfo host-spoofing, in both directions.
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://barshon.me@evil.example/"))
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://user@barshon.me/"))
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://user:pass@play.google.com/store/apps/details?id=com.barshon.dak"))
+    }
+
+    @Test
+    fun fcmClickUrlPlayAndSitesPathBoundary() {
+        assertTrue(BluetoothProtocol.isAllowedClickUrl("https://sites.google.com/view/dak-2v2cardgame"))
+        // Prefix lookalikes must not pass the boundary check.
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://play.google.com/store/apps/details-evil?id=com.barshon.dak"))
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://play.google.com/store/apps/details/extra"))
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://sites.google.com/view/dak-2v2cardgame-evil"))
+        assertFalse(BluetoothProtocol.isAllowedClickUrl("https://sites.google.com/view/dak-2v2cardgameevil/home"))
+    }
+
+    @Test
     fun reclaimAcceptsPreviousTokenWhenRotationPacketWasLost() {
         val oldToken = BluetoothProtocol.generateReclaimToken()
         val newToken = BluetoothProtocol.generateReclaimToken()

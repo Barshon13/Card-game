@@ -9,6 +9,9 @@
     player_id/session would weaken seat reclaim on another device).
   - dak_online_session_prefs holds the online session + Bluetooth
     reclaim token; dak_prefs_backup mirrors player_id.
+  - dak_ad_state / dak_remote_ads hold ad counters and the cached remote
+    ads config; restoring them on another device could resurrect stale
+    ads-on / force-update state, so they never leave the device either.
   - custom_avatar.jpg is the player's photo.
 -->
 <data-extraction-rules>
@@ -19,6 +22,8 @@
         <exclude domain="file" path="dak_crash_report.txt" />
         <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
         <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
+        <exclude domain="sharedpref" path="dak_ad_state.xml" />
+        <exclude domain="sharedpref" path="dak_remote_ads.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore/dak_prefs.preferences_pb" />
@@ -27,5 +32,7 @@
         <exclude domain="file" path="dak_crash_report.txt" />
         <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
         <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
+        <exclude domain="sharedpref" path="dak_ad_state.xml" />
+        <exclude domain="sharedpref" path="dak_remote_ads.xml" />
     </device-transfer>
 </data-extraction-rules>

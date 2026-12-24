@@ -42,10 +42,13 @@ import kotlin.system.exitProcess
 /**
  * Built-in crash diagnostic screen.
  *
- * Installed as the default uncaught-exception handler from `MainActivity.onCreate`
- * (before anything else runs). Instead of the Android "DAK closed because this app
- * has a bug" system dialog, the user gets this screen with the exact exception
- * message + stack trace, a "Copy Error Log" button and a "Restart App" button.
+ * Installed as the default uncaught-exception handler (DakApplication
+ * first, MainActivity's call is a no-op). The user gets this screen with
+ * the exact exception message + stack trace, a "Copy Error Log" button
+ * and a "Restart App" button. After saving the trace and launching the
+ * screen, the crash is chained to the previous (system) handler so Play
+ * vitals / Android crash reporting still record it — swallowing it
+ * entirely hid real crashes from Play Console. No Crashlytics.
  *
  * Deliberately lightweight: no ads, no Firebase, no ViewModel, no app theme
  * resources — only plain Material3 + hardcoded colors — so it can always draw
@@ -76,7 +79,6 @@ class CrashReportActivity : ComponentActivity() {
                     previousHandler?.uncaughtException(thread, throwable)
                     return@setDefaultUncaughtExceptionHandler
                 }
-                var launched = false
                 try {
                     val trace = saveTrace(appContext, throwable)
                     val intent = Intent(appContext, CrashReportActivity::class.java).apply {
@@ -84,24 +86,30 @@ class CrashReportActivity : ComponentActivity() {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                     }
                     appContext.startActivity(intent)
-                    launched = true
                 } catch (_: Exception) {
-                    try {
-                        previousHandler?.uncaughtException(thread, throwable)
-                    } catch (_: Exception) {
-                    }
+                    // Screen could not launch: still chain below so the
+                    // crash is recorded and the process terminates.
                 }
-                if (launched) {
-                    // Kill the crashing process; the system restarts it to show the
-                    // crash report activity (standard custom-crash-activity pattern).
-                    Process.killProcess(Process.myPid())
-                    exitProcess(10)
+                // Chain to the previous (system) handler exactly once,
+                // after trace save + screen launch, so Play vitals record
+                // the crash. The system handler normally kills the
+                // process; the crash activity (already dispatched) then
+                // starts in a fresh process. If it returns (or is absent),
+                // kill ourselves as before.
+                try {
+                    previousHandler?.uncaughtException(thread, throwable)
+                } catch (_: Exception) {
                 }
+                Process.killProcess(Process.myPid())
+                exitProcess(10)
             }
         }
 
+        /** Hard cap so a pathological trace cannot blow the Intent/file. */
+        private const val MAX_TRACE_CHARS = 32_768
+
         private fun saveTrace(context: Context, throwable: Throwable): String {
-            val trace = buildString {
+            val fullTrace = buildString {
                 appendLine("DAK crash report")
                 appendLine(
                     "Time: " + java.text.SimpleDateFormat(
@@ -115,12 +123,25 @@ class CrashReportActivity : ComponentActivity() {
                 appendLine()
                 appendLine(throwable.toString())
                 throwable.stackTrace.forEach { appendLine("    at $it") }
+                // Cause-cycle safe: a throwable whose cause chain loops
+                // (possible via initCause tricks) must not hang the
+                // crash handler itself.
+                val seen = java.util.Collections.newSetFromMap(
+                    java.util.IdentityHashMap<Throwable, Boolean>(),
+                )
+                seen.add(throwable)
                 var cause = throwable.cause
-                while (cause != null) {
+                while (cause != null && seen.add(cause)) {
                     appendLine("Caused by: $cause")
                     cause.stackTrace.forEach { appendLine("    at $it") }
                     cause = cause.cause
                 }
+            }
+            val truncationMarker = "\n... [trace truncated]"
+            val trace = if (fullTrace.length > MAX_TRACE_CHARS) {
+                fullTrace.take(MAX_TRACE_CHARS - truncationMarker.length) + truncationMarker
+            } else {
+                fullTrace
             }
             runCatching {
                 File(context.cacheDir, CRASH_FILE_NAME).writeText(trace)

@@ -68,7 +68,9 @@ import com.barshon.dak.ui.theme.ThemePanelColors
 import com.barshon.dak.ui.theme.tableThemePanelColors
 import com.barshon.dak.ui.theme.DakTabularStyle
 import com.barshon.dak.ui.theme.LocalDakStrings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -184,10 +186,27 @@ fun AvatarPortrait(
     pingMs: Int? = null,
     modifier: Modifier = Modifier,
 ) {
-    val resolvedBitmap = remember(customBitmap, avatarBase64) {
-        (customBitmap ?: AvatarStorage.decodeAvatarBase64(avatarBase64))
-            ?.takeIf { !it.isRecycled }
-            ?.asImageBitmap()
+    // Cached avatar shows instantly; a cache miss decodes on
+    // Dispatchers.Default, never on the composition/main thread (a remote
+    // avatar arriving mid-match must not jank the table). Until decode
+    // lands the drawn placeholder below shows.
+    var decodedBitmap by remember(customBitmap, avatarBase64) {
+        mutableStateOf(
+            (customBitmap ?: AvatarStorage.peekCachedAvatarBase64(avatarBase64))
+                ?.takeIf { !it.isRecycled },
+        )
+    }
+    LaunchedEffect(customBitmap, avatarBase64) {
+        if (customBitmap != null || avatarBase64.isNullOrBlank()) {
+            decodedBitmap = customBitmap?.takeIf { !it.isRecycled }
+        } else if (decodedBitmap == null) {
+            decodedBitmap = withContext(Dispatchers.Default) {
+                AvatarStorage.decodeAvatarBase64(avatarBase64)
+            }?.takeIf { !it.isRecycled }
+        }
+    }
+    val resolvedBitmap = remember(decodedBitmap) {
+        decodedBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
     }
     val palette = remember(seat, avatarIndex) {
         if (seat == SeatId.SOUTH) {
