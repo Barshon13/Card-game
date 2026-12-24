@@ -165,11 +165,43 @@ object DeckEngine {
                 )
             }
         }
-        return bestDeal ?: FairFirstFiveDeal(
+        val fallback = bestDeal ?: return FairFirstFiveDeal(
             wave1Hands = emptyMap(),
             remaining32 = emptyList(),
             attemptsUsed = attempts,
             isValid = false,
+        )
+        return repairFirstFiveAceCap(fallback)
+    }
+
+    /**
+     * Deterministic guarantee for the first-five Ace cap: if the
+     * least-violating fallback deal still gives a seat 4 Aces in its
+     * opening 5 (the one case [repairAceCap] cannot fix later, because
+     * the excess Ace is already dealt), swap the excess Ace(s) with
+     * non-Ace cards from the undealt 32. The card set is unchanged, the
+     * offender keeps 3 Aces (still an honor hand), every other opening
+     * hand is untouched, and the swapped-in Ace in the undealt pool is
+     * then kept away from that seat by the Stage-2 guard/repair, so the
+     * full-hand cap of [MAX_ACES_PER_HAND] holds unconditionally.
+     */
+    fun repairFirstFiveAceCap(deal: FairFirstFiveDeal): FairFirstFiveDeal {
+        if (deal.wave1Hands.values.none { aceCount(it) > MAX_ACES_PER_HAND }) return deal
+        val hands = deal.wave1Hands.mapValues { it.value.toMutableList() }
+        val remaining = deal.remaining32.toMutableList()
+        for ((_, hand) in hands) {
+            while (aceCount(hand) > MAX_ACES_PER_HAND) {
+                val aceIdx = hand.indexOfFirst { it.rank == 14 }
+                val swapIdx = remaining.indexOfFirst { it.rank != 14 }
+                if (aceIdx < 0 || swapIdx < 0) return deal
+                val tmp = hand[aceIdx]
+                hand[aceIdx] = remaining[swapIdx]
+                remaining[swapIdx] = tmp
+            }
+        }
+        return deal.copy(
+            wave1Hands = hands.mapValues { it.value.toList() },
+            remaining32 = remaining.toList(),
         )
     }
 
@@ -444,9 +476,11 @@ object DeckEngine {
      * exactly as the guard deals them: wave 2 positions 0..15, wave 3
      * positions 16..31, four per seat in [dealOrder].
      *
-     * The only unrepairable case is an initial 5 already holding 4 Aces,
-     * which Stage 1 forbids and its weighted fallback avoids; then the
-     * candidate is returned unchanged rather than stalling play.
+     * An initial 5 already holding 4 Aces cannot be repaired here (the
+     * excess Ace is already dealt); Stage 1 now guarantees that never
+     * reaches this guard via [repairFirstFiveAceCap]. If a caller still
+     * passes such hands (e.g. a restored snapshot), the candidate is
+     * returned unchanged rather than stalling play.
      */
     private fun repairAceCap(
         candidate: List<Card>,

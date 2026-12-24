@@ -1,7 +1,5 @@
 package com.barshon.dak.engine
 
-import java.security.SecureRandom
-
 object DakRulesAndAi {
 
     const val OPPOSITE_TEAM_FIXED_TARGET = 5
@@ -29,54 +27,6 @@ object DakRulesAndAi {
         "😂 হাহা!",
         "🤝 দারুণ পার্টনার!",
     )
-
-    /**
-     * Brand-new 52-card deck shuffled using pure, unbiased multi-pass `SecureRandom`
-     * Fisher-Yates + Riffle Shuffle + Random Cut (via `DeckEngine`).
-     * Fair trump distribution is enforced symmetrically AFTER trump selection on the remaining 32 cards.
-     */
-    fun createShuffledDeck(
-        previousHands: Map<SeatId, Set<String>> = emptyMap(),
-        dealerSeat: SeatId = SeatId.SOUTH,
-    ): List<Card> {
-        // Check purely unbiased deck; avoid identical repeats only on rare consecutive hands without suit bias
-        var deck = DeckEngine.createUnbiasedShuffledDeck()
-        if (previousHands.isNotEmpty()) {
-            repeat(5) {
-                val hands = previewPacketDealtHands(deck, dealerSeat)
-                val highOverlap = hands.any { (seat, cards) ->
-                    val prev = previousHands[seat] ?: return@any false
-                    cards.count { it.id in prev } >= 9
-                }
-                if (!highOverlap) return deck
-                deck = DeckEngine.createUnbiasedShuffledDeck()
-            }
-        }
-        return deck
-    }
-
-    /**
-     * Extracts exact 13-card hands dealt in contiguous `5 + 4 + 4` whole packets starting from `(dealer + 1) % 4`:
-     * Packet 1 (5): [0..4], [5..9], [10..14], [15..19]
-     * Packet 2 (4): [20..23], [24..27], [28..31], [32..35]
-     * Packet 3 (4): [36..39], [40..43], [44..47], [48..51]
-     */
-    fun previewPacketDealtHands(deck: List<Card>, dealerSeat: SeatId): Map<SeatId, List<Card>> {
-        if (deck.size < 52) return emptyMap()
-        val dealOrder = getOrderStartingRightOf(dealerSeat)
-        val hands = Array(4) { ArrayList<Card>(13) }
-        var idx = 0
-        for (p in 0 until 4) {
-            repeat(5) { hands[p].add(deck[idx++]) }
-        }
-        for (p in 0 until 4) {
-            repeat(4) { hands[p].add(deck[idx++]) }
-        }
-        for (p in 0 until 4) {
-            repeat(4) { hands[p].add(deck[idx++]) }
-        }
-        return dealOrder.mapIndexed { i, seat -> seat to hands[i] }.toMap()
-    }
 
     /**
      * Sorts the human hand in alternating Red/Black suit order, high-to-low rank.
