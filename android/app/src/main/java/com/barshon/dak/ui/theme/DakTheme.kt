@@ -150,8 +150,9 @@ fun tableThemePanelColors(theme: TableTheme): ThemePanelColors = when (theme) {
         fill = Color.White.copy(alpha = 0.10f),
         border = Color(0xFFE8C974).copy(alpha = 0.45f),
         ink = Color(0xFFF3EAD2),
-        muted = Color(0xFFD6C48C),
-        accent = Color(0xFFE8C974),
+        // Pale gold, AA on glass-over-brightest-felt (muted 4.79:1, accent 5.16:1).
+        muted = Color(0xFFE5D29A),
+        accent = Color(0xFFF3D98B),
         positive = Color(0xFFBBF7D0),
     )
     TableTheme.CASINO_ROYALE -> ThemePanelColors(
