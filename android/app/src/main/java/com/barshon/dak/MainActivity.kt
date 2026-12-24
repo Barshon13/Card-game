@@ -57,6 +57,7 @@ import com.barshon.dak.engine.MatchMode
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.network.AdManager
+import com.barshon.dak.network.StatsReporter
 import com.barshon.dak.network.AdMobManager
 import com.barshon.dak.network.AppCheckProvider
 import com.barshon.dak.network.ConsentManager
@@ -495,6 +496,12 @@ fun DakGameRoot(
         }
         if (state.phase == GamePhase.MATCH_OVER && scoreboardOpen) {
             scoreboardOpen = false
+        }
+        if (state.phase == GamePhase.MATCH_OVER) {
+            // Anonymous completed-match counter for Dak Admin stats.
+            // This effect runs once per phase change, so a rematch
+            // (phase leaves and returns) counts as a new match.
+            StatsReporter.reportMatch(context)
         }
     }
 

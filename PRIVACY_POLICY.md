@@ -24,6 +24,8 @@ To provide offline gameplay, online 2v2 multiplayer rooms, and local Bluetooth p
 
 - **Device & Analytics Data:** We use **Firebase Analytics** to understand app stability, active user counts, and gameplay events (such as match starts and completions). This may collect anonymized device identifiers, OS version, app activity, crash diagnostics, and general country-level location.
 
+- **Anonymous Usage Counts, Crash Reports & Feedback:** The App keeps anonymous daily counters (first opens, daily opens, completed matches) with no user or device identifier attached. If the App crashes, a report containing the time, app version, device model, Android version and the technical error details is sent to the developer to fix the bug. If you send feedback from Settings, only the category, your message, and the optional contact you choose to include are sent.
+
 - **App Verification Data:** We use **Firebase App Check** with the **Google Play Integrity API** to verify that requests to our online services come from the genuine DAK app installed from Google Play. This processes app and device integrity signals only to prevent abuse, bots, and unauthorized access to online rooms.
 
 - **Advertising Data:** We use **Google AdMob** to display non-intrusive ads on the Home Screen, after matches, and optional rewarded ads you choose to watch. Google AdMob may collect and share your device's Advertising ID and IP address to serve relevant or non-personalized ads and to measure ad performance. Where required, we ask for your consent before personalized advertising. You can reset or delete your Advertising ID anytime in your device settings.

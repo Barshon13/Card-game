@@ -133,6 +133,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.barshon.dak.data.AvatarStorage
+import com.barshon.dak.network.StatsReporter
 import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.AudioTheme
 import com.barshon.dak.engine.BackgroundSong
@@ -1115,6 +1116,140 @@ private fun PrivacyAdSettingsRow(onClick: () -> Unit) {
     }
 }
 
+/**
+ * User report / feedback entry (Settings). Category + message, with an
+ * optional contact left blank by default — nothing identifying is
+ * attached automatically. Sends go to RTDB /feedback via
+ * [StatsReporter.submitFeedback] (locally rate-limited, size-capped);
+ * Barshon reads them in Dak Admin.
+ */
+@Composable
+private fun FeedbackSection(language: AppLanguage) {
+    val context = LocalContext.current
+    val bn = language == AppLanguage.BENGALI
+    var category by remember { mutableStateOf("bug") }
+    var message by remember { mutableStateOf("") }
+    var contact by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    val categories = listOf(
+        "bug" to if (bn) "সমস্যা" else "Bug",
+        "suggestion" to if (bn) "পরামর্শ" else "Suggestion",
+        "other" to if (bn) "অন্যান্য" else "Other",
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = if (bn) "মতামত / সমস্যা জানাও" else "Send feedback / report a problem",
+            color = Color(0xFFA8CCB9),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            categories.forEach { (value, label) ->
+                val active = category == value
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) DakColors.GoldBright else Color(0xFF051B11))
+                        .border(
+                            width = if (active) 1.2.dp else 1.dp,
+                            color = if (active) DakColors.GoldSoft else Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                        )
+                        .clickable { category = value },
+                ) {
+                    Text(
+                        text = label,
+                        color = if (active) Color(0xFF261403) else Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        OutlinedTextField(
+            value = message,
+            onValueChange = { message = it.take(StatsReporter.MAX_FEEDBACK_CHARS) },
+            label = {
+                Text(
+                    if (bn) "তোমার কথা লেখো" else "Your message",
+                    fontSize = 10.sp,
+                )
+            },
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = DakColors.GoldBright,
+                unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+            ),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
+        )
+        OutlinedTextField(
+            value = contact,
+            onValueChange = { contact = it.take(StatsReporter.MAX_CONTACT_CHARS) },
+            singleLine = true,
+            label = {
+                Text(
+                    if (bn) "যোগাযোগ (ঐচ্ছিক)" else "Contact (optional)",
+                    fontSize = 10.sp,
+                )
+            },
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = DakColors.GoldBright,
+                unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(
+            enabled = !sending && message.trim().length >= 3,
+            onClick = {
+                sending = true
+                status = null
+                StatsReporter.submitFeedback(context, category, message, contact) { result ->
+                    sending = false
+                    status = when (result) {
+                        StatsReporter.FeedbackResult.Sent -> {
+                            message = ""
+                            contact = ""
+                            if (bn) "পাঠানো হয়েছে, ধন্যবাদ! ✓" else "Sent — thank you! ✓"
+                        }
+                        StatsReporter.FeedbackResult.RateLimited ->
+                            if (bn) "একটু পরে আবার চেষ্টা করো (দিনে সর্বোচ্চ ৩টা)।"
+                            else "Please try again later (max 3 per day)."
+                        StatsReporter.FeedbackResult.Failed ->
+                            if (bn) "পাঠানো যায়নি — internet দেখে আবার চেষ্টা করো।"
+                            else "Could not send — check your connection and retry."
+                    }
+                }
+            },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color(0xFF1B4D33),
+                contentColor = Color.White,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = when {
+                    sending -> if (bn) "পাঠাচ্ছি…" else "Sending…"
+                    bn -> "পাঠাও"
+                    else -> "Send feedback"
+                },
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        status?.let {
+            Text(text = it, color = DakColors.GoldSoft, fontSize = 11.sp)
+        }
+    }
+}
+
 @Composable
 fun SettingsModal(
     soundEnabled: Boolean,
@@ -1692,6 +1827,8 @@ fun SettingsModal(
             }
 
             PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
+
+            FeedbackSection(language = appLanguage)
 
             // Contextual notification opt-in (audit P1-28): asked only when
             // the player taps here in Settings, never automatically on Home.

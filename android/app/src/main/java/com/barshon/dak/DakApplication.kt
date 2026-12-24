@@ -3,6 +3,7 @@ package com.barshon.dak
 import android.app.Application
 import android.util.Log
 import com.barshon.dak.network.AppCheckProvider
+import com.barshon.dak.network.StatsReporter
 import com.google.firebase.appcheck.FirebaseAppCheck
 
 /**
@@ -21,5 +22,8 @@ class DakApplication : Application() {
             FirebaseAppCheck.getInstance()
                 .installAppCheckProviderFactory(AppCheckProvider.factory())
         }.onFailure { Log.w("DakApp", "App Check install failed: ${it.message}") }
+        // Anonymous daily counters + queued crash upload (Admin stats).
+        runCatching { StatsReporter.reportOpen(this) }
+            .onFailure { Log.w("DakApp", "stats report failed: ${it.message}") }
     }
 }
