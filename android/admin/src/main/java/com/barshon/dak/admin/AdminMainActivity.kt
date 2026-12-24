@@ -65,22 +65,22 @@ const val ADMIN_UID = "REPLACE_WITH_ADMIN_UID"
 private const val DATABASE_URL =
     "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
 
-/** Full /adminConfig shape. Ads OFF by default (Barshon, 2026-12-20). */
+/** Full /adminConfig shape. Real ads ON by default; minRequired = latest = 39 (Barshon, 2026-12-24). */
 data class AdminConfig(
-    val enabled: Boolean = false,
-    val admobEnabled: Boolean = false,
-    val bannerEnabled: Boolean = false,
-    val showBannerOnHome: Boolean = false,
-    val showInterstitialAfterMatch: Boolean = false,
+    val enabled: Boolean = true,
+    val admobEnabled: Boolean = true,
+    val bannerEnabled: Boolean = true,
+    val showBannerOnHome: Boolean = true,
+    val showInterstitialAfterMatch: Boolean = true,
     val interstitialCooldownSec: Int = 180,
-    val rewardedThemeEnabled: Boolean = false,
+    val rewardedThemeEnabled: Boolean = true,
     val rewardedCooldownSec: Int = 900,
     val rewardedDailyCap: Int = 8,
     val bannerAdUnitId: String = "ca-app-pub-5199665754619722/6076513556",
     val interstitialAdUnitId: String = "ca-app-pub-5199665754619722/3287853631",
     val rewardedAdUnitId: String = "ca-app-pub-5199665754619722/1280637398",
-    val minRequiredVersionCode: Int = 31,
-    val latestVersionCode: Int = 38,
+    val minRequiredVersionCode: Int = 39,
+    val latestVersionCode: Int = 39,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
