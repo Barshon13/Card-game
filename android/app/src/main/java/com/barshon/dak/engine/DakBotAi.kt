@@ -94,6 +94,7 @@ class RoundCardMemory {
             voidSeatsBySuit = voidSeatsBySuit.mapValues { (_, seats) -> seats.toSet() },
             seatSuitPlayCounts = seatSuitPlayCounts.mapValues { (_, m) -> m.toMap() },
             seatLedSuits = seatLedSuits.mapValues { (_, s) -> s.toSet() },
+            orderedPlays = orderedPlays.toList(),
         )
     }
 }
@@ -104,6 +105,12 @@ data class CardMemorySnapshot(
     val voidSeatsBySuit: Map<Suit, Set<SeatId>> = Suit.entries.associateWith { emptySet() },
     val seatSuitPlayCounts: Map<SeatId, Map<Suit, Int>> = emptyMap(),
     val seatLedSuits: Map<SeatId, Set<Suit>> = emptyMap(),
+    /**
+     * Ordered PUBLIC plays (seat to card) in play order, tricks of 4.
+     * Partner signalling reads only this — cards everyone at the table
+     * has already seen. Never contains unplayed/hidden cards.
+     */
+    val orderedPlays: List<Pair<SeatId, Card>> = emptyList(),
 ) {
     fun totalPlayedCount(): Int = playedRanksBySuit.values.sumOf { it.size }
 
@@ -397,6 +404,45 @@ object DakBotAi {
                 .thenBy { it.suitCards.size }
                 .thenBy { it.suitCards.maxOfOrNull { c -> c.rank } ?: 0 }
         )
+    }
+
+    /**
+     * Partner signalling (v41) — a public-information convention between
+     * bot partners, exactly like a human pair agreeing signals:
+     * - an EARLY high lead (J/Q/K/A, tricks 1-5) signals a STRONG suit:
+     *   "I hold strength here, return this suit / trust me to win it";
+     * - an EARLY low lead (7 or under) signals WEAK / trump saved:
+     *   "nothing here, my strength (if any) is my trump — do not return
+     *   this suit expecting help".
+     * Mid leads (8-10) carry no signal. Only cards already played in
+     * public are ever read; no hidden hand is inspected.
+     */
+    enum class PartnerSignal { STRONG, WEAK }
+
+    /** Signal carried by one early lead card, or null for a mid lead. */
+    fun signalFromLead(card: Card): PartnerSignal? = when {
+        card.rank >= 11 -> PartnerSignal.STRONG
+        card.rank <= 7 -> PartnerSignal.WEAK
+        else -> null
+    }
+
+    /**
+     * Signals [partnerSeat] has sent with early leads so far, by suit.
+     * The first early lead in a suit is the signal; later leads in the
+     * same suit do not overwrite it. Leads are every 4th public play.
+     */
+    fun partnerSignals(
+        memory: CardMemorySnapshot,
+        partnerSeat: SeatId,
+    ): Map<Suit, PartnerSignal> {
+        val signals = LinkedHashMap<Suit, PartnerSignal>()
+        memory.orderedPlays.forEachIndexed { index, (seat, card) ->
+            val trickNumber = index / 4 + 1
+            if (index % 4 != 0 || seat != partnerSeat || trickNumber > 5) return@forEachIndexed
+            val signal = signalFromLead(card) ?: return@forEachIndexed
+            if (card.suit !in signals) signals[card.suit] = signal
+        }
+        return signals
     }
 
     /**
@@ -724,6 +770,7 @@ object DakBotAi {
             bidAmount = bidAmount,
             memory = memory,
             mustWinEveryTrick = mustWinEveryTrick,
+            trickNumber = trickNumber,
         )
 
         // Endgame: with 5 or fewer cards left and trump revealed, run the
@@ -856,6 +903,7 @@ object DakBotAi {
         bidAmount: Int?,
         memory: CardMemorySnapshot,
         mustWinEveryTrick: Boolean = false,
+        trickNumber: Int = 6,
     ): Card {
         // CASE C: BOT IS LEADING THE TRICK (first card on table)
         if (currentTrickPlays.isEmpty()) {
@@ -871,6 +919,7 @@ object DakBotAi {
                 bidAmount = bidAmount,
                 memory = memory,
                 mustWinEveryTrick = mustWinEveryTrick,
+                trickNumber = trickNumber,
             )
         }
 
@@ -955,6 +1004,15 @@ object DakBotAi {
             // Duck with the lowest card, unless the cheapest winning card is
             // a master card no one can beat (winning with it is free).
             if (seatPosition == 2) {
+                // Partner signalling: partner led this suit high early =
+                // strong here and still to act behind the opponent. Trust
+                // the signal and duck low instead of spending a winner
+                // partner is set up to take.
+                val partnerStrongHere = partnerSignals(memory, partnerSeat)[leadSuit] ==
+                    PartnerSignal.STRONG
+                if (partnerStrongHere && !mustWinEveryTrick) {
+                    return asc.first()
+                }
                 val cheapestWinner = beatingCards.first()
                 if (memory.isMasterCard(cheapestWinner, hand, ownKnownHidden)) {
                     return cheapestWinner
@@ -1130,6 +1188,7 @@ object DakBotAi {
         bidAmount: Int?,
         memory: CardMemorySnapshot,
         mustWinEveryTrick: Boolean = false,
+        trickNumber: Int = 6,
     ): Card {
         val isDeclarerTeam = callingTeam == myTeam
         val myTrumps = if (activeTrumpSuit != null) {
@@ -1196,11 +1255,19 @@ object DakBotAi {
         // who plays immediately after us, who would ruff the lead cheaply.
         val partnerSeat = memory.partnerSeatOf(seat)
         val nextOpponent = seat.nextRightSeat()
+        // Partner signalling: return a suit partner signalled STRONG
+        // (early high lead); avoid returning a WEAK-signalled suit
+        // (early low lead = weak / trump saved) expecting help there.
+        val signalsFromPartner = partnerSignals(memory, partnerSeat)
         val grouped = nonTrumpLegal.groupBy { it.suit }
         fun suitLeadScore(cards: List<Card>): Int {
             val suit = cards.first().suit
             var score = cards.size * 10 + (cards.maxOfOrNull { it.rank } ?: 0)
-            if (suit in memory.seatLedSuits[partnerSeat].orEmpty()) score += 6
+            when (signalsFromPartner[suit]) {
+                PartnerSignal.STRONG -> score += 14
+                PartnerSignal.WEAK -> score -= 8
+                null -> if (suit in memory.seatLedSuits[partnerSeat].orEmpty()) score += 6
+            }
             if (activeTrumpSuit != null && memory.isPartnerVoidIn(seat, suit) &&
                 !memory.isSeatVoidIn(partnerSeat, activeTrumpSuit)
             ) {
@@ -1222,6 +1289,18 @@ object DakBotAi {
         val masterInLongest = desc.firstOrNull { memory.isMasterCard(it, hand, ownKnownHidden) }
         if (masterInLongest != null) return masterInLongest
         if (desc.size >= 2 && desc[0].rank >= 12 && desc[0].rank - desc[1].rank == 1) {
+            return desc.first()
+        }
+        // Partner signalling (sending): early in the round, lead HIGH
+        // from a genuinely strong suit (length 4+, or an honor backed by
+        // a 10+) so partner reads STRONG and can return/trust the suit.
+        // A lone unbacked honor is not wasted as a signal. From a weak
+        // suit the lowest card is led instead — partner reads WEAK /
+        // trump saved. Both are ordinary public leads; nothing hidden
+        // is revealed beyond the card itself.
+        val earlyTrick = trickNumber in 1..5
+        val strongSuit = desc.size >= 4 || (desc.size >= 2 && desc[1].rank >= 10)
+        if (earlyTrick && strongSuit && desc.first().rank in 11..13) {
             return desc.first()
         }
         return desc.lastOrNull() ?: legal.first()
