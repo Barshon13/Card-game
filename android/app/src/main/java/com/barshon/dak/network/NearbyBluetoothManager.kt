@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -177,7 +178,15 @@ class NearbyBluetoothManager(
 
     private fun ensureEndpointSendChannel(endpointId: String): Channel<ByteArray> {
         return endpointSendChannels.computeIfAbsent(endpointId) { ep ->
-            Channel<ByteArray>(Channel.UNLIMITED).also { channel ->
+            // Bounded queue (M9 BT part): UNLIMITED retained every
+            // broadcast for a slow/dead peer until the stall watchdog
+            // fired. DROP_OLDEST keeps memory bounded and favours the
+            // freshest state; a dropped intermediate is healed by the
+            // next public checkpoint / private-hand resync.
+            Channel<ByteArray>(
+                capacity = BluetoothProtocol.SEND_QUEUE_CAPACITY,
+                onBufferOverflow = BufferOverflow.DROP_OLDEST,
+            ).also { channel ->
                 sendScope.launch {
                     for (bytes in channel) {
                         if (ep !in connectedEndpoints) continue

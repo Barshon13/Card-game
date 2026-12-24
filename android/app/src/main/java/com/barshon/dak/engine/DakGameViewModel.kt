@@ -129,7 +129,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private val lastBroadcastHandSigBySeat = ConcurrentHashMap<SeatId, String>()
 
     private var deckQueue: MutableList<Card> = mutableListOf()
-    private var previousRoundHands: Map<SeatId, Set<String>> = emptyMap()
     /** Background match coroutines (TASK 1a): every one is tracked here so
      * leaving for Home can cancel it immediately — a bot move, deal wave,
      * trick sweep or auto-play must never keep running (or playing sounds)
@@ -2422,6 +2421,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             hostClockOffsetMs = 0L
             hasRecordedCurrentMatchStats = false
             lostTrumpTrickInCurrentMatch = false
+            statsRecordedForRound = 0
             _uiState.update { curr ->
                 val hostName = curr.localPlayerName.trim()
                 val room = curr.privateRoom
@@ -3127,6 +3127,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handlePeerJson(json: String, senderEndpointId: String?) {
+        // BT decode cap: a Nearby BYTES payload can never legitimately
+        // exceed the transport cap; drop anything larger before parsing
+        // (name/avatar/card-list caps are applied at their use sites).
+        if (json.length > BluetoothProtocol.NEARBY_BYTES_LIMIT) return
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
         // Packet role-gate (audit P1-7): a guest can never inject host-only
         // state/private-hand/dismiss packets, and a host never treats
@@ -3173,14 +3177,24 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     return
                 }
                 val assignedSeat = payload.assignedSeatsByPlayerId[localPlayerId] ?: _uiState.value.localSeat
-                val idsBySeat = payload.assignedSeatsByPlayerId.entries.associate { (pid, s) -> s to pid }
+                val idsBySeat = payload.assignedSeatsByPlayerId.entries
+                    .take(8).associate { (pid, s) -> s to pid.take(128) }
                 val remoteHumans = payload.joinedSeats.keys.filter { it != assignedSeat && it !in payload.botSeats }.toSet()
+                // BT decode caps (codec is shared with the online slice):
+                // peer-supplied names/avatars are bounded before they can
+                // reach UI state or the avatar cache.
+                val cappedJoinedSeats = payload.joinedSeats.mapValues { (_, name) ->
+                    name.trim().take(BluetoothProtocol.MAX_PEER_NAME_CHARS).ifBlank { "Friend" }
+                }
+                val cappedSeatAvatars = payload.seatAvatars.filterValues {
+                    it.length <= BluetoothProtocol.MAX_PEER_AVATAR_CHARS
+                }
                 _uiState.update { curr ->
                     val syncedNames = SeatId.entries.associateWith { seat ->
-                        payload.joinedSeats[seat]?.takeIf { it.isNotBlank() } ?: defaultBotNameForSeat(seat)
+                        cappedJoinedSeats[seat]?.takeIf { it.isNotBlank() } ?: defaultBotNameForSeat(seat)
                     }
                     val mergedAvatars = resolveCachedAvatars(
-                        seatAvatars = payload.seatAvatars,
+                        seatAvatars = cappedSeatAvatars,
                         idsBySeat = idsBySeat,
                         localSeat = assignedSeat,
                         localAvatarB64 = curr.localAvatarBase64,
@@ -3190,8 +3204,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         localSeat = assignedSeat,
                         playerNames = syncedNames,
                         teamNames = mapOf(
-                            TeamId.X to payload.teamXName.ifBlank { "Team X" },
-                            TeamId.Y to payload.teamYName.ifBlank { "Team Y" },
+                            TeamId.X to payload.teamXName.trim()
+                                .take(BluetoothProtocol.MAX_PEER_NAME_CHARS).ifBlank { "Team X" },
+                            TeamId.Y to payload.teamYName.trim()
+                                .take(BluetoothProtocol.MAX_PEER_NAME_CHARS).ifBlank { "Team Y" },
                         ),
                         seatAvatarBase64 = mergedAvatars,
                         peerOnlineStatus = payload.presence,
@@ -3201,14 +3217,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             botSeats = payload.botSeats,
                             hostSeat = payload.hostSeat,
                             hostId = payload.hostId.ifBlank { curr.privateRoom.hostId },
-                            teamXName = payload.teamXName,
-                            teamYName = payload.teamYName,
-                            joinedSeats = payload.joinedSeats,
+                            teamXName = payload.teamXName.trim()
+                                .take(BluetoothProtocol.MAX_PEER_NAME_CHARS).ifBlank { "Team X" },
+                            teamYName = payload.teamYName.trim()
+                                .take(BluetoothProtocol.MAX_PEER_NAME_CHARS).ifBlank { "Team Y" },
+                            joinedSeats = cappedJoinedSeats,
                             peerPresence = payload.presence,
                             joinedAvatarBase64 = mergedAvatars,
                             localSeat = assignedSeat,
                             connectedPeerCount = remoteHumans.size,
-                            statusMessage = "Connected as ${payload.joinedSeats[assignedSeat] ?: curr.localPlayerName} (Seat: ${assignedSeat.name}). Waiting for Host...",
+                            statusMessage = "Connected as ${cappedJoinedSeats[assignedSeat] ?: curr.localPlayerName} (Seat: ${assignedSeat.name}). Waiting for Host...",
                             errorMessage = null,
                         )
                     )
@@ -3405,7 +3423,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     private fun handleRemotePrivateHand(handJson: String) {
         viewModelScope.launch(bgCodecDispatcher) {
-            val (seat, cards) = DakSyncCodec.decodePrivateHand(handJson) ?: return@launch
+            val (seat, rawCards) = DakSyncCodec.decodePrivateHand(handJson) ?: return@launch
+            // Card-list cap: a hand is at most 13 distinct cards; a longer
+            // or duplicated list is forged/corrupt and must not replace
+            // the real hand (BT + online share this handler).
+            if (rawCards.size > 13 || rawCards.distinctBy { it.id }.size != rawCards.size) {
+                return@launch
+            }
+            val cards = rawCards
             val localSeat = _uiState.value.localSeat
             if (seat != localSeat) return@launch
             // Drop a stale previous-round hand replayed on reconnect; a
@@ -3585,6 +3610,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 if (merged.roundNumber == 1) {
                     hasRecordedCurrentMatchStats = false
                     lostTrumpTrickInCurrentMatch = false
+                    // Guest rematch via checkpoint first: round numbers
+                    // restart at 1, so the per-round stats gate must too,
+                    // or round 1..N stats are silently skipped.
+                    statsRecordedForRound = 0
                     if (merged.privateRoom.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(merged.privateRoom.roomCode)) {
                         prefsRepo.saveActiveOnlineSessionSync(
                             roomCode = merged.privateRoom.roomCode,
@@ -3801,6 +3830,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 if (!move.keepHistory) {
                     hasRecordedCurrentMatchStats = false
                     lostTrumpTrickInCurrentMatch = false
+                    statsRecordedForRound = 0
                 }
                 val roomCode = _uiState.value.privateRoom.roomCode
                 if (move.round == 1 && _uiState.value.privateRoom.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(roomCode)) {
@@ -4411,8 +4441,22 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val authority = DakSyncCodec.decodeAuthorityMove(mJson)
             val engine = if (authority == null) DakSyncCodec.decodeEngineAction(mJson) else null
             val seq = authority?.seq?.takeIf { it > 0L } ?: engine?.first?.takeIf { it > 0L } ?: mSeq
+            // Seq-restart parity with the live path: a RoundDeal at/below
+            // the folded gate is a host seq restart (rematch / host app
+            // restart), not a stale duplicate — rebase and fold it plus
+            // every following move instead of dropping the whole round.
+            if (authority is DakSyncCodec.AuthorityMove.RoundDeal &&
+                OnlineProtocol.isMoveSeqRestart(seq, maxSeq)
+            ) {
+                maxSeq = seq - 1
+            }
             if (seq <= maxSeq) return@forEach
             maxSeq = seq
+            if (authority is DakSyncCodec.AuthorityMove.RoundDeal && !authority.keepHistory) {
+                hasRecordedCurrentMatchStats = false
+                lostTrumpTrickInCurrentMatch = false
+                statsRecordedForRound = 0
+            }
             val foldMove: DakSyncCodec.AuthorityMove? = authority ?: when (val action = engine?.second) {
                 is EngineAction.PlaceBid -> DakSyncCodec.AuthorityMove.Bid(
                     seatIndex = action.seat,
@@ -4441,34 +4485,87 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private fun foldMoveIntoStateInstant(state: DakUiState, move: DakSyncCodec.AuthorityMove, mySeat: SeatId): DakUiState {
         return when (move) {
             is DakSyncCodec.AuthorityMove.RoundDeal -> {
+                // Complete reset, mirroring the live RoundDeal handler:
+                // a folded deal (rejoin/migration) must not carry the
+                // previous round's trick count, scores, timers or winner
+                // into the new round, and keepHistory decides whether
+                // cumulative points/history survive (rematch = fresh).
                 val dealer = SeatId.fromIndex(move.dealerIndex)
+                val hostSeat = SeatId.fromIndex(move.hostSeatIndex)
                 val redactedDeal = move.wave1BySeatIndex.values.all { it.isEmpty() }
                 val handsMap = SeatId.entries.associateWith { s ->
+                    // Card-list cap: wave 1 is exactly 5 distinct cards.
                     val raw = move.wave1BySeatIndex[s.seatIndex].orEmpty()
+                        .distinctBy { it.id }.take(5)
                     when {
                         redactedDeal && s == mySeat -> state.hands[s].orEmpty()
                         s == mySeat -> DakRulesAndAi.sortHand(raw)
                         else -> raw
                     }
                 }
+                val names = SeatId.entries.associateWith { seat ->
+                    move.playerNamesBySeatIndex[seat.seatIndex]
+                        ?.trim()?.take(BluetoothProtocol.MAX_PEER_NAME_CHARS)
+                        ?.takeIf { it.isNotBlank() }
+                        ?: state.playerNames[seat]
+                        ?: "Bot"
+                }
                 state.copy(
                     phase = GamePhase.BIDDING,
+                    matchMode = MatchMode.PRIVATE,
                     roundNumber = move.round,
                     dealerSeat = dealer,
+                    matchTargetScore = if (move.targetScore > 0) {
+                        normalizeMatchTargetScore(move.targetScore)
+                    } else {
+                        state.matchTargetScore
+                    },
+                    playerNames = names,
+                    teamNames = mapOf(
+                        TeamId.X to move.teamXName.trim()
+                            .take(BluetoothProtocol.MAX_PEER_NAME_CHARS).ifBlank { "Team X" },
+                        TeamId.Y to move.teamYName.trim()
+                            .take(BluetoothProtocol.MAX_PEER_NAME_CHARS).ifBlank { "Team Y" },
+                    ),
                     biddingOrder = DakRulesAndAi.getOrderStartingRightOf(dealer),
                     hands = handsMap,
                     remainingDeckCount = 32,
+                    dealFlights = emptyList(),
                     bids = emptyMap(),
                     highestBid = null,
                     highestBidder = null,
                     currentBidderIndex = 0,
                     currentBidderSeat = dealer.nextRightSeat(),
                     activeTurnSeat = dealer.nextRightSeat(),
+                    selectedCardId = null,
                     trump = TrumpState(),
+                    trickNumber = 0,
+                    leadSuit = null,
                     centerTrickCards = emptyMap(),
                     currentTrickPlays = emptyList(),
+                    lastCompletedTrick = null,
                     trickResolution = null,
                     isTrickResolving = false,
+                    isWaitingForHostAck = false,
+                    pendingActionSeq = 0L,
+                    isPaused = false,
+                    roundSummaryDeadlineMs = 0L,
+                    roundTricksWon = mapOf(TeamId.X to 0, TeamId.Y to 0),
+                    cumulativePoints = if (move.keepHistory) {
+                        state.cumulativePoints
+                    } else {
+                        mapOf(TeamId.X to 0, TeamId.Y to 0)
+                    },
+                    roundHistory = if (move.keepHistory) state.roundHistory else emptyList(),
+                    lastRoundScore = null,
+                    matchWinnerTeam = null,
+                    rematchRequestedBySeats = emptySet(),
+                    remoteHumanSeats = move.remoteHumanIndices
+                        .filter { it in 0..3 }.map { SeatId.fromIndex(it) }.toSet(),
+                    turnTimer = null,
+                    turnStartTimestamp = 0L,
+                    turnDeadlineEpochMs = 0L,
+                    privateRoom = state.privateRoom.copy(hostSeat = hostSeat),
                 )
             }
             is DakSyncCodec.AuthorityMove.Bid -> {
@@ -4541,7 +4638,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             is DakSyncCodec.AuthorityMove.Wave23Deal -> {
                 val dealOrder = DakRulesAndAi.getOrderStartingRightOf(state.dealerSeat)
-                val q = move.cards32.toMutableList()
+                // Card-list cap: waves 2+3 are exactly 32 distinct cards
+                // (or empty when redacted); anything else is truncated to
+                // the first 32 distinct cards rather than over-dealing.
+                val q = move.cards32.distinctBy { it.id }.take(32).toMutableList()
                 val hands = state.hands.toMutableMap()
                 repeat(2) {
                     for (s in dealOrder) {
@@ -4560,6 +4660,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     leadSuit = null,
                     centerTrickCards = emptyMap(),
                     currentTrickPlays = emptyList(),
+                    lastCompletedTrick = null,
+                    trickResolution = null,
+                    isTrickResolving = false,
+                    roundTricksWon = mapOf(TeamId.X to 0, TeamId.Y to 0),
                     activeTurnSeat = bidder.nextRightSeat(),
                 )
             }
@@ -4579,6 +4683,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         suit = card.suit,
                         isRevealed = true,
                         revealedBy = revealer,
+                        revealedOnTrick = state.trickNumber.coerceAtLeast(1),
+                        currentTrickNumber = state.trickNumber.coerceAtLeast(1),
                         mustPlayRevealerSeat = if (isAuto13) null else revealer,
                         revealStage = RevealStage.RETURNED,
                         isAnimatingReveal = false,
@@ -4607,14 +4713,28 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     val winner = DakRulesAndAi.determineTrickWinner(nextPlays, activeTrump) ?: nextPlays.first()
                     val team = winner.seat.team
                     val newWon = state.roundTricksWon + (team to ((state.roundTricksWon[team] ?: 0) + 1))
+                    val completedTrickNumber = state.trickNumber.coerceIn(1, 13)
+                    val roundFinished = completedTrickNumber >= 13
                     state.copy(
                         hands = state.hands + (seat to nextHand),
                         roundTricksWon = newWon,
                         centerTrickCards = emptyMap(),
                         currentTrickPlays = emptyList(),
                         leadSuit = null,
+                        lastCompletedTrick = LastCompletedTrick(
+                            trickNumber = completedTrickNumber,
+                            plays = nextPlays,
+                            winnerSeat = winner.seat,
+                            winningTeam = team,
+                        ),
                         trickNumber = (state.trickNumber + 1).coerceAtMost(13),
-                        activeTurnSeat = winner.seat,
+                        // Trick 13 done: no next leader — the host's
+                        // ROUND_SUMMARY checkpoint owns scoring/summary
+                        // (same wait as the live guest path); a folded
+                        // winner-as-leader would invite a 14th-trick play.
+                        activeTurnSeat = if (roundFinished) null else winner.seat,
+                        turnTimer = if (roundFinished) null else state.turnTimer,
+                        turnDeadlineEpochMs = if (roundFinished) 0L else state.turnDeadlineEpochMs,
                         trump = state.trump.copy(mustPlayRevealerSeat = null),
                     )
                 }
@@ -4815,6 +4935,23 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * Feeds an incoming compact `< 60B` `EngineAction` packet directly into `DakPureEngine.reduce(...)`
      * on remote client devices and triggers animations, sound effects, and timers from `DomainEvent`s.
      */
+    /**
+     * Guest pure/UI alignment: on a redacted guest (BT + online) the pure
+     * engine legitimately rejects host moves it cannot verify (another
+     * seat's card is not in any hand it knows), yet the authority UI move
+     * must still apply or the table freezes. Previously pure state was
+     * left pre-move while UI advanced, so the next CollectTrick/turn
+     * check ran against a stale pure snapshot. After applying the UI
+     * move, rebuild pure from the (host-authoritative) UI state so the
+     * two never diverge beyond the animation queue.
+     */
+    private fun resyncPureFromUiAfterRejectedRemoteMove() {
+        _pureState.value = syncPureStateFromUiState(
+            _uiState.value,
+            _pureState.value.deckQueue,
+        )
+    }
+
     private fun applyRemoteEngineActionLive(action: EngineAction) {
         pendingAckTimeoutJob?.cancel()
         optimisticRollbackState = null
@@ -4851,6 +4988,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 if (!action.keepHistory) {
                     hasRecordedCurrentMatchStats = false
                     lostTrumpTrickInCurrentMatch = false
+                    statsRecordedForRound = 0
                 }
                 val roomCode = currUi.privateRoom.roomCode
                 if (started.roundNumber == 1 && currUi.privateRoom.channel == PrivateChannel.ONLINE_ROOM && OnlineProtocol.isValidRoomCode(roomCode)) {
@@ -4962,6 +5100,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         seq = lastAppliedMoveSeq,
                     ),
                 )
+                if (res == null) resyncPureFromUiAfterRejectedRemoteMove()
             }
 
             is EngineAction.PassBid -> {
@@ -4979,6 +5118,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         seq = lastAppliedMoveSeq,
                     ),
                 )
+                if (res == null) resyncPureFromUiAfterRejectedRemoteMove()
             }
 
             is EngineAction.SelectTrump -> {
@@ -5013,6 +5153,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         seq = lastAppliedMoveSeq,
                     ),
                 )
+                if (res == null) resyncPureFromUiAfterRejectedRemoteMove()
             }
 
             is EngineAction.RevealTrump -> {
@@ -5036,6 +5177,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             seq = lastAppliedMoveSeq,
                         ),
                     )
+                    if (res == null) resyncPureFromUiAfterRejectedRemoteMove()
                 }
             }
 
@@ -5056,6 +5198,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         seq = lastAppliedMoveSeq,
                     ),
                 )
+                if (res == null) resyncPureFromUiAfterRejectedRemoteMove()
             }
 
             is EngineAction.CollectTrick -> {
@@ -5403,7 +5546,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         val room = curr.privateRoom
                         if (!room.isHost) return@withContext
 
-                        val cleanPeerName = packet.playerName.trim().ifBlank { "Friend" }
+                        val cleanPeerName = packet.playerName.trim()
+                            .take(BluetoothProtocol.MAX_PEER_NAME_CHARS).ifBlank { "Friend" }
+                        // Avatar cap at the BT use site: legit sync thumbs
+                        // are <8KB (~10k b64 chars); anything larger is
+                        // dropped, never cached or rebroadcast.
+                        val cappedAvatar = packet.avatarBase64?.takeIf {
+                            it.isNotBlank() && it.length <= BluetoothProtocol.MAX_PEER_AVATAR_CHARS
+                        }
                         if (packet.appVersionCode != BuildConfig.VERSION_CODE) {
                             val peerVerLabel = if (packet.appVersionCode > 0) "v${packet.appVersionCode}" else "older version"
                             val clientMsg = if (packet.appVersionCode < BuildConfig.VERSION_CODE) {
@@ -5455,8 +5605,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             }
                             return@withContext
                         }
-                        if (!packet.avatarBase64.isNullOrBlank()) {
-                            avatarCache[packet.playerId] = packet.avatarBase64
+                        if (cappedAvatar != null) {
+                            avatarCache[packet.playerId] = cappedAvatar
                         }
 
                         val existingSeat = peerSeatByPlayerId[packet.playerId]
@@ -5513,7 +5663,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             } else {
                                 candidates.firstOrNull()
                             }
-                        } ?: return@withContext
+                        }
+                        if (seatToAssign == null) {
+                            // Full table: answer clearly instead of the old
+                            // silent drop, which left the guest spinning on
+                            // "connecting" until the stall watchdog fired.
+                            if (senderEndpointId != null) {
+                                nearbyBluetoothManager.sendJsonTo(
+                                    senderEndpointId,
+                                    DakSyncCodec.encodeJoinRejected(
+                                        "This table is full — all human seats are taken. Ask the host to change the format or free a seat, then try again.",
+                                    ),
+                                )
+                                viewModelScope.launch {
+                                    delay(250L)
+                                    nearbyBluetoothManager.disconnectEndpoint(senderEndpointId)
+                                }
+                            }
+                            return@withContext
+                        }
 
                         peerSeatByPlayerId[packet.playerId] = seatToAssign
                         playerIdBySeat[seatToAssign] = packet.playerId
@@ -5549,7 +5717,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             val updatedSeats = state.privateRoom.joinedSeats + (seatToAssign to cleanPeerName)
                             val updatedPresence = state.privateRoom.peerPresence + (seatToAssign to true)
                             val updatedNames = state.playerNames + (seatToAssign to cleanPeerName)
-                            val resolvedAvatar = packet.avatarBase64?.takeIf { it.isNotBlank() } ?: avatarCache[packet.playerId]
+                            val resolvedAvatar = cappedAvatar ?: avatarCache[packet.playerId]
                             val updatedAvatars = state.seatAvatarBase64.toMutableMap().apply {
                                 if (!resolvedAvatar.isNullOrBlank()) put(seatToAssign, resolvedAvatar)
                                 else remove(seatToAssign)
@@ -5791,6 +5959,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             is DakSyncCodec.ClientPacket.ShowTrump -> {
                 if (curr.phase != GamePhase.TRICK_PLAY) return "Not time to show trump"
+                // Turn check parity with PlayCard: only the seat to move
+                // may reveal (the pure engine also rejects, but the guest
+                // deserves the exact reason, and a void non-turn guest
+                // must not force a reveal out of turn).
+                if (curr.activeTurnSeat != seat) return "Not your turn to show trump"
+                if (curr.isTrickResolving || curr.trickResolution != null || curr.trump.isAnimatingReveal) {
+                    return "Wait for the trick to finish"
+                }
+                if (seat.seatIndex in curr.centerTrickCards) return "You already played this trick"
                 if (curr.trump.isRevealed) return "Trump is already revealed"
                 if (!DakRulesAndAi.canTriggerShowTrump(curr.hands[seat].orEmpty(), curr.leadSuit, curr.trump)) {
                     return "You cannot show trump now"
@@ -6916,6 +7093,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         hostClockOffsetMs = 0L
         hasRecordedCurrentMatchStats = false
         lostTrumpTrickInCurrentMatch = false
+        statsRecordedForRound = 0
         if (_uiState.value.matchMode == MatchMode.PRIVATE) {
             disconnectPrivateRoom(keepInputs = false)
         }
@@ -7020,7 +7198,6 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         roundCardMemory.reset()
         offlineUndoSnapshot = null
         if (!keepHistory) {
-            previousRoundHands = emptyMap()
             hasRecordedCurrentMatchStats = false
             lostTrumpTrickInCurrentMatch = false
             statsRecordedForRound = 0
@@ -7040,23 +7217,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        // Select a cryptographically unbiased seed, rejecting >= 9 identical cards from previousRoundHands
-        var chosenSeed = DeckEngine.generateSecureSeed()
-        var chosenDeck = DeckEngine.createDeterministicUnbiasedDeck(chosenSeed)
-        if (previousRoundHands.isNotEmpty()) {
-            for (attempt in 1..5) {
-                val preview = DakRulesAndAi.previewPacketDealtHands(chosenDeck, dealerSeat)
-                val highRepeat = preview.entries.any { (seat, hand) ->
-                    val prevIds = previousRoundHands[seat].orEmpty()
-                    prevIds.isNotEmpty() && hand.count { it.id in prevIds } >= 9
-                }
-                if (!highRepeat) break
-                chosenSeed = DeckEngine.generateSecureSeed()
-                chosenDeck = DeckEngine.createDeterministicUnbiasedDeck(chosenSeed)
-            }
-        }
-        previousRoundHands = DakRulesAndAi.previewPacketDealtHands(chosenDeck, dealerSeat)
-            .mapValues { (_, cards) -> cards.map { it.id }.toSet() }
+        // Fresh cryptographically unbiased seed per round. (The old
+        // anti-repeat check previewed 5+4+4 packet hands from the raw
+        // deck, but the real deal is Stage-1 fair first-five from
+        // seed+attempt plus a Stage-2 reshuffle of the remaining 32 —
+        // the previewed hands were never dealt, so the check rejected
+        // seeds against a fiction. Removed rather than kept misleading;
+        // deal fairness rules are unchanged.)
+        val chosenSeed = DeckEngine.generateSecureSeed()
 
         val currSnap = _uiState.value
         val initialScores = if (keepHistory) {
@@ -8441,7 +8609,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     private fun showSeatReaction(seat: SeatId, text: String) {
         val id = reactionCounter++
-        _uiState.update { it.copy(seatReactions = it.seatReactions + (seat to SeatReaction(id, text))) }
+        // Peer-supplied text cap: quick-chat presets are short; a forged
+        // packet must not park a screenful of text over a seat.
+        val cappedText = text.trim().take(64)
+        if (cappedText.isEmpty()) return
+        _uiState.update { it.copy(seatReactions = it.seatReactions + (seat to SeatReaction(id, cappedText))) }
         viewModelScope.launch {
             delay(3_000L)
             _uiState.update { curr ->

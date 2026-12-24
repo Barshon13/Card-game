@@ -118,6 +118,17 @@ class BluetoothProtocolTest {
     }
 
     @Test
+    fun peerCapsAndSendQueueBoundAreSane() {
+        // BT decode caps: names match the local 32-char limit, avatars
+        // allow legit <8KB thumbs (~10k b64 chars) with headroom, and
+        // the per-endpoint send queue is bounded (M9).
+        assertEquals(32, BluetoothProtocol.MAX_PEER_NAME_CHARS)
+        assertTrue(BluetoothProtocol.MAX_PEER_AVATAR_CHARS >= 10_000)
+        assertTrue(BluetoothProtocol.MAX_PEER_AVATAR_CHARS <= BluetoothProtocol.NEARBY_BYTES_LIMIT)
+        assertTrue(BluetoothProtocol.SEND_QUEUE_CAPACITY in 8..256)
+    }
+
+    @Test
     fun endpointStallDetectionNeedsSustainedSilence() {
         assertFalse(BluetoothProtocol.isEndpointStalled(0L, 100_000L, 20_000L))
         assertFalse(BluetoothProtocol.isEndpointStalled(90_000L, 100_000L, 20_000L))

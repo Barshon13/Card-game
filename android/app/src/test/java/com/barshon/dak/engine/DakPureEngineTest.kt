@@ -486,6 +486,47 @@ class DakPureEngineTest {
     }
 
     @Test
+    fun firstFiveAceCapRepairSwapsFourthAceIntoUndealtPool() {
+        // Theoretical hole: least-violating Stage-1 fallback with 4 Aces
+        // in one opening 5 could never be repaired later. The swap must
+        // cap that seat at 3 Aces, keep the 52-card set identical, and
+        // leave every other opening hand untouched.
+        fun deckCard(suit: Suit, rank: Int) =
+            card("${suit.name.lowercase()}-$rank", suit, rank)
+        val offender = listOf(
+            deckCard(Suit.SPADES, 14), deckCard(Suit.HEARTS, 14),
+            deckCard(Suit.CLUBS, 14), deckCard(Suit.DIAMONDS, 14),
+            deckCard(Suit.SPADES, 2),
+        )
+        val others = mapOf(
+            1 to (3..7).map { deckCard(Suit.HEARTS, it) },
+            2 to (3..7).map { deckCard(Suit.CLUBS, it) },
+            3 to (3..7).map { deckCard(Suit.DIAMONDS, it) },
+        )
+        val usedIds = (listOf(offender) + others.values).flatten().map { it.id }.toSet()
+        val remaining = Suit.entries.flatMap { suit -> (2..14).map { deckCard(suit, it) } }
+            .filter { it.id !in usedIds }
+        assertEquals(32, remaining.size)
+        val deal = DeckEngine.FairFirstFiveDeal(
+            wave1Hands = mapOf(0 to offender) + others,
+            remaining32 = remaining,
+            attemptsUsed = 30,
+            isValid = false,
+        )
+        val repaired = DeckEngine.repairFirstFiveAceCap(deal)
+        assertEquals(3, repaired.wave1Hands[0]!!.count { it.rank == 14 })
+        assertEquals(5, repaired.wave1Hands[0]!!.size)
+        assertEquals(32, repaired.remaining32.size)
+        assertEquals(1, repaired.remaining32.count { it.rank == 14 })
+        for (seat in 1..3) assertEquals(others[seat], repaired.wave1Hands[seat])
+        val allIds = (repaired.wave1Hands.values.flatten() + repaired.remaining32)
+            .map { it.id }
+        assertEquals(52, allIds.distinct().size)
+        // Idempotent on an already-capped deal.
+        assertEquals(repaired, DeckEngine.repairFirstFiveAceCap(repaired))
+    }
+
+    @Test
     fun aceCapRepairFixesFourAceFallbackCandidate() {
         // Force the fallback path (single attempt, first candidate deals
         // the bidder both remaining Aces on top of 2 in the first 5):

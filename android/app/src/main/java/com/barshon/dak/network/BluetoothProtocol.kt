@@ -86,6 +86,21 @@ object BluetoothProtocol {
     /** Nearby Connections BYTES payloads are capped at 32,768 bytes. */
     const val NEARBY_BYTES_LIMIT = 32_768
 
+    /** Peer display-name cap on the BT path (matches the 32-char local
+     * username limit; longer peer names are truncated, never stored). */
+    const val MAX_PEER_NAME_CHARS = 32
+
+    /** Peer avatar cap on the BT path: legit sync thumbs are <8KB
+     * (~10k Base64 chars), so 16k chars is generous headroom while still
+     * bounding cache/rebroadcast size from a forged JoinHello/LobbySync. */
+    const val MAX_PEER_AVATAR_CHARS = 16_384
+
+    /** Bounded per-endpoint BT send queue (M9): a slow/dead peer can
+     * retain at most this many payloads; overflow drops the OLDEST
+     * (stale state) so the freshest checkpoint/move always gets through
+     * and the public checkpoint heals any dropped intermediate. */
+    const val SEND_QUEUE_CAPACITY = 64
+
     /** True when [byteCount] fits one Nearby BYTES payload with headroom. */
     fun payloadFitsNearby(byteCount: Int): Boolean =
         byteCount in 0..(NEARBY_BYTES_LIMIT - 1_024)
