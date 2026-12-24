@@ -135,6 +135,9 @@ fun HomeScreen(
     val strings = LocalDakStrings.current
     // v21: home panels follow the active table theme's panel colours.
     val panelColors = tableThemePanelColors(activeTableTheme)
+    // v41 modern casino home (mockup v2) applies to the default theme;
+    // other table themes keep their own panel treatment.
+    val isModernCasino = activeTableTheme == TableTheme.LIQUID_GLASS
     val isDesignTheme = activeTableTheme == TableTheme.LIQUID_GLASS ||
         activeTableTheme == TableTheme.CASINO_ROYALE ||
         activeTableTheme == TableTheme.MINIMAL_LIGHT ||
@@ -224,19 +227,33 @@ fun HomeScreen(
                     radius = size.width * 0.65f,
                 )
             )
-            // Second, off-centre warm lamp glow so the background is not one
-            // perfectly centred radial
+            // Warm gold lamp glow over the logo (mockup v2 hero light)
             drawRect(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        DakColors.GoldWarm.copy(alpha = 0.14f),
+                        Color(0xFFFFD678).copy(alpha = 0.20f),
                         Color.Transparent,
                     ),
-                    center = Offset(size.width * 0.80f, size.height * 0.10f),
-                    radius = size.width * 0.42f,
+                    center = Offset(size.width / 2f, size.height * 0.30f),
+                    radius = size.width * 0.55f,
+                )
+            )
+            // Vignette: edges fall to near-black emerald
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f)),
+                    center = Offset(size.width / 2f, size.height * 0.42f),
+                    radius = size.width * 0.72f,
                 )
             )
         }
+        // Thin gold-foil frame inset (mockup v2), purely decorative.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(10.dp)
+                .border(1.dp, DakColors.GoldFoil.copy(alpha = 0.40f), RoundedCornerShape(24.dp)),
+        )
 
         // Safe-inset interactive foreground container
         BoxWithConstraints(
@@ -523,21 +540,63 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "DAK",
-                    color = DakColors.GoldBright,
-                    fontFamily = FontFamily.SansSerif,
+                    fontFamily = FontFamily.Serif,
                     fontSize = titleFontSize,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 4.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 10.sp,
                     style = TextStyle(
+                        brush = Brush.verticalGradient(
+                            listOf(
+                                DakColors.GoldFoilLight,
+                                DakColors.GoldSoft,
+                                DakColors.GoldWarm,
+                                DakColors.GoldFoilDeep,
+                                DakColors.GoldFoil,
+                            )
+                        ),
                         shadow = Shadow(
-                            color = Color.Black.copy(alpha = 0.55f),
-                            offset = Offset(0f, 2f),
-                            blurRadius = 8f,
+                            color = Color.Black.copy(alpha = 0.65f),
+                            offset = Offset(0f, 3f),
+                            blurRadius = 10f,
                         ),
                     ),
                     maxLines = 1,
                 )
-                Spacer(modifier = Modifier.height(if (showHomeAd || isCompactHeight) 10.dp else 14.dp))
+                // Gold rule + tagline under the wordmark (mockup v2)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(44.dp)
+                            .height(1.dp)
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(Color.Transparent, DakColors.GoldWarm)
+                                )
+                            ),
+                    )
+                    Text(
+                        text = "2 v 2 · HIDDEN TRUMP",
+                        color = DakColors.CreamMuted,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 3.sp,
+                        maxLines = 1,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(44.dp)
+                            .height(1.dp)
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(DakColors.GoldWarm, Color.Transparent)
+                                )
+                            ),
+                    )
+                }
+                Spacer(modifier = Modifier.height(if (showHomeAd || isCompactHeight) 8.dp else 12.dp))
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -559,16 +618,27 @@ fun HomeScreen(
                             icon = Icons.Rounded.Groups,
                             cardWidth = cardWidth,
                             cardHeight = cardHeight,
-                            accentBrush = if (isDesignTheme) {
-                                Brush.verticalGradient(listOf(panelColors.fill, panelColors.fill))
-                            } else {
-                                Brush.verticalGradient(
+                            accentBrush = when {
+                                isModernCasino -> Brush.linearGradient(
+                                    listOf(
+                                        DakColors.GoldWarm.copy(alpha = 0.30f),
+                                        Color.White.copy(alpha = 0.06f),
+                                        Color.Black.copy(alpha = 0.24f),
+                                    )
+                                )
+                                isDesignTheme ->
+                                    Brush.verticalGradient(listOf(panelColors.fill, panelColors.fill))
+                                else -> Brush.verticalGradient(
                                     listOf(Color(0xFF27468C), Color(0xFF0D1C46))
                                 )
                             },
                             sheenBrush = if (isDesignTheme) {
                                 Brush.linearGradient(
-                                    listOf(panelColors.border, panelColors.border)
+                                    listOf(
+                                        DakColors.GoldFoil.copy(alpha = 0.85f),
+                                        DakColors.GoldWarm.copy(alpha = 0.40f),
+                                        DakColors.GoldFoil.copy(alpha = 0.75f),
+                                    )
                                 )
                             } else {
                                 Brush.linearGradient(
@@ -600,16 +670,27 @@ fun HomeScreen(
                             icon = Icons.Rounded.SmartToy,
                             cardWidth = cardWidth,
                             cardHeight = cardHeight,
-                            accentBrush = if (isDesignTheme) {
-                                Brush.verticalGradient(listOf(panelColors.fill, panelColors.fill))
-                            } else {
-                                Brush.verticalGradient(
+                            accentBrush = when {
+                                isModernCasino -> Brush.linearGradient(
+                                    listOf(
+                                        Color.White.copy(alpha = 0.14f),
+                                        Color.White.copy(alpha = 0.035f),
+                                        Color.Black.copy(alpha = 0.24f),
+                                    )
+                                )
+                                isDesignTheme ->
+                                    Brush.verticalGradient(listOf(panelColors.fill, panelColors.fill))
+                                else -> Brush.verticalGradient(
                                     listOf(Color(0xFF1C6E48), Color(0xFF0A3524))
                                 )
                             },
                             sheenBrush = if (isDesignTheme) {
                                 Brush.linearGradient(
-                                    listOf(panelColors.border, panelColors.border)
+                                    listOf(
+                                        DakColors.GoldFoil.copy(alpha = 0.60f),
+                                        DakColors.GoldWarm.copy(alpha = 0.32f),
+                                        DakColors.GoldFoil.copy(alpha = 0.55f),
+                                    )
                                 )
                             } else {
                                 Brush.linearGradient(
@@ -730,10 +811,10 @@ private fun ModeSelectCard(
             .dakPressScale(interactionSource, pressedScale = 0.96f)
             .width(cardWidth)
             .height(cardHeight)
-            .shadow(14.dp, RoundedCornerShape(22.dp))
-            .clip(RoundedCornerShape(22.dp))
+            .shadow(14.dp, RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(accentBrush)
-            .border(1.6.dp, sheenBrush, RoundedCornerShape(22.dp))
+            .border(1.2.dp, sheenBrush, RoundedCornerShape(24.dp))
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,

@@ -325,15 +325,15 @@ fun LaunchWelcomeScreen(
                     ) {
                         Text(
                             text = "DAK",
-                            color = DakColors.GoldSoft,
-                            fontFamily = FontFamily.SansSerif,
-                            fontSize = 22.sp,
+                            color = DakColors.GoldFoil,
+                            fontFamily = FontFamily.Serif,
+                            fontSize = 24.sp,
                             fontWeight = FontWeight.Black,
-                            letterSpacing = 5.sp,
+                            letterSpacing = 8.sp,
                         )
                         Text(
-                            text = "2v2 PARTNERSHIP",
-                            color = Color(0xFF9ED0B6),
+                            text = "2 v 2 · HIDDEN TRUMP",
+                            color = DakColors.CreamMuted,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.8.sp,

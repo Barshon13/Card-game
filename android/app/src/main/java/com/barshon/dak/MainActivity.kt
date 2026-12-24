@@ -67,6 +67,7 @@ import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.UpdateManager
 import com.barshon.dak.ui.components.AppUpdateModal
 import com.barshon.dak.ui.components.DailyChallengeModal
+import com.barshon.dak.ui.components.GuidedPracticeModal
 import com.barshon.dak.ui.components.HowToPlayModal
 import com.barshon.dak.ui.components.LeaderboardModal
 import com.barshon.dak.ui.components.LeaveMatchConfirmModal
@@ -417,6 +418,20 @@ fun DakGameRoot(
     var leaderboardOpen by remember { mutableStateOf(false) }
     var dailyChallengeOpen by remember { mutableStateOf(false) }
     var howToPlayOpen by remember { mutableStateOf(false) }
+    var guidedPracticeOpen by remember { mutableStateOf(false) }
+    // First-launch guided-practice prompt (v41): offered once, ever.
+    // Starting or skipping both mark it seen; it stays available from
+    // How to Play afterwards.
+    val practicePromptPrefs = remember {
+        context.getSharedPreferences("dak_guided_practice", android.content.Context.MODE_PRIVATE)
+    }
+    var guidedPracticePromptOpen by remember {
+        mutableStateOf(!practicePromptPrefs.getBoolean("prompted_v41", false))
+    }
+    fun markGuidedPracticePrompted() {
+        guidedPracticePromptOpen = false
+        practicePromptPrefs.edit().putBoolean("prompted_v41", true).apply()
+    }
     var privateLobbyOpen by remember { mutableStateOf(false) }
     var scoreboardOpen by remember { mutableStateOf(false) }
 
@@ -458,7 +473,7 @@ fun DakGameRoot(
     val homeModalOverlayOpen = state.phase != GamePhase.TITLE ||
         profileOpen || rulesOpen || settingsOpen || tableThemesOpen ||
         targetPointsOpen || leaderboardOpen || dailyChallengeOpen ||
-        howToPlayOpen || privateLobbyOpen || scoreboardOpen ||
+        howToPlayOpen || guidedPracticeOpen || privateLobbyOpen || scoreboardOpen ||
         state.offlinePauseMenuOpen || state.offlineResumePromptOpen ||
         state.rejoinPromptSession != null || state.leaveMatchConfirmOpen ||
         state.dismissedMatchReason != null ||
@@ -795,6 +810,55 @@ fun DakGameRoot(
             if (howToPlayOpen) {
                 HowToPlayModal(
                     onDismiss = { howToPlayOpen = false },
+                    onStartGuidedPractice = {
+                        howToPlayOpen = false
+                        markGuidedPracticePrompted()
+                        guidedPracticeOpen = true
+                    },
+                )
+            }
+
+            if (guidedPracticeOpen) {
+                GuidedPracticeModal(
+                    onDismiss = { guidedPracticeOpen = false },
+                    onPlayOffline = { if (!blockedByForceUpdate()) viewModel.onHomeOfflineClicked() },
+                )
+            }
+
+            // First-launch prompt: only on an idle Home screen, never
+            // over the welcome flow, a match, or another modal.
+            if (guidedPracticePromptOpen && !guidedPracticeOpen && !howToPlayOpen &&
+                state.phase == GamePhase.TITLE && state.isPrefsLoaded && !showLaunchWelcome &&
+                !homeModalOverlayOpen
+            ) {
+                val bn = activeStrings.language == com.barshon.dak.engine.AppLanguage.BENGALI
+                AlertDialog(
+                    onDismissRequest = { markGuidedPracticePrompted() },
+                    title = {
+                        Text(if (bn) "ডাক নতুন শিখছেন?" else "New to DAK?")
+                    },
+                    text = {
+                        Text(
+                            if (bn) {
+                                "একটি ছোট্ট গাইডেড প্র্যাকটিস হাতে ডাক, তুরুপ আর Show Trump ধাপে ধাপে শিখুন। ১ মিনিট লাগবে, যেকোনো সময় Skip করা যাবে।"
+                            } else {
+                                "Learn bidding, trump and Show Trump step by step in one short guided practice hand. Takes a minute, skippable any time."
+                            }
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            markGuidedPracticePrompted()
+                            guidedPracticeOpen = true
+                        }) {
+                            Text(if (bn) "প্র্যাকটিস শুরু" else "Start practice")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { markGuidedPracticePrompted() }) {
+                            Text(if (bn) "Skip" else "Skip")
+                        }
+                    },
                 )
             }
 

@@ -4854,6 +4854,7 @@ private fun LeaderboardStatPill(
 @Composable
 fun HowToPlayModal(
     onDismiss: () -> Unit,
+    onStartGuidedPractice: (() -> Unit)? = null,
 ) {
     val strings = LocalDakStrings.current
     val steps = strings.guideSteps
@@ -4890,7 +4891,7 @@ fun HowToPlayModal(
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .fillMaxWidth(0.92f)
                 .widthIn(max = 500.dp)
-                .heightIn(max = 336.dp)
+                .heightIn(max = 440.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(DakColors.PanelDark)
                 .border(1.5.dp, DakColors.GoldWarm.copy(alpha = 0.80f), RoundedCornerShape(20.dp))
@@ -5027,6 +5028,32 @@ fun HowToPlayModal(
                     lineHeight = 18.sp,
                     fontWeight = FontWeight.Medium,
                 )
+            }
+
+            // Guided practice entry (v41): learn by playing one scripted hand.
+            if (onStartGuidedPractice != null) {
+                Button(
+                    onClick = onStartGuidedPractice,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF0E3A26),
+                        contentColor = DakColors.GoldSoft,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.7f), RoundedCornerShape(12.dp)),
+                ) {
+                    Text(
+                        text = if (strings.language == AppLanguage.BENGALI) {
+                            "▶ গাইডেড প্র্যাকটিস হাত খেলুন"
+                        } else {
+                            "▶ Play the Guided Practice Hand"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
             }
 
             // Navigation Footer
