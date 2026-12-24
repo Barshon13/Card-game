@@ -173,11 +173,18 @@ object DakSyncCodec {
         val obj = JSONObject(json)
         when (obj.optString("type")) {
             "JOIN_HELLO", "JOIN" -> ClientPacket.JoinHello(
-                playerId = obj.optString("playerId").ifBlank { "peer_${obj.optString("username", "friend")}" },
-                playerName = obj.optString("playerName").ifBlank { obj.optString("username", "Friend") },
-                avatarBase64 = obj.optString("avatarBase64").takeIf { it.isNotBlank() && it != "null" },
+                // Decode caps: a peer-supplied name/avatar/id is never
+                // trusted at wire size (avatar decompression is capped
+                // again at render; here we bound memory + cache keys).
+                playerId = obj.optString("playerId").take(128)
+                    .ifBlank { "peer_${obj.optString("username", "friend").take(64)}" },
+                playerName = obj.optString("playerName").ifBlank { obj.optString("username", "Friend") }
+                    .trim().take(OnlineProtocol.MAX_NAME_CHARS).ifBlank { "Friend" },
+                avatarBase64 = obj.optString("avatarBase64")
+                    .takeIf { it.isNotBlank() && it != "null" && it.length <= OnlineProtocol.MAX_AVATAR_CHARS },
                 appVersionCode = obj.optInt("appVersionCode", 0),
-                reclaimToken = obj.optString("reclaimToken").takeIf { it.isNotBlank() && it != "null" },
+                reclaimToken = obj.optString("reclaimToken")
+                    .takeIf { it.isNotBlank() && it != "null" && it.length <= 256 },
             )
             "BID" -> ClientPacket.Bid(
                 seat = SeatId.valueOf(obj.getString("seat")),
@@ -186,32 +193,32 @@ object DakSyncCodec {
             "PASS" -> ClientPacket.Pass(seat = SeatId.valueOf(obj.getString("seat")))
             "HIDE_TRUMP" -> ClientPacket.HideTrump(
                 seat = SeatId.valueOf(obj.getString("seat")),
-                cardId = obj.getString("cardId"),
+                cardId = obj.getString("cardId").take(32),
             )
             "PLAY_CARD" -> ClientPacket.PlayCard(
                 seat = SeatId.valueOf(obj.getString("seat")),
-                cardId = obj.getString("cardId"),
+                cardId = obj.getString("cardId").take(32),
             )
             "SHOW_TRUMP" -> ClientPacket.ShowTrump(seat = SeatId.valueOf(obj.getString("seat")))
             "QUICK_CHAT" -> ClientPacket.QuickChat(
                 seat = SeatId.valueOf(obj.getString("seat")),
-                text = obj.getString("text"),
+                text = obj.getString("text").take(OnlineProtocol.MAX_QUICK_CHAT_CHARS),
             )
             "REMATCH_VOTE" -> ClientPacket.RematchVote(seat = SeatId.valueOf(obj.getString("seat")))
             "MOVE_SEAT" -> ClientPacket.MoveSeat(
-                playerId = obj.getString("playerId"),
+                playerId = obj.getString("playerId").take(128),
                 fromSeat = SeatId.valueOf(obj.getString("fromSeat")),
                 toSeat = SeatId.valueOf(obj.getString("toSeat")),
             )
             "SWAP_REQUEST" -> ClientPacket.SwapRequest(
-                requestId = obj.getString("requestId"),
-                fromPlayerId = obj.getString("fromPlayerId"),
-                fromPlayerName = obj.getString("fromPlayerName"),
+                requestId = obj.getString("requestId").take(128),
+                fromPlayerId = obj.getString("fromPlayerId").take(128),
+                fromPlayerName = obj.getString("fromPlayerName").take(OnlineProtocol.MAX_NAME_CHARS),
                 fromSeat = SeatId.valueOf(obj.getString("fromSeat")),
                 toSeat = SeatId.valueOf(obj.getString("toSeat")),
             )
             "SWAP_RESPONSE" -> ClientPacket.SwapResponse(
-                requestId = obj.getString("requestId"),
+                requestId = obj.getString("requestId").take(128),
                 fromSeat = SeatId.valueOf(obj.getString("fromSeat")),
                 toSeat = SeatId.valueOf(obj.getString("toSeat")),
                 accepted = obj.getBoolean("accepted"),
@@ -258,11 +265,11 @@ object DakSyncCodec {
     fun decodeSeatToken(json: String): SeatTokenPayload? = runCatching {
         val obj = JSONObject(json)
         if (obj.optString("type") != "SEAT_TOKEN") return null
-        val token = obj.optString("token").takeIf { it.isNotBlank() } ?: return null
+        val token = obj.optString("token").takeIf { it.isNotBlank() && it.length <= 256 } ?: return null
         SeatTokenPayload(
             seat = SeatId.valueOf(obj.getString("seat")),
             token = token,
-            hostId = obj.optString("hostId").trim(),
+            hostId = obj.optString("hostId").trim().take(128),
         )
     }.getOrNull()
 
@@ -286,7 +293,7 @@ object DakSyncCodec {
     fun decodeSeatReclaimChallenge(json: String): SeatReclaimChallenge? = runCatching {
         val obj = JSONObject(json)
         if (obj.optString("type") != "SEAT_RECLAIM_CHALLENGE") return null
-        val hostId = obj.optString("hostId").trim().takeIf { it.isNotBlank() } ?: return null
+        val hostId = obj.optString("hostId").trim().takeIf { it.isNotBlank() && it.length <= 128 } ?: return null
         SeatReclaimChallenge(
             hostId = hostId,
             seat = SeatId.valueOf(obj.getString("seat")),
@@ -301,7 +308,7 @@ object DakSyncCodec {
     fun decodeJoinRejected(json: String): String? = runCatching {
         val obj = JSONObject(json)
         if (obj.optString("type") != "JOIN_REJECTED") return null
-        obj.optString("reason", "Join rejected by host").ifBlank { "Join rejected by host" }
+        obj.optString("reason", "Join rejected by host").take(200).ifBlank { "Join rejected by host" }
     }.getOrNull()
 
     data class ActionRejectedPayload(
@@ -323,7 +330,7 @@ object DakSyncCodec {
         ActionRejectedPayload(
             seat = SeatId.valueOf(obj.getString("seat")),
             rejectedSeq = obj.optLong("rejectedSeq", 0L),
-            reason = obj.optString("reason", "Turn updated"),
+            reason = obj.optString("reason", "Turn updated").take(200),
         )
     }.getOrNull()
 
@@ -378,16 +385,16 @@ object DakSyncCodec {
         val obj = JSONObject(json)
         if (obj.optString("type") != "LOBBY_SYNC") return null
         val format = com.barshon.dak.engine.PrivateFormat.valueOf(obj.getString("format"))
-        val teamX = obj.optString("teamXName", "Team X")
-        val teamY = obj.optString("teamYName", "Team Y")
+        val teamX = obj.optString("teamXName", "Team X").take(32)
+        val teamY = obj.optString("teamYName", "Team Y").take(32)
         val hostSeat = obj.optString("hostSeat").takeIf { it.isNotBlank() && it != "null" }
             ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() } ?: SeatId.SOUTH
-        val hostId = obj.optString("hostId", "")
+        val hostId = obj.optString("hostId", "").take(128)
         val appVer = obj.optInt("appVersionCode", 0)
         val joined = mutableMapOf<SeatId, String>()
         obj.optJSONObject("joinedSeats")?.let { sObj ->
             for (seat in SeatId.entries) {
-                if (sObj.has(seat.name)) joined[seat] = sObj.getString(seat.name)
+                if (sObj.has(seat.name)) joined[seat] = sObj.getString(seat.name).take(OnlineProtocol.MAX_NAME_CHARS)
             }
         }
         val presence = mutableMapOf<SeatId, Boolean>()
@@ -399,8 +406,8 @@ object DakSyncCodec {
         val assigned = mutableMapOf<String, SeatId>()
         obj.optJSONObject("assignedSeats")?.let { aObj ->
             val keys = aObj.keys()
-            while (keys.hasNext()) {
-                val pid = keys.next()
+            while (keys.hasNext() && assigned.size < 8) {
+                val pid = keys.next().take(128)
                 runCatching { SeatId.valueOf(aObj.getString(pid)) }.getOrNull()?.let { assigned[pid] = it }
             }
         }
@@ -413,7 +420,8 @@ object DakSyncCodec {
         val avatars = mutableMapOf<SeatId, String>()
         obj.optJSONObject("seatAvatars")?.let { avObj ->
             for (seat in SeatId.entries) {
-                avObj.optString(seat.name).takeIf { it.isNotBlank() && it != "null" }?.let {
+                avObj.optString(seat.name)
+                    .takeIf { it.isNotBlank() && it != "null" && it.length <= OnlineProtocol.MAX_AVATAR_CHARS }?.let {
                     avatars[seat] = it
                 }
             }
@@ -426,7 +434,9 @@ object DakSyncCodec {
     }.toString()
 
     fun decodeDeckList(json: String): List<Card>? = runCatching {
+        if (json.length > 16_384) return null
         val arr = JSONArray(json)
+        if (arr.length() > 52) return null
         val list = mutableListOf<Card>()
         for (i in 0 until arr.length()) {
             list.add(decodeCard(arr.getJSONObject(i)))
@@ -443,7 +453,7 @@ object DakSyncCodec {
     fun decodeMatchDismissed(json: String): String? = runCatching {
         val obj = JSONObject(json)
         if (obj.optString("type") != "MATCH_DISMISSED") return null
-        obj.optString("reason", "A player left the match").ifBlank { "A player left the match" }
+        obj.optString("reason", "A player left the match").take(200).ifBlank { "A player left the match" }
     }.getOrNull()
 
     fun extractStateSeq(json: String): Long = runCatching {
@@ -624,7 +634,7 @@ object DakSyncCodec {
         if (includeStaticMeta || state.phase == GamePhase.ROUND_SUMMARY || state.phase == GamePhase.MATCH_OVER) {
             if (state.roundHistory.isNotEmpty()) {
                 val historyArr = JSONArray()
-                state.roundHistory.forEach { h ->
+                state.roundHistory.takeLast(100).forEach { h ->
                     historyArr.put(
                         JSONObject().apply {
                             put("roundNumber", h.roundNumber)
@@ -668,24 +678,46 @@ object DakSyncCodec {
         return obj.toString()
     }
 
-    fun encodePrivateHand(seat: SeatId, cards: List<Card>, round: Int = 0): String {
+    /**
+     * Private hand for ONE seat. [handVersion] is the host's monotonic
+     * state sequence at send time (M12): without it a stale hand
+     * replayed on reconnect (same round, card already played) resurrected
+     * that card in the guest's hand. Guests drop any version at/below
+     * the last applied one; version 0 (legacy host) falls back to the
+     * round check alone.
+     */
+    fun encodePrivateHand(
+        seat: SeatId,
+        cards: List<Card>,
+        round: Int = 0,
+        handVersion: Long = 0L,
+    ): String {
         val obj = JSONObject()
         obj.put("type", "PRIVATE_HAND")
         obj.put("seat", seat.name)
         if (round > 0) obj.put("r", round)
+        if (handVersion > 0L) obj.put("hv", handVersion)
         val arr = JSONArray()
-        cards.forEach { arr.put(encodeCompactCard(it)) }
+        cards.take(13).forEach { arr.put(encodeCompactCard(it)) }
         obj.put("cards", arr)
         return obj.toString()
     }
 
     fun decodePrivateHand(json: String): Pair<SeatId, List<Card>>? = runCatching {
+        if (json.length > OnlineProtocol.MAX_PACKET_BYTES) return null
         val obj = JSONObject(json)
+        if (obj.optString("type") != "PRIVATE_HAND") return null
         val seat = SeatId.valueOf(obj.getString("seat"))
         val arr = obj.getJSONArray("cards")
+        // A real hand is at most 13 cards; anything larger is corrupt
+        // or hostile and must not replace the guest's hand.
+        if (arr.length() > 13) return null
         val cards = mutableListOf<Card>()
+        val seenIds = mutableSetOf<String>()
         for (i in 0 until arr.length()) {
-            decodeCardAny(arr.get(i))?.let { cards.add(it) }
+            decodeCardAny(arr.get(i))?.let { card ->
+                if (seenIds.add(card.id)) cards.add(card)
+            }
         }
         seat to cards
     }.getOrNull()
@@ -693,6 +725,11 @@ object DakSyncCodec {
     fun extractPrivateHandRound(json: String): Int = runCatching {
         JSONObject(json).optInt("r", 0)
     }.getOrDefault(0)
+
+    /** Monotonic hand version (M12); 0 for legacy unversioned hands. */
+    fun extractPrivateHandVersion(json: String): Long = runCatching {
+        JSONObject(json).optLong("hv", 0L).coerceAtLeast(0L)
+    }.getOrDefault(0L)
 
     /**
      * Host escrow snapshot (online only, P0-1): the full authoritative
@@ -776,13 +813,19 @@ object DakSyncCodec {
         val obj = JSONObject(json)
         if (obj.optString("type") != "PUBLIC_STATE") return current
 
+        if (json.length > 32_768) return current
         val incomingSeq = obj.optLong("stateSeq", obj.optLong("stateVersion", current.stateSeq))
         val phase = GamePhase.valueOf(obj.getString("phase"))
+        // M13: round identity gates every preserve-local fallback below.
+        // A checkpoint for a different round must never inherit the
+        // previous round's trump card/suit or opponent hands.
+        val incomingRound = obj.optInt("roundNumber", current.roundNumber)
+        val sameRound = incomingRound == current.roundNumber
         val dealerSeat = SeatId.valueOf(obj.getString("dealerSeat"))
         val namesObj = obj.optJSONObject("playerNames")
         val names = if (namesObj != null) {
             SeatId.entries.associateWith { seat ->
-                namesObj.optString(seat.name, current.playerNames[seat] ?: seat.name)
+                namesObj.optString(seat.name, current.playerNames[seat] ?: seat.name).take(OnlineProtocol.MAX_NAME_CHARS)
             }
         } else {
             current.playerNames
@@ -790,8 +833,8 @@ object DakSyncCodec {
         val teamsObj = obj.optJSONObject("teamNames")
         val teams = if (teamsObj != null) {
             mapOf(
-                TeamId.X to teamsObj.optString("X", current.teamNames[TeamId.X] ?: "Team X"),
-                TeamId.Y to teamsObj.optString("Y", current.teamNames[TeamId.Y] ?: "Team Y"),
+                TeamId.X to teamsObj.optString("X", current.teamNames[TeamId.X] ?: "Team X").take(32),
+                TeamId.Y to teamsObj.optString("Y", current.teamNames[TeamId.Y] ?: "Team Y").take(32),
             )
         } else {
             current.teamNames
@@ -825,19 +868,34 @@ object DakSyncCodec {
                             BidEntry(
                                 seat = seat,
                                 action = BidActionType.valueOf(e.getString("action")),
-                                amount = if (!e.has("amount") || e.isNull("amount")) null else e.getInt("amount"),
+                                amount = if (!e.has("amount") || e.isNull("amount")) {
+                                    null
+                                } else {
+                                    e.getInt("amount").takeIf { it in 7..13 }
+                                },
                                 isAutoSeven = e.optBoolean("isAutoSeven", false),
                             ),
                         )
                     }
                 }
             }
-            phase == GamePhase.DEALING_WAVE_1 -> emptyMap()
+            phase == GamePhase.DEALING_WAVE_1 || !sameRound -> emptyMap()
             else -> current.bids
         }
 
         val trumpObj = obj.optJSONObject("trump")
         val isRevealed = trumpObj?.optBoolean("isRevealed", false) ?: false
+        val incomingHiddenBy = trumpObj?.optString("hiddenBy")
+            ?.takeIf { it.isNotEmpty() && it != "null" }
+            ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
+        val incomingSuit = if (isRevealed) {
+            trumpObj?.optString("suit")?.takeIf { it.isNotEmpty() && it != "null" }
+                ?.let { runCatching { Suit.valueOf(it) }.getOrNull() }
+        } else {
+            // Suit is public only after reveal; a pre-reveal suit field
+            // is stale/crafted and must not leak into legal-card logic.
+            null
+        }
         val revealedCard = if (isRevealed && trumpObj?.has("revealedCard") == true) {
             decodeCardAny(trumpObj.get("revealedCard"))
         } else {
@@ -845,14 +903,30 @@ object DakSyncCodec {
         }
         val hasHiddenCard = trumpObj?.optBoolean("hasHiddenCard", false) ?: false
         val realRevealedCard = revealedCard?.takeIf { it.id != "hidden-masked" }
+        // M13: preserve a locally known real trump card ONLY when it is
+        // provably the same trump — same round, same hiddenBy seat, same
+        // reveal state (and same suit when revealed). Checkpoint-first /
+        // rejoin / new-round races previously carried the previous
+        // round's revealed trump into the new round, corrupting
+        // legal-card filtering. The bidder's own hidden card still
+        // survives: same round + hiddenBy == local seat matches.
+        val preservedTrumpCard = current.trump.hiddenCard
+            ?.takeIf { it.id != "hidden-masked" }
+            ?.takeIf {
+                sameRound &&
+                    incomingHiddenBy != null &&
+                    incomingHiddenBy == current.trump.hiddenBy &&
+                    isRevealed == current.trump.isRevealed &&
+                    (!isRevealed || incomingSuit == null || incomingSuit == it.suit)
+            }
         val placeholderHidden = when {
             realRevealedCard != null -> realRevealedCard
-            // Revealed but card not in this checkpoint: keep any already
-            // known real card, else stay masked face-down until the
-            // authoritative card arrives — never show a wrong trump.
-            isRevealed -> current.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
+            // Revealed but card not in this checkpoint: keep the same
+            // trump if already known, else stay masked face-down until
+            // the authoritative card arrives — never show a wrong trump.
+            isRevealed -> preservedTrumpCard
                 ?: Card(id = "hidden-masked", suit = Suit.SPADES, rank = 2)
-            hasHiddenCard -> current.trump.hiddenCard?.takeIf { it.id != "hidden-masked" }
+            hasHiddenCard -> preservedTrumpCard
                 ?: Card(id = "hidden-masked", suit = Suit.SPADES, rank = 2)
             else -> null
         }
@@ -860,7 +934,7 @@ object DakSyncCodec {
         val parsedTrickNumber = obj.optInt("trickNumber", 0)
         val trumpState = TrumpState(
             hiddenCard = placeholderHidden,
-            hiddenBy = trumpObj?.optString("hiddenBy")?.takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
+            hiddenBy = incomingHiddenBy,
             isRevealed = isRevealed,
             revealedBy = trumpObj?.optString("revealedBy")?.takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
             revealedOnTrick = if (trumpObj != null && trumpObj.has("revealedOnTrick") && !trumpObj.isNull("revealedOnTrick")) {
@@ -874,7 +948,7 @@ object DakSyncCodec {
                 ?: RevealStage.NONE,
             isAnimatingReveal = false,
             cardInCenterSlot = trumpObj?.optBoolean("cardInCenterSlot", false) ?: false,
-            suit = trumpObj?.optString("suit")?.takeIf { it.isNotEmpty() && it != "null" }?.let(Suit::valueOf),
+            suit = incomingSuit ?: preservedTrumpCard?.takeIf { isRevealed }?.suit,
         )
 
         val centerMap = mutableMapOf<Int, Card>()
@@ -893,7 +967,7 @@ object DakSyncCodec {
         val seenPlaySeats = mutableSetOf<Int>()
         val playsArr = obj.optJSONArray("plays") ?: obj.optJSONArray("currentTrickPlays")
         playsArr?.let { arr ->
-            for (i in 0 until arr.length()) {
+            for (i in 0 until minOf(arr.length(), 4)) {
                 val item = arr.getJSONObject(i)
                 val seatStr = item.optString("s").ifBlank { item.getString("seat") }
                 val seat = SeatId.valueOf(seatStr)
@@ -923,7 +997,7 @@ object DakSyncCodec {
         val historyArr = obj.optJSONArray("roundHistory")
         val history = if (historyArr != null) {
             mutableListOf<RoundHistoryEntry>().apply {
-                for (i in 0 until historyArr.length()) {
+                for (i in maxOf(0, historyArr.length() - 100) until historyArr.length()) {
                     val h = historyArr.getJSONObject(i)
                     add(
                         RoundHistoryEntry(
@@ -944,7 +1018,7 @@ object DakSyncCodec {
         val lastTrick = obj.optJSONObject("lastCompletedTrick")?.let { lt ->
             val ltPlays = mutableListOf<TrickPlay>()
             val arr = lt.getJSONArray("plays")
-            for (i in 0 until arr.length()) {
+            for (i in 0 until minOf(arr.length(), 4)) {
                 val p = arr.getJSONObject(i)
                 val seatStr = p.optString("s").ifBlank { p.getString("seat") }
                 val rawCard = if (p.has("c")) p.get("c") else p.get("card")
@@ -957,12 +1031,12 @@ object DakSyncCodec {
                 winnerSeat = SeatId.valueOf(lt.getString("winnerSeat")),
                 winningTeam = TeamId.valueOf(lt.getString("winningTeam")),
             )
-        } ?: if (phase == GamePhase.DEALING_WAVE_1) null else current.lastCompletedTrick
+        } ?: if (phase == GamePhase.DEALING_WAVE_1 || !sameRound) null else current.lastCompletedTrick
 
         val activeTurnSeat = obj.optString("activeTurnSeat")
             .takeIf { it.isNotEmpty() && it != "null" }
             ?.let { runCatching { SeatId.valueOf(it) }.getOrNull() }
-        val roundNumber = obj.optInt("roundNumber", current.roundNumber)
+        val roundNumber = incomingRound
         val trickNumber = obj.optInt("trickNumber", 0)
         val isTrickResolving = obj.optBoolean("isTrickResolving", trickRes != null)
         val rawDeadline = obj.optLong("turnDeadlineEpochMs", 0L)
@@ -1001,14 +1075,14 @@ object DakSyncCodec {
             ?.let { runCatching { TeamId.valueOf(it) }.getOrNull() }
         val rematchVotes = mutableSetOf<SeatId>().apply {
             obj.optJSONArray("rematchVotes")?.let { arr ->
-                for (i in 0 until arr.length()) {
+                for (i in 0 until minOf(arr.length(), 4)) {
                     runCatching { SeatId.valueOf(arr.getString(i)) }.getOrNull()?.let { add(it) }
                 }
             }
         }
         val remoteHumans = obj.optJSONArray("remoteHumanSeats")?.let { arr ->
             mutableSetOf<SeatId>().apply {
-                for (i in 0 until arr.length()) {
+                for (i in 0 until minOf(arr.length(), 4)) {
                     runCatching { SeatId.valueOf(arr.getString(i)) }.getOrNull()?.let { add(it) }
                 }
             }
@@ -1071,9 +1145,29 @@ object DakSyncCodec {
             peerDisconnectDeadlinesMs = deadlinesMap,
             lastCompletedTrick = lastTrick,
             turnTimer = timer,
-            hands = current.hands.toMutableMap().apply {
-                // Keep local seat's private hand untouched
-                this[localSeat] = current.hands[localSeat].orEmpty()
+            hands = SeatId.entries.associateWith { seat ->
+                // M13: a guest only ever knows its OWN hand. Other seats
+                // are cleared, never inherited — inheriting them carried
+                // stale opponent hands (demoted host, previous round,
+                // offline state) into this round's pure sync/migration.
+                // The local hand survives a same-round checkpoint; on a
+                // new round it survives only at a size the new round can
+                // already have dealt (private hand may land first),
+                // otherwise it is last round's leftovers and is cleared
+                // until the versioned private hand arrives.
+                if (seat != localSeat) {
+                    emptyList()
+                } else {
+                    val localHand = current.hands[localSeat].orEmpty()
+                    val plausibleNewRoundSize = when (phase) {
+                        GamePhase.DEALING_WAVE_1, GamePhase.BIDDING -> localHand.size == 5
+                        GamePhase.HIDE_TRUMP -> localHand.size in 4..5
+                        GamePhase.DEALING_WAVE_2, GamePhase.DEALING_WAVE_3,
+                        GamePhase.TRICK_PLAY -> localHand.size in 9..13
+                        else -> false
+                    }
+                    if (sameRound || plausibleNewRoundSize) localHand else emptyList()
+                }
             },
         )
     }.getOrDefault(current)
@@ -2307,6 +2401,7 @@ object DakSyncCodec {
     }
 
     fun decodeAuthorityMove(json: String): AuthorityMove? = runCatching {
+        if (json.length > OnlineProtocol.MAX_PACKET_BYTES) return null
         val obj = JSONObject(json)
         val t = obj.optString("t")
         if (t.isBlank()) return null
@@ -2318,7 +2413,8 @@ object DakSyncCodec {
                     for (idx in 0..3) {
                         val raw = wObj.optString(idx.toString())
                         if (raw.isNotBlank()) {
-                            w1[idx] = raw.split(',').mapNotNull { decodeShortCardCode(it) }
+                            w1[idx] = raw.split(',').take(5)
+                                .mapNotNull { decodeShortCardCode(it) }
                         }
                     }
                 }
@@ -2326,59 +2422,62 @@ object DakSyncCodec {
                 obj.optJSONObject("pn")?.let { pObj ->
                     for (idx in 0..3) {
                         val name = pObj.optString(idx.toString())
-                        if (name.isNotBlank()) pn[idx] = name
+                        if (name.isNotBlank()) pn[idx] = name.take(OnlineProtocol.MAX_NAME_CHARS)
                     }
                 }
                 val rh = mutableSetOf<Int>()
                 obj.optJSONArray("rh")?.let { arr ->
-                    for (i in 0 until arr.length()) rh.add(arr.getInt(i))
+                    for (i in 0 until minOf(arr.length(), 4)) {
+                        arr.getInt(i).takeIf { it in 0..3 }?.let { rh.add(it) }
+                    }
                 }
                 AuthorityMove.RoundDeal(
-                    round = obj.optInt("r", 1),
-                    dealerIndex = obj.optInt("d", 0),
-                    hostSeatIndex = obj.optInt("hs", 0),
+                    round = obj.optInt("r", 1).coerceIn(1, 10_000),
+                    dealerIndex = obj.optInt("d", 0).coerceIn(0, 3),
+                    hostSeatIndex = obj.optInt("hs", 0).coerceIn(0, 3),
                     keepHistory = obj.optBoolean("kh", false),
                     wave1BySeatIndex = w1,
                     playerNamesBySeatIndex = pn,
-                    teamXName = obj.optString("tx", "Team X"),
-                    teamYName = obj.optString("ty", "Team Y"),
+                    teamXName = obj.optString("tx", "Team X").take(32),
+                    teamYName = obj.optString("ty", "Team Y").take(32),
                     remoteHumanIndices = rh,
                     seq = seq,
                     targetScore = obj.optInt("ts", 0).let { if (it > 0) it.coerceIn(15, 500) else 0 },
                 )
             }
             "BID" -> AuthorityMove.Bid(
-                seatIndex = obj.getInt("s"),
-                bid = obj.getInt("b"),
+                seatIndex = obj.getInt("s").takeIf { it in 0..3 } ?: return null,
+                bid = obj.getInt("b").takeIf { it in 7..13 } ?: return null,
                 seq = seq,
             )
             "PASS" -> AuthorityMove.Pass(
-                seatIndex = obj.getInt("s"),
+                seatIndex = obj.getInt("s").takeIf { it in 0..3 } ?: return null,
                 seq = seq,
             )
             "HIDE" -> AuthorityMove.HideTrump(
-                seatIndex = obj.getInt("s"),
+                seatIndex = obj.getInt("s").takeIf { it in 0..3 } ?: return null,
                 seq = seq,
             )
             "W23" -> AuthorityMove.Wave23Deal(
-                round = obj.optInt("r", 1),
-                cards32 = obj.optString("c").split(',').mapNotNull { decodeShortCardCode(it) },
+                round = obj.optInt("r", 1).coerceIn(1, 10_000),
+                cards32 = obj.optString("c").split(',').take(32)
+                    .mapNotNull { decodeShortCardCode(it) },
                 seq = seq,
             )
             "PLAY" -> AuthorityMove.PlayCard(
-                seatIndex = obj.getInt("s"),
-                cardCode = obj.getString("c"),
+                seatIndex = obj.getInt("s").takeIf { it in 0..3 } ?: return null,
+                cardCode = obj.getString("c").take(8),
                 isShowTrump = obj.optBoolean("st", false),
                 seq = seq,
             )
             "SHOW" -> AuthorityMove.ShowTrump(
-                seatIndex = obj.getInt("s"),
-                hiddenCardCode = obj.getString("c"),
+                seatIndex = obj.getInt("s").takeIf { it in 0..3 } ?: return null,
+                hiddenCardCode = obj.getString("c").take(8),
                 seq = seq,
             )
             "HOST_MIG" -> AuthorityMove.HostMigrate(
-                newHostSeatIndex = obj.getInt("hs"),
-                newHostId = obj.getString("hid"),
+                newHostSeatIndex = obj.getInt("hs").takeIf { it in 0..3 } ?: return null,
+                newHostId = obj.getString("hid").take(128),
                 seq = seq,
             )
             else -> null
@@ -2451,6 +2550,7 @@ object DakSyncCodec {
      * Decodes a compact `< 60 byte` `EngineAction` wire packet (plus its monotonic `seq` number).
      */
     fun decodeEngineAction(json: String): Pair<Long, EngineAction>? = runCatching {
+        if (json.length > OnlineProtocol.MAX_PACKET_BYTES) return null
         val obj = JSONObject(json)
         val t = obj.optString("t")
         if (t.isBlank()) return null
@@ -2458,20 +2558,20 @@ object DakSyncCodec {
         val action: EngineAction = when (t) {
             "SR" -> EngineAction.StartRound(
                 seed = obj.getLong("sd"),
-                dealerSeat = obj.optInt("d", 0),
-                roundNumber = obj.optInt("r", 1),
+                dealerSeat = obj.optInt("d", 0).coerceIn(0, 3),
+                roundNumber = obj.optInt("r", 1).coerceIn(1, 10_000),
                 targetScore = obj.optInt("ts", 0).let { if (it > 0) it.coerceIn(15, 500) else 0 },
                 keepHistory = obj.optBoolean("kh", obj.optInt("r", 1) > 1),
             )
             "BID" -> EngineAction.PlaceBid(
-                seat = obj.getInt("s"),
-                bidAmount = obj.getInt("b"),
+                seat = obj.getInt("s").takeIf { it in 0..3 } ?: return null,
+                bidAmount = obj.getInt("b").takeIf { it in 7..13 } ?: return null,
             )
             "PASS" -> EngineAction.PassBid(
-                seat = obj.getInt("s"),
+                seat = obj.getInt("s").takeIf { it in 0..3 } ?: return null,
             )
             "TRUMP" -> {
-                val seat = obj.getInt("s")
+                val seat = obj.getInt("s").takeIf { it in 0..3 } ?: return null
                 val cardToken = obj.optString("c")
                 val card = if (cardToken.isNotBlank()) decodeShortCardCode(cardToken) else null
                 val suit = card?.suit
@@ -2484,10 +2584,10 @@ object DakSyncCodec {
                 )
             }
             "SHOW" -> EngineAction.RevealTrump(
-                seat = obj.getInt("s"),
+                seat = obj.getInt("s").takeIf { it in 0..3 } ?: return null,
             )
             "PLAY" -> {
-                val seat = obj.getInt("s")
+                val seat = obj.getInt("s").takeIf { it in 0..3 } ?: return null
                 val card = decodeShortCardCode(obj.getString("c")) ?: return null
                 EngineAction.PlayCard(
                     seat = seat,
@@ -2509,7 +2609,9 @@ object DakSyncCodec {
     fun decodeEngineActionHistory(json: String?): List<EngineAction> {
         if (json.isNullOrBlank()) return emptyList()
         return runCatching {
+            if (json.length > 262_144) return emptyList()
             val arr = JSONArray(json)
+            if (arr.length() > 5_000) return emptyList()
             val result = ArrayList<EngineAction>(arr.length())
             for (i in 0 until arr.length()) {
                 decodeEngineAction(arr.getString(i))?.second?.let { result.add(it) }
@@ -2542,9 +2644,16 @@ object DakSyncCodec {
         put("rank", card.rank)
     }
 
-    private fun decodeCard(obj: JSONObject): Card = Card(
-        id = obj.getString("id"),
-        suit = Suit.valueOf(obj.getString("suit")),
-        rank = obj.getInt("rank"),
-    )
+    private fun decodeCard(obj: JSONObject): Card {
+        val suit = Suit.valueOf(obj.getString("suit"))
+        val rank = obj.getInt("rank").takeIf { it in 2..14 }
+            ?: throw IllegalArgumentException("rank out of range")
+        // Id is derived, never trusted: a crafted id could duplicate a
+        // real card or break hand identity checks. The one exception is
+        // the masked-trump placeholder in offline saves, which must
+        // stay masked (never become a real 2 of spades) on restore.
+        val rawId = obj.optString("id")
+        val id = if (rawId == "hidden-masked") rawId else "${suit.name.lowercase()}-$rank"
+        return Card(id = id, suit = suit, rank = rank)
+    }
 }

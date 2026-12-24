@@ -225,7 +225,7 @@ class OnlineProtocolTest {
         val known = card(Suit.HEARTS, 9)
         val guestKnown = DakUiState(
             phase = GamePhase.TRICK_PLAY,
-            trump = TrumpState(hiddenCard = known, isRevealed = true, suit = Suit.HEARTS),
+            trump = TrumpState(hiddenCard = known, hiddenBy = SeatId.NORTH, isRevealed = true, suit = Suit.HEARTS),
         )
         val mergedKnown = DakSyncCodec.applySanitizedPublicState(guestKnown, json, SeatId.SOUTH)
         assertEquals(known.id, mergedKnown.trump.hiddenCard?.id)
@@ -235,6 +235,131 @@ class OnlineProtocolTest {
         )
         assertEquals("hidden-masked", mergedUnknown.trump.hiddenCard?.id)
         assertEquals(Suit.HEARTS, mergedUnknown.trump.suit)
+    }
+
+
+    @Test
+    fun guestPacketTokenBucketBoundsFloodButAllowsReconnectFlush() {
+        val bucket = OnlineProtocol.newGuestPacketBucket()
+        // Reconnect flush (pending queue 8) + normal moves fit capacity.
+        repeat(16) { assertTrue(bucket.tryAcquire(1_000L)) }
+        // Flood beyond capacity is dropped, not dispatched.
+        assertFalse(bucket.tryAcquire(1_000L))
+        assertFalse(bucket.tryAcquire(1_100L))
+        // Refill: 1 token per 500ms, far above human turn pace.
+        assertTrue(bucket.tryAcquire(1_500L))
+        assertFalse(bucket.tryAcquire(1_500L))
+        // Idle time refills only up to capacity.
+        repeat(16) { assertTrue(bucket.tryAcquire(100_000L)) }
+        assertFalse(bucket.tryAcquire(100_000L))
+    }
+
+    @Test
+    fun privateHandVersionDropsStaleReplay() {
+        val hand = listOf(card(Suit.SPADES, 14))
+        val json = DakSyncCodec.encodePrivateHand(SeatId.WEST, hand, round = 3, handVersion = 42L)
+        assertEquals(42L, DakSyncCodec.extractPrivateHandVersion(json))
+        assertTrue(OnlineProtocol.isPrivateHandVersionFresh(42L, 41L))
+        assertFalse(OnlineProtocol.isPrivateHandVersionFresh(42L, 42L))
+        assertFalse(OnlineProtocol.isPrivateHandVersionFresh(41L, 42L))
+        // Legacy unversioned hands still apply under the round check.
+        val legacy = DakSyncCodec.encodePrivateHand(SeatId.WEST, hand, round = 3)
+        assertEquals(0L, DakSyncCodec.extractPrivateHandVersion(legacy))
+        assertTrue(OnlineProtocol.isPrivateHandVersionFresh(0L, 42L))
+        // Oversized / duplicate-card hands never replace a real hand.
+        val huge = (1..14).joinToString(",") { "\"spades-${(it % 13) + 2}\"" }
+        assertNull(
+            DakSyncCodec.decodePrivateHand(
+                "{\"type\":\"PRIVATE_HAND\",\"seat\":\"WEST\",\"cards\":[$huge]}",
+            ),
+        )
+        val dup = DakSyncCodec.decodePrivateHand(
+            "{\"type\":\"PRIVATE_HAND\",\"seat\":\"WEST\"," +
+                "\"cards\":[\"spades-14\",\"spades-14\"]}",
+        )
+        assertEquals(1, dup!!.second.size)
+    }
+
+    @Test
+    fun checkpointNeverCarriesTrumpOrHandsAcrossRounds() {
+        // Round 2 checkpoint: trump hidden by NORTH, not revealed.
+        val hostState = DakUiState(
+            phase = GamePhase.TRICK_PLAY,
+            roundNumber = 2,
+            trump = TrumpState(
+                hiddenCard = card(Suit.CLUBS, 8),
+                hiddenBy = SeatId.NORTH,
+                isRevealed = false,
+            ),
+        )
+        val json = DakSyncCodec.encodeSanitizedPublicState(hostState)
+        // Guest still holding round 1's revealed trump + opponent hands.
+        val staleGuest = DakUiState(
+            phase = GamePhase.ROUND_SUMMARY,
+            roundNumber = 1,
+            trump = TrumpState(
+                hiddenCard = card(Suit.HEARTS, 14),
+                hiddenBy = SeatId.NORTH,
+                isRevealed = true,
+                suit = Suit.HEARTS,
+            ),
+            hands = mapOf(
+                SeatId.SOUTH to listOf(card(Suit.SPADES, 7)),
+                SeatId.NORTH to listOf(card(Suit.DIAMONDS, 9)),
+            ),
+        )
+        val merged = DakSyncCodec.applySanitizedPublicState(staleGuest, json, SeatId.SOUTH)
+        // Previous trump is masked, suit cleared, opponent hand cleared,
+        // and the stale 1-card local hand does not survive into round 2.
+        assertEquals("hidden-masked", merged.trump.hiddenCard?.id)
+        assertNull(merged.trump.suit)
+        assertTrue(merged.hands[SeatId.NORTH].orEmpty().isEmpty())
+        assertTrue(merged.hands[SeatId.SOUTH].orEmpty().isEmpty())
+    }
+
+    @Test
+    fun checkpointPreservesBidderOwnHiddenTrumpSameRound() {
+        val hostState = DakUiState(
+            phase = GamePhase.TRICK_PLAY,
+            roundNumber = 2,
+            trump = TrumpState(
+                hiddenCard = card(Suit.CLUBS, 8),
+                hiddenBy = SeatId.SOUTH,
+                isRevealed = false,
+            ),
+        )
+        val json = DakSyncCodec.encodeSanitizedPublicState(hostState)
+        val bidderGuest = DakUiState(
+            phase = GamePhase.TRICK_PLAY,
+            roundNumber = 2,
+            trump = TrumpState(
+                hiddenCard = card(Suit.CLUBS, 8),
+                hiddenBy = SeatId.SOUTH,
+                isRevealed = false,
+            ),
+            hands = mapOf(SeatId.SOUTH to List(12) { card(Suit.SPADES, it + 2) }),
+        )
+        val merged = DakSyncCodec.applySanitizedPublicState(bidderGuest, json, SeatId.SOUTH)
+        assertEquals("clubs-8", merged.trump.hiddenCard?.id)
+        assertEquals(12, merged.hands[SeatId.SOUTH].orEmpty().size)
+    }
+
+    @Test
+    fun codecDecodeCapsPeerSuppliedFields() {
+        val longName = "x".repeat(500)
+        val packet = DakSyncCodec.decodeClientPacket(
+            "{\"type\":\"JOIN_HELLO\",\"playerId\":\"p1\"," +
+                "\"playerName\":\"$longName\",\"avatarBase64\":\"${"a".repeat(40_000)}\"}",
+        ) as DakSyncCodec.ClientPacket.JoinHello
+        assertEquals(OnlineProtocol.MAX_NAME_CHARS, packet.playerName.length)
+        assertNull(packet.avatarBase64)
+        val chat = DakSyncCodec.decodeClientPacket(
+            "{\"type\":\"QUICK_CHAT\",\"seat\":\"WEST\",\"text\":\"$longName\"}",
+        ) as DakSyncCodec.ClientPacket.QuickChat
+        assertEquals(OnlineProtocol.MAX_QUICK_CHAT_CHARS, chat.text.length)
+        // Out-of-range seat/bid authority moves are rejected outright.
+        assertNull(DakSyncCodec.decodeAuthorityMove("{\"t\":\"BID\",\"s\":9,\"b\":8,\"seq\":1}"))
+        assertNull(DakSyncCodec.decodeAuthorityMove("{\"t\":\"BID\",\"s\":1,\"b\":99,\"seq\":1}"))
     }
 
     @Test
