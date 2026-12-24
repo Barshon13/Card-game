@@ -10,6 +10,9 @@ import androidx.compose.runtime.Immutable
 import com.barshon.dak.BuildConfig
 import com.barshon.dak.data.AvatarLimits
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -90,7 +93,7 @@ data class RemoteAdConfig(
         get() = isBannerEnabled || isInterstitialEnabled || isRewardedEnabled
 
     val hasValidClickUrl: Boolean
-        get() = isSafeHttpUrl(clickUrl)
+        get() = isSafeHttpsUrl(clickUrl)
 
     /** Serializes back to the `remote-ads.json` shape for last-known-good caching. */
     fun toJsonString(): String = JSONObject()
@@ -136,19 +139,49 @@ data class RemoteAdConfig(
         const val DEFAULT_REWARDED_DAILY_CAP = 8
 
         /**
-         * Clamps a remote `rewardedCooldownSec`: missing/invalid falls back
-         * to the default via the caller's fallback; an explicit 0 is
-         * honored (cooldown off), absurd values clamp to one day.
+         * Sane floor for a remote `rewardedCooldownSec`. The settled
+         * default stays [DEFAULT_REWARDED_COOLDOWN_SEC] (900s); a remote
+         * value may lower it for testing but never to 0, which would
+         * remove the IVT minimum gap entirely.
+         */
+        const val MIN_REWARDED_COOLDOWN_SEC = 60
+
+        /** Sane ceiling for a remote `rewardedDailyCap` (settled default 8). */
+        const val MAX_REWARDED_DAILY_CAP = 20
+
+        /**
+         * Clamps a remote `rewardedCooldownSec` into
+         * [MIN_REWARDED_COOLDOWN_SEC]..one day. Missing/invalid falls
+         * back to the default via the caller's fallback.
          */
         fun sanitizeRewardedCooldownSec(raw: Long): Int =
-            raw.coerceIn(0L, 86_400L).toInt()
+            raw.coerceIn(MIN_REWARDED_COOLDOWN_SEC.toLong(), 86_400L).toInt()
 
         /**
          * Clamps a remote `rewardedDailyCap`. Fail-safe: a non-positive
-         * value means the default cap, never "unlimited".
+         * value means the default cap, never "unlimited", and no remote
+         * value may raise it past [MAX_REWARDED_DAILY_CAP].
          */
         fun sanitizeRewardedDailyCap(raw: Long): Int =
-            if (raw <= 0L) DEFAULT_REWARDED_DAILY_CAP else raw.coerceAtMost(100L).toInt()
+            if (raw <= 0L) DEFAULT_REWARDED_DAILY_CAP
+            else raw.coerceAtMost(MAX_REWARDED_DAILY_CAP.toLong()).toInt()
+
+        /**
+         * Dak's own AdMob publisher prefix. A remote config (GitHub JSON,
+         * RTDB adminConfig, Remote Config JSON, or the cache) may only
+         * ever point placements at this publisher: a typo or a compromised
+         * config naming another publisher would divert revenue, so any
+         * other unit ID is dropped to blank (placement fail-closed off).
+         */
+        const val AD_UNIT_PUBLISHER_PREFIX = "ca-app-pub-5199665754619722/"
+
+        /** [raw] if it is a Dak-publisher ad unit ID, else blank. */
+        fun sanitizeAdUnitId(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (!trimmed.startsWith(AD_UNIT_PUBLISHER_PREFIX)) return ""
+            val suffix = trimmed.removePrefix(AD_UNIT_PUBLISHER_PREFIX)
+            return if (suffix.length in 6..20 && suffix.all { it.isDigit() }) trimmed else ""
+        }
 
         const val DEFAULT_UPDATE_TITLE = "Update Available"
         const val DEFAULT_UPDATE_MESSAGE =
@@ -250,12 +283,17 @@ data class RemoteAdConfig(
                 updateMessage = candidate.updateMessage,
             )
 
-        fun isSafeHttpUrl(raw: String?): Boolean {
+        /**
+         * Sponsor image/click URLs are https-only: cleartext is blocked
+         * by the manifest anyway, so an http sponsor URL could only ever
+         * fail (image) or downgrade the click. Pure JVM parsing so the
+         * rule is unit-testable.
+         */
+        fun isSafeHttpsUrl(raw: String?): Boolean {
             val trimmed = raw?.trim().orEmpty()
-            if (trimmed.isEmpty()) return false
-            val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
-            val scheme = uri.scheme?.lowercase()
-            return (scheme == "https" || scheme == "http") && !uri.host.isNullOrBlank()
+            if (trimmed.isEmpty() || trimmed.length > 2048) return false
+            val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+            return uri.scheme?.lowercase() == "https" && !uri.host.isNullOrBlank()
         }
     }
 }
@@ -298,6 +336,19 @@ object RemoteAdsManager {
     private const val ADMIN_CONFIG_TIMEOUT_MS = 4_000L
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 5_000
+
+    /**
+     * Per-stage fetch caps. Every stage (RTDB adminConfig, GitHub
+     * remote-ads.json, Firebase Remote Config fallback) is bounded at
+     * ~5s so a hung stage can never hold [fetchMutex] — and with it the
+     * kill-switch / force-update config — for the whole process. The
+     * overall cap is only a backstop above the sum of the stages.
+     */
+    private const val GITHUB_FETCH_TIMEOUT_MS = 5_000L
+    private const val OVERALL_FETCH_TIMEOUT_MS = 20_000L
+
+    /** Hard cap on a config body; the real JSON is ~1 KB. */
+    const val MAX_CONFIG_BODY_BYTES = 64 * 1024
     private const val MAX_IMAGE_BYTES = 1_500_000
     private const val PREFS_NAME = "dak_remote_ads"
     private const val PREF_KEY_LAST_KNOWN_GOOD = "last_known_good_config_json"
@@ -320,7 +371,41 @@ object RemoteAdsManager {
      */
     val configLoaded: StateFlow<Boolean> = _configLoaded.asStateFlow()
 
+    /**
+     * Milliseconds since the last successful config fetch this process,
+     * or null when none has succeeded yet (cache/defaults only). Used by
+     * the show-time kill-switch recheck: a long-lived foreground session
+     * must not keep serving ads on an arbitrarily old config.
+     */
+    fun configAgeMs(): Long? {
+        val last = lastSuccessfulFetchElapsedMs
+        if (last <= 0L) return null
+        return (SystemClock.elapsedRealtime() - last).coerceAtLeast(0L)
+    }
+
+    /**
+     * Show-time / periodic staleness recheck, bounded: no-op while the
+     * last successful fetch is inside the reuse window, otherwise one
+     * single-flight [fetchConfig] in the background (itself stage-capped,
+     * see [GITHUB_FETCH_TIMEOUT_MS]). Never blocks the ad show that
+     * triggered it — the current show uses the last known config and the
+     * next show/banner refresh sees the kill-switch. The RTDB
+     * adminConfig listener already applies admin changes instantly;
+     * this covers the GitHub/Remote-Config fallback path.
+     */
+    fun refreshIfStaleAsync(context: Context) {
+        val age = configAgeMs()
+        if (age != null && age < FETCH_REUSE_WINDOW_MS) return
+        val appContext = context.applicationContext
+        refreshScope.launch {
+            runCatching { fetchConfig(appContext) }
+        }
+    }
+
     private val fetchMutex = Mutex()
+
+    /** Fire-and-forget scope for show-time staleness rechecks. */
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var lastSuccessfulFetchElapsedMs: Long = 0L
@@ -389,6 +474,15 @@ object RemoteAdsManager {
      */
     suspend fun fetchConfig(context: Context? = null): RemoteAdConfig {
         if (context != null) initialize(context)
+        // Backstop: even if a stage misbehaves past its own cap, the
+        // mutex is released and the current config is kept instead of
+        // locking config (kill-switch/force-update) process-wide.
+        return withTimeoutOrNull(OVERALL_FETCH_TIMEOUT_MS) {
+            fetchConfigLocked(context)
+        } ?: _config.value
+    }
+
+    private suspend fun fetchConfigLocked(context: Context?): RemoteAdConfig {
         return fetchMutex.withLock {
             val now = SystemClock.elapsedRealtime()
             if (_configLoaded.value &&
@@ -407,8 +501,10 @@ object RemoteAdsManager {
                     persistLastKnownGood(context, adminFetched)
                     return@withContext adminFetched
                 }
-                // 2) GitHub remote-ads.json fallback.
-                val fetched = runCatching {
+                // 2) GitHub remote-ads.json fallback, stage-capped so a
+                // trickling/hung response cannot hold the fetch mutex.
+                val fetched = withTimeoutOrNull(GITHUB_FETCH_TIMEOUT_MS) {
+                    runCatching {
                     val conn = (URL(REMOTE_ADS_URL).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = CONNECT_TIMEOUT_MS
@@ -421,14 +517,32 @@ object RemoteAdsManager {
                         if (conn.responseCode !in 200..299) {
                             error("HTTP ${conn.responseCode}")
                         }
-                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        if (conn.contentLength > MAX_CONFIG_BODY_BYTES) {
+                            error("config body too large")
+                        }
+                        val body = conn.inputStream.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                total += read
+                                if (total > MAX_CONFIG_BODY_BYTES) {
+                                    error("config body too large")
+                                }
+                                out.write(buf, 0, read)
+                            }
+                            out.toString(Charsets.UTF_8.name())
+                        }
                         // Throws on malformed JSON: treated as fetch failure,
                         // keeping the last-known-good / all-off config.
                         parseJson(body)
                     } finally {
                         conn.disconnect()
                     }
-                }.getOrNull()
+                    }.getOrNull()
+                }
 
                 if (fetched != null) {
                     lastSuccessfulFetchElapsedMs = SystemClock.elapsedRealtime()
@@ -558,7 +672,7 @@ object RemoteAdsManager {
     }
 
     suspend fun fetchAdImageBitmap(imageUrl: String): Bitmap? = withContext(Dispatchers.IO) {
-        if (!RemoteAdConfig.isSafeHttpUrl(imageUrl)) return@withContext null
+        if (!RemoteAdConfig.isSafeHttpsUrl(imageUrl)) return@withContext null
         runCatching {
             val conn = (URL(imageUrl.trim()).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -607,7 +721,7 @@ object RemoteAdsManager {
     }
 
     fun openSponsorLink(context: Context, clickUrl: String) {
-        if (!RemoteAdConfig.isSafeHttpUrl(clickUrl)) return
+        if (!RemoteAdConfig.isSafeHttpsUrl(clickUrl)) return
         runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clickUrl.trim())).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -623,10 +737,16 @@ object RemoteAdsManager {
      * ads on". Throws on malformed JSON; callers keep the previous config.
      */
     internal fun parseJson(raw: String): RemoteAdConfig {
+        // Body size cap for every source (GitHub, RTDB snapshot JSON,
+        // Remote Config JSON, cache): an oversized payload is treated
+        // as malformed and the previous config is kept.
+        require(raw.length <= MAX_CONFIG_BODY_BYTES) { "config body too large" }
         val obj = JSONObject(raw)
-        val bannerId = obj.optString("bannerAdUnitId", "").trim()
-        val interstitialId = obj.optString("interstitialAdUnitId", "").trim()
-        val rewardedId = obj.optString("rewardedAdUnitId", "").trim()
+        // Publisher-validated: foreign/typo unit IDs drop to blank.
+        val bannerId = RemoteAdConfig.sanitizeAdUnitId(obj.optString("bannerAdUnitId", ""))
+        val interstitialId =
+            RemoteAdConfig.sanitizeAdUnitId(obj.optString("interstitialAdUnitId", ""))
+        val rewardedId = RemoteAdConfig.sanitizeAdUnitId(obj.optString("rewardedAdUnitId", ""))
 
         val bannerEnabled = obj.optBoolean("bannerEnabled", false)
         val showBannerOnHome = obj.optBoolean("showBannerOnHome", false)
@@ -684,8 +804,11 @@ object RemoteAdsManager {
             updateMessage = updateMessage,
             title = obj.optString("title", "").trim().take(60),
             subtitle = obj.optString("subtitle", "").trim().take(90),
-            imageUrl = obj.optString("imageUrl", "").trim(),
-            clickUrl = obj.optString("clickUrl", "").trim(),
+            // Sponsor URLs are https-only; anything else drops to blank.
+            imageUrl = obj.optString("imageUrl", "").trim()
+                .takeIf { RemoteAdConfig.isSafeHttpsUrl(it) }.orEmpty(),
+            clickUrl = obj.optString("clickUrl", "").trim()
+                .takeIf { RemoteAdConfig.isSafeHttpsUrl(it) }.orEmpty(),
             showOnHome = obj.optBoolean("showOnHome", false),
             showAfterMatch = obj.optBoolean("showAfterMatch", false),
             // Admin announcement/maintenance: nested {enabled,text|message}

@@ -45,6 +45,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.ConsentManager
@@ -93,6 +96,10 @@ fun AdMobBannerBar(
     LaunchedEffect(eligible, isAdsInitialized) {
         if (eligible && !isAdsInitialized) {
             AdManager.initializeIfAllowed(context)
+        }
+        if (eligible) {
+            // Kill-switch recheck while the banner sits on Home.
+            RemoteAdsManager.refreshIfStaleAsync(context)
         }
     }
     if (!eligible) {
@@ -172,6 +179,21 @@ fun AdMobBannerBar(
         if (canRequestAds && isAdsInitialized) {
             adView.loadAd(AdRequest.Builder().build())
         }
+    }
+
+    // Banner lifecycle: pause/resume with the host lifecycle so the
+    // AdView does not refresh while backgrounded.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(adView, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> runCatching { adView.pause() }
+                Lifecycle.Event.ON_RESUME -> runCatching { adView.resume() }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(adView) {

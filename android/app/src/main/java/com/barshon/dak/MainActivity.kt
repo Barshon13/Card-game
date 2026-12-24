@@ -42,14 +42,19 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.barshon.dak.engine.BackgroundSong
 import com.barshon.dak.engine.BidActionType
 import com.barshon.dak.engine.Card
 import com.barshon.dak.engine.DakGameViewModel
 import com.barshon.dak.engine.GamePhase
 import com.barshon.dak.engine.MatchMode
+import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.AdMobManager
@@ -341,6 +346,28 @@ fun DakGameRoot(
             .onFailure { Log.w("DakMain", "fetchUpdateConfig failed: ${it.message}") }
     }
 
+    // Periodic foreground config refresh (bounded by fetchConfig's
+    // reuse window + stage timeouts): a long-lived foreground session
+    // picks up the ads kill-switch / force-update config without a
+    // restart or a background/foreground cycle. The RTDB adminConfig
+    // listener is instant; this covers the GitHub/RC fallback path.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                delay(5 * 60_000L)
+                runCatching { UpdateManager.fetchUpdateConfig(context) }
+                    .onFailure { Log.w("DakMain", "periodic config refresh failed: ${it.message}") }
+            }
+        }
+    }
+
+    // Flexible updates must never auto-restart over a live match.
+    LaunchedEffect(state.phase) {
+        UpdateManager.isMatchActive =
+            state.phase != GamePhase.TITLE && state.phase != GamePhase.MATCH_OVER
+    }
+
     // Consent form only when ads are actually enabled; gatherConsent
     // itself re-checks and latches after one real gather.
     LaunchedEffect(adConsentEnabled) {
@@ -399,6 +426,26 @@ fun DakGameRoot(
     // never snoozed and never dismissible — the player must update to play.
     var updatePromptReady by remember { mutableStateOf(false) }
     var updatePromptSnoozed by remember { mutableStateOf(false) }
+    // Force update is checked beyond the TITLE screen: at lobby/match
+    // entry points (offline start, online create/join, nearby host/
+    // connect, private start, rematch, resume/rejoin) and on the
+    // match-over screen — but never over an active match mid-trick.
+    // With minRequiredVersionCode=31 nobody is forced yet; this is the
+    // correct logic for when it rises.
+    var forceUpdateEntryBlock by remember { mutableStateOf(false) }
+    val forceUpdateRequired = updateConfig.isForceUpdateRequired
+    LaunchedEffect(forceUpdateRequired) {
+        if (!forceUpdateRequired) forceUpdateEntryBlock = false
+    }
+    fun blockedByForceUpdate(): Boolean {
+        if (!forceUpdateRequired) return false
+        forceUpdateEntryBlock = true
+        return true
+    }
+    val showForceUpdateModal = forceUpdateRequired && !fullscreenAdShowing &&
+        ((state.phase == GamePhase.TITLE && updatePromptReady) ||
+            forceUpdateEntryBlock ||
+            state.phase == GamePhase.MATCH_OVER)
     // Admin announcement/maintenance dialogs: dismissed per exact text, so
     // a new announcement shows again but the same one does not nag.
     var dismissedAnnouncement by rememberSaveable { mutableStateOf("") }
@@ -422,11 +469,11 @@ fun DakGameRoot(
                 dismissedAnnouncement != remoteAd.announcementText) ||
                 (remoteAd.maintenanceEnabled &&
                     dismissedMaintenance != remoteAd.maintenanceMessage))) ||
+        showForceUpdateModal ||
         (updatePromptReady && state.phase == GamePhase.TITLE &&
-            (updateConfig.isForceUpdateRequired ||
-                (!updatePromptSnoozed &&
-                    (updateConfig.isSoftUpdateAvailable ||
-                        !state.versionMismatchPrompt.isNullOrBlank()))))
+            !updatePromptSnoozed &&
+            (updateConfig.isSoftUpdateAvailable ||
+                !state.versionMismatchPrompt.isNullOrBlank()))
     LaunchedEffect(state.phase, state.isPrefsLoaded, showLaunchWelcome) {
         if (state.phase == GamePhase.TITLE && state.isPrefsLoaded && !showLaunchWelcome) {
             delay(3000)
@@ -478,6 +525,51 @@ fun DakGameRoot(
     }
 
     val activeStrings = remember(state.appLanguage) { dakStringsFor(state.appLanguage) }
+
+    // Reward earned in a previous process that died before the ad was
+    // dismissed: grant it exactly once now that prefs (unlock state)
+    // are loaded. The cap/cooldown were already spent at show time and
+    // are not spent again.
+    LaunchedEffect(state.isPrefsLoaded) {
+        if (state.isPrefsLoaded) {
+            val pendingKey = runCatching { AdManager.consumePendingReward(context) }
+                .getOrNull()
+            if (pendingKey != null) {
+                when {
+                    pendingKey.startsWith("theme:") ->
+                        TableTheme.entries
+                            .firstOrNull { it.name == pendingKey.removePrefix("theme:") }
+                            ?.let { theme ->
+                                viewModel.unlockTableThemeForOneHour(theme)
+                                runCatching {
+                                    Toast.makeText(
+                                        context,
+                                        activeStrings.themeUnlockedToast(
+                                            activeStrings.tableThemeName(theme),
+                                        ),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                    pendingKey.startsWith("song:") ->
+                        BackgroundSong.entries
+                            .firstOrNull { it.name == pendingKey.removePrefix("song:") }
+                            ?.let { song ->
+                                viewModel.unlockBackgroundSongForOneHour(song)
+                                runCatching {
+                                    Toast.makeText(
+                                        context,
+                                        activeStrings.songUnlockedToast(
+                                            activeStrings.backgroundSongName(song),
+                                        ),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                }
+            }
+        }
+    }
 
     CompositionLocalProvider(LocalDakStrings provides activeStrings) {
     // Topmost local modal first: TableThemes is opened from Settings
@@ -556,7 +648,7 @@ fun DakGameRoot(
                         onSelectPrivate = {
                             privateLobbyOpen = true
                         },
-                        onSelectOffline = { viewModel.onHomeOfflineClicked() },
+                        onSelectOffline = { if (!blockedByForceUpdate()) viewModel.onHomeOfflineClicked() },
                     )
                 } else {
                     val onBackCb: () -> Unit = remember(viewModel) { { viewModel.onTableBackPressed() } }
@@ -714,15 +806,15 @@ fun DakGameRoot(
                     localAvatarIndex = state.avatarIndex,
                     localAvatarBase64 = state.localAvatarBase64,
                     onUpdateRoom = { viewModel.updatePrivateRoom(it) },
-                    onCreateOnlineRoom = { viewModel.createOnlineRoom() },
-                    onJoinOnlineRoom = { code -> viewModel.joinOnlineRoom(code) },
-                    onStartNearbyHost = { viewModel.startNearbyHost() },
+                    onCreateOnlineRoom = { if (!blockedByForceUpdate()) viewModel.createOnlineRoom() },
+                    onJoinOnlineRoom = { code -> if (!blockedByForceUpdate()) viewModel.joinOnlineRoom(code) },
+                    onStartNearbyHost = { if (!blockedByForceUpdate()) viewModel.startNearbyHost() },
                     onStartNearbyDiscovery = { viewModel.startNearbyDiscovery() },
-                    onConnectNearbyHost = { host -> viewModel.connectToNearbyHost(host) },
+                    onConnectNearbyHost = { host -> if (!blockedByForceUpdate()) viewModel.connectToNearbyHost(host) },
                     onNearbyPermissionDenied = { viewModel.onNearbyPermissionsDenied() },
                     onDisconnectRoom = { viewModel.disconnectPrivateRoom() },
                     onRegenerateCode = { viewModel.regeneratePrivateRoomCode() },
-                    onStartMatch = { viewModel.startPrivateMatch() },
+                    onStartMatch = { if (!blockedByForceUpdate()) viewModel.startPrivateMatch() },
                     isMatchStarted = state.phase != GamePhase.TITLE,
                     matchTargetScore = state.matchTargetScore,
                     onChangeMatchTargetScore = { pts -> viewModel.updateMatchTargetScore(pts) },
@@ -743,8 +835,8 @@ fun DakGameRoot(
 
             if (state.offlineResumePromptOpen) {
                 OfflineResumeChoiceModal(
-                    onResumeSaved = { viewModel.resumeSavedOfflineMatch() },
-                    onStartNew = { viewModel.startNewOfflineMatchClearingSave() },
+                    onResumeSaved = { if (!blockedByForceUpdate()) viewModel.resumeSavedOfflineMatch() },
+                    onStartNew = { if (!blockedByForceUpdate()) viewModel.startNewOfflineMatchClearingSave() },
                     onDismiss = { viewModel.dismissOfflineResumePrompt() },
                 )
             }
@@ -752,7 +844,7 @@ fun DakGameRoot(
             state.rejoinPromptSession?.let { pendingSession ->
                 OnlineRejoinModal(
                     roomCode = pendingSession.roomCode,
-                    onRejoin = { viewModel.rejoinSavedOnlineSession() },
+                    onRejoin = { if (!blockedByForceUpdate()) viewModel.rejoinSavedOnlineSession() },
                     onLeaveMatch = { viewModel.dismissSavedOnlineSessionPrompt() },
                 )
             }
@@ -890,8 +982,10 @@ fun DakGameRoot(
                 remoteAd = remoteAd,
                 remoteAdBitmap = remoteAdBitmap,
                 onRematch = {
-                    AdMobManager.showInterstitialIfReady(hostActivity) {
-                        viewModel.rematchCurrentMatch()
+                    if (!blockedByForceUpdate()) {
+                        AdMobManager.showInterstitialIfReady(hostActivity) {
+                            viewModel.rematchCurrentMatch()
+                        }
                     }
                 },
                 onBackToHome = {
@@ -903,12 +997,15 @@ fun DakGameRoot(
         }
 
         val versionMismatchMsg = state.versionMismatchPrompt
-        val showForceUpdate = updateConfig.isForceUpdateRequired
+        val showForceUpdate = showForceUpdateModal
         val showSoftUpdate = updateConfig.isSoftUpdateAvailable && !softUpdateDismissed
-        // Never over an active match: Home (TITLE) only, even for force
-        // updates — the prompt waits until the player is back on Home.
-        if (updatePromptReady && state.phase == GamePhase.TITLE &&
-            (showForceUpdate || (!updatePromptSnoozed && (showSoftUpdate || !versionMismatchMsg.isNullOrBlank())))
+        // Soft/version-mismatch prompts: Home (TITLE) only. Force update:
+        // also lobby/match entry points and match-over (see
+        // showForceUpdateModal), never over an active match mid-trick.
+        if (showForceUpdate ||
+            (updatePromptReady && state.phase == GamePhase.TITLE &&
+                !updatePromptSnoozed &&
+                (showSoftUpdate || !versionMismatchMsg.isNullOrBlank()))
         ) {
             val hostActivity = context as? Activity
             val isVersionMismatchOnly = !showForceUpdate && !showSoftUpdate && !versionMismatchMsg.isNullOrBlank()
@@ -934,7 +1031,7 @@ fun DakGameRoot(
                     if (isVersionMismatchOnly) {
                         viewModel.clearVersionMismatchPrompt()
                     } else if (!showForceUpdate) {
-                        UpdateManager.dismissSoftUpdate()
+                        UpdateManager.dismissSoftUpdate(context)
                         updatePromptSnoozed = true
                     }
                     // Force updates cannot be dismissed, so onDismiss never
@@ -947,9 +1044,10 @@ fun DakGameRoot(
         // only, never over a match or the update prompt. Maintenance
         // itself is enforced in the ViewModel online create/join gate;
         // offline/Bluetooth remain playable.
-        val updateModalShowing = updatePromptReady && state.phase == GamePhase.TITLE &&
-            (showForceUpdate || (!updatePromptSnoozed &&
-                (showSoftUpdate || !versionMismatchMsg.isNullOrBlank())))
+        val updateModalShowing = showForceUpdate ||
+            (updatePromptReady && state.phase == GamePhase.TITLE &&
+                !updatePromptSnoozed &&
+                (showSoftUpdate || !versionMismatchMsg.isNullOrBlank()))
         if (!updateModalShowing && state.phase == GamePhase.TITLE && remoteConfigLoaded) {
             if (remoteAd.maintenanceEnabled &&
                 dismissedMaintenance != remoteAd.maintenanceMessage

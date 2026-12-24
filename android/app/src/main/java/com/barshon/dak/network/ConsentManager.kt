@@ -194,6 +194,10 @@ object ConsentManager {
 
         runCatching {
             val params = ConsentRequestParameters.Builder()
+                // Dak's Play target audience is 18+ only, so users are
+                // NOT under the age of consent: false is the correct tag.
+                // (If the target audience ever includes minors, this and
+                // the AdMob child-directed settings must change together.)
                 .setTagForUnderAgeOfConsent(false)
                 .build()
             val consentInformation = UserMessagingPlatform.getConsentInformation(appContext)
@@ -242,7 +246,13 @@ object ConsentManager {
         activity: Activity,
         onDismissed: () -> Unit = {},
     ) {
-        if (!adsActuallyEnabled() || activity.isFinishing || activity.isDestroyed) {
+        // Consent stays manageable even when ads are remotely OFF: a user
+        // who consented while ads were on must still be able to change
+        // it after the kill-switch. Only UMP's own requirement status
+        // gates the form (no status = nothing gathered = nothing to show).
+        if (activity.isFinishing || activity.isDestroyed ||
+            !isPrivacyOptionsRequired(activity.applicationContext)
+        ) {
             onDismissed()
             return
         }

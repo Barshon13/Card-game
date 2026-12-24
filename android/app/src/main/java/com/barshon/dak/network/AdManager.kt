@@ -129,6 +129,27 @@ fun rewardedDayKey(nowWallMs: Long): String =
         .format(java.util.Date(nowWallMs))
 
 /**
+ * Wall-clock "now" for the rewarded daily cap, resistant to winding the
+ * clock forward to reset the cap: when the last shown ad's monotonic
+ * anchor is usable (same boot), now is extrapolated from that anchor
+ * (`lastWall + elapsedDelta`), so a forward (or backward) clock jump
+ * does not move the cap day. After a reboot the anchor is unusable and
+ * the wall clock is trusted again — without a server clock that case
+ * cannot be fully closed, and the 900s cooldown still applies.
+ */
+fun effectiveRewardedNowMs(
+    lastShownWallMs: Long,
+    lastShownElapsedMs: Long,
+    nowWallMs: Long,
+    nowElapsedMs: Long,
+): Long =
+    if (lastShownWallMs > 0L && lastShownElapsedMs > 0L && nowElapsedMs >= lastShownElapsedMs) {
+        lastShownWallMs + (nowElapsedMs - lastShownElapsedMs)
+    } else {
+        nowWallMs
+    }
+
+/**
  * AdMob Manager (`AdManager`):
  * - Initializes `MobileAds` ONLY when the remote config has loaded
  *   (`RemoteAdsManager.configLoaded`, cache or fetch — P0-5 fail-closed),
@@ -165,6 +186,14 @@ object AdManager {
     @Volatile
     private var isInitializing = false
 
+    /** Generation of the current MobileAds init attempt (timeout guard). */
+    @Volatile
+    private var initAttempt: Int = 0
+
+    private var initTimeoutRunnable: Runnable? = null
+
+    private const val MOBILE_ADS_INIT_TIMEOUT_MS = 10_000L
+
     @Volatile
     private var interstitialAd: InterstitialAd? = null
 
@@ -190,6 +219,15 @@ object AdManager {
     private const val PREF_KEY_LAST_REWARDED_ELAPSED_MS = "last_rewarded_shown_elapsed_ms"
     private const val PREF_KEY_REWARDED_DAY_KEY = "rewarded_shown_day_key"
     private const val PREF_KEY_REWARDED_DAY_COUNT = "rewarded_shown_day_count"
+    private const val PREF_KEY_PENDING_REWARD = "pending_reward_key"
+
+    /**
+     * Reward earned in THIS process whose dismiss callback has not run
+     * yet. The persisted pending reward is only consumed on a later
+     * process start; in-process, the dismiss callback owns the grant.
+     */
+    @Volatile
+    private var pendingRewardEarnedThisProcess: Boolean = false
 
     @Volatile
     private var lastRewardedShownWallMs: Long = 0L
@@ -247,9 +285,25 @@ object AdManager {
         }
         if (isInitializing) return
         isInitializing = true
+        val attempt = ++initAttempt
+        // Init-hang guard: if the SDK callback never fires, reset
+        // isInitializing after a bounded wait so a later trigger can
+        // retry instead of ads being dead for the whole process. A late
+        // callback from the timed-out attempt still marks init complete
+        // (the SDK did initialize); preloads are idempotent.
+        val timeout = Runnable {
+            if (attempt == initAttempt && isInitializing && !isInitialized) {
+                isInitializing = false
+                Log.w(TAG, "MobileAds init callback timed out; will retry on next trigger")
+            }
+        }
+        initTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, MOBILE_ADS_INIT_TIMEOUT_MS)
 
         runCatching {
             MobileAds.initialize(appContext) {
+                initTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                initTimeoutRunnable = null
                 isInitializing = false
                 isInitialized = true
                 _isInitializedState.value = true
@@ -258,6 +312,8 @@ object AdManager {
                 preloadRewardedAd(appContext, RemoteAdsManager.config.value.rewardedAdUnitId)
             }
         }.onFailure { err ->
+            initTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            initTimeoutRunnable = null
             isInitializing = false
             Log.w(TAG, "MobileAds initialization error: ${err.message}")
         }
@@ -312,7 +368,8 @@ object AdManager {
                 .edit()
                 .putLong(PREF_KEY_LAST_INTERSTITIAL_WALL_MS, lastInterstitialShownWallMs)
                 .putLong(PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS, lastInterstitialShownElapsedMs)
-                .apply()
+                // commit: the spent cooldown must survive process death.
+                .commit()
         }
     }
 
@@ -336,7 +393,14 @@ object AdManager {
      * starts the cooldown and increments today's daily-cap count.
      */
     private fun persistRewardedShown(context: Context) {
-        val nowWallMs = System.currentTimeMillis()
+        // Anchor on the clock-jump-resistant effective now, so winding
+        // the wall clock forward cannot move the daily-cap day.
+        val nowWallMs = effectiveRewardedNowMs(
+            lastShownWallMs = lastRewardedShownWallMs,
+            lastShownElapsedMs = lastRewardedShownElapsedMs,
+            nowWallMs = System.currentTimeMillis(),
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+        )
         lastRewardedShownWallMs = nowWallMs
         lastRewardedShownElapsedMs = SystemClock.elapsedRealtime()
         val (dayKey, count) = nextRewardedDailyState(
@@ -354,8 +418,58 @@ object AdManager {
                 .putLong(PREF_KEY_LAST_REWARDED_ELAPSED_MS, lastRewardedShownElapsedMs)
                 .putString(PREF_KEY_REWARDED_DAY_KEY, dayKey)
                 .putInt(PREF_KEY_REWARDED_DAY_COUNT, count)
-                .apply()
+                // commit: cap/cooldown spent must survive process death
+                // (apply() could lose the increment if the process dies
+                // while the fullscreen ad is up).
+                .commit()
         }
+    }
+
+    /**
+     * Persists an earned-but-not-yet-dismissed reward (theme/song key,
+     * e.g. `theme:NEON_NIGHT`) with commit(), so if the process dies
+     * while the fullscreen ad is still up the grant is not lost even
+     * though the daily cap/cooldown were already spent at show time.
+     */
+    private fun persistPendingReward(context: Context, rewardKey: String) {
+        pendingRewardEarnedThisProcess = true
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_KEY_PENDING_REWARD, rewardKey)
+                .commit()
+        }
+    }
+
+    private fun clearPendingReward(context: Context) {
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(PREF_KEY_PENDING_REWARD)
+                .commit()
+        }
+    }
+
+    /**
+     * Consumes a pending reward left by a previous process (earned, then
+     * the process died before dismiss). Returns its key exactly once —
+     * cleared with commit() before the caller grants it, so it can
+     * neither double-grant nor double-spend the cap (the cap was counted
+     * at show time and is not counted again). Returns null when the
+     * reward was earned in this process (dismiss callback owns it).
+     */
+    fun consumePendingReward(context: Context): String? {
+        if (pendingRewardEarnedThisProcess) return null
+        return runCatching {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val key = prefs.getString(PREF_KEY_PENDING_REWARD, null)
+                ?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            prefs.edit().remove(PREF_KEY_PENDING_REWARD).commit()
+            key
+        }.getOrNull()
     }
 
     fun preloadInterstitial(
@@ -433,7 +547,11 @@ object AdManager {
         }
         val cfg = RemoteAdsManager.config.value
         val ad = interstitialAd
-        if (activity != null) loadPersistedInterstitialCooldown(activity)
+        if (activity != null) {
+            loadPersistedInterstitialCooldown(activity)
+            // Kill-switch recheck: bounded background refresh if stale.
+            RemoteAdsManager.refreshIfStaleAsync(activity.applicationContext)
+        }
         if (activity == null || activity.isFinishing || activity.isDestroyed ||
             !RemoteAdsManager.configLoaded.value ||
             !cfg.isInterstitialEnabled ||
@@ -506,7 +624,26 @@ object AdManager {
         val cfg = RemoteAdsManager.config.value
         appContextRef = appContext
         loadPersistedRewardedState(appContext)
+        RemoteAdsManager.refreshIfStaleAsync(appContext)
         if (!RemoteAdsManager.configLoaded.value || !cfg.isRewardedEnabled) {
+            return
+        }
+        // Preload cap gate: never load an ad the daily cap would refuse
+        // to show (wasted request, and it would sit expiring).
+        if (rewardedDailyCapReached(
+                storedDayKey = rewardedDayKeyStored,
+                storedCount = rewardedDayCount,
+                todayKey = rewardedDayKey(
+                    effectiveRewardedNowMs(
+                        lastRewardedShownWallMs,
+                        lastRewardedShownElapsedMs,
+                        System.currentTimeMillis(),
+                        SystemClock.elapsedRealtime(),
+                    ),
+                ),
+                dailyCap = cfg.rewardedDailyCap,
+            )
+        ) {
             return
         }
         if (!ConsentManager.canRequestAds(appContext)) {
@@ -588,7 +725,12 @@ object AdManager {
     fun rewardedUnavailableReason(context: Context?): RewardedUnavailableReason? {
         val cfg = RemoteAdsManager.config.value
         if (context != null) loadPersistedRewardedState(context)
-        val nowWallMs = System.currentTimeMillis()
+        val nowWallMs = effectiveRewardedNowMs(
+            lastShownWallMs = lastRewardedShownWallMs,
+            lastShownElapsedMs = lastRewardedShownElapsedMs,
+            nowWallMs = System.currentTimeMillis(),
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+        )
         return when {
             !RemoteAdsManager.configLoaded.value || !cfg.isAdMobEnabled ||
                 !cfg.rewardedThemeEnabled -> RewardedUnavailableReason.ADS_DISABLED
@@ -625,9 +767,20 @@ object AdManager {
         onRewardEarned: () -> Unit,
         onUnavailable: (RewardedUnavailableReason) -> Unit = {},
         onDismissedWithoutReward: () -> Unit = {},
+        /**
+         * Stable key for a grant that must survive process death between
+         * earn and dismiss (`theme:<name>` / `song:<name>`), consumed on
+         * next start via [consumePendingReward]. Null for grants tied to
+         * process-local state (offline undo snapshot), which cannot be
+         * meaningfully replayed after a restart.
+         */
+        rewardKey: String? = null,
     ) {
         val cfg = RemoteAdsManager.config.value
         val ad = rewardedAd
+        if (activity != null) {
+            RemoteAdsManager.refreshIfStaleAsync(activity.applicationContext)
+        }
         if (activity == null || activity.isFinishing || activity.isDestroyed) {
             onUnavailable(RewardedUnavailableReason.NO_ACTIVITY)
             return
@@ -666,6 +819,10 @@ object AdManager {
                 if (settled) return
                 settled = true
                 if (rewardGranted) {
+                    // Clear before granting: exactly one grant, whether
+                    // it happens here or via consumePendingReward after
+                    // a process death.
+                    if (rewardKey != null) clearPendingReward(activity.applicationContext)
                     onRewardEarned()
                 } else {
                     // Closed early: say so instead of silent nothing.
@@ -688,6 +845,9 @@ object AdManager {
                 activity,
                 OnUserEarnedRewardListener {
                     rewardGranted = true
+                    if (rewardKey != null) {
+                        persistPendingReward(activity.applicationContext, rewardKey)
+                    }
                 },
             )
         }.onFailure { err ->

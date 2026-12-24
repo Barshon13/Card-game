@@ -427,10 +427,12 @@ private fun AdminHome(auth: FirebaseAuth) {
                     config = config.copy(interstitialCooldownSec = it.coerceIn(15, 600))
                 }
                 NumberField("Rewarded cooldown (sec)", config.rewardedCooldownSec) {
-                    config = config.copy(rewardedCooldownSec = it.coerceIn(0, 86_400))
+                    // Client floor is 60s (IVT minimum gap); keep admin input inside it.
+                    config = config.copy(rewardedCooldownSec = it.coerceIn(60, 86_400))
                 }
                 NumberField("Rewarded daily cap", config.rewardedDailyCap) {
-                    config = config.copy(rewardedDailyCap = it.coerceIn(1, 100))
+                    // Client ceiling is 20/day; keep admin input inside it.
+                    config = config.copy(rewardedDailyCap = it.coerceIn(1, 20))
                 }
                 TextField("Banner unit ID", config.bannerAdUnitId) {
                     config = config.copy(bannerAdUnitId = it)
