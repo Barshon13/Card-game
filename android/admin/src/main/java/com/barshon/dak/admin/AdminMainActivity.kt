@@ -60,7 +60,7 @@ import com.google.firebase.database.ValueEventListener
  *   account can write anything. The login screen shows the signed-in
  *   uid so he can copy and send it.
  */
-const val ADMIN_UID = "REPLACE_WITH_ADMIN_UID"
+const val ADMIN_UID = "mtdNbsRRNSTqEArYNyGWZd6SQS82"
 
 private const val DATABASE_URL =
     "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"

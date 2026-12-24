@@ -8,7 +8,7 @@
     ".write": false,
     "adminConfig": {
       ".read": true,
-      ".write": "auth != null && auth.uid === 'REPLACE_WITH_ADMIN_UID'",
+      ".write": "auth != null && auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82'",
       "$other": {
         ".validate": false
       },
@@ -105,14 +105,14 @@
       }
     },
     "rooms": {
-      ".read": "auth != null && auth.uid === 'REPLACE_WITH_ADMIN_UID'",
+      ".read": "auth != null && auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82'",
       "$code": {
         "$other": {
           ".validate": false
         },
         ".read": false,
         ".validate": "$code.matches(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/) && newData.hasChildren(['hostId', 'hostSeat', 'mode', 'status', 'protocolVersion', 'appVersionCode', 'teamXName', 'teamYName', 'createdAt', 'expiresAt', 'players', 'seats'])",
-        ".write": "(auth != null && ((!newData.exists() && data.exists() && ((data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now) || data.child('status').val() === 'DISMISSED')) || (newData.exists() && newData.child('hostId').val() === auth.uid && newData.child('protocolVersion').val() === 2 && (!data.exists() || data.child('status').val() === 'DISMISSED' || (data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now))))) || (auth != null && auth.uid === 'REPLACE_WITH_ADMIN_UID' && !newData.exists() && data.exists())",
+        ".write": "(auth != null && ((!newData.exists() && data.exists() && ((data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now) || data.child('status').val() === 'DISMISSED')) || (newData.exists() && newData.child('hostId').val() === auth.uid && newData.child('protocolVersion').val() === 2 && (!data.exists() || data.child('status').val() === 'DISMISSED' || (data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now))))) || (auth != null && auth.uid === 'mtdNbsRRNSTqEArYNyGWZd6SQS82' && !newData.exists() && data.exists())",
         "actionRejections": {
           "$uid": {
             "$push": {
