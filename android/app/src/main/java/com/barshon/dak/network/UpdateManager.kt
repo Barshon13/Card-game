@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 
@@ -43,6 +44,19 @@ data class UpdateConfig(
     val isSoftUpdateAvailable: Boolean
         get() = !isForceUpdateRequired && BuildConfig.VERSION_CODE < latestVersionCode
 }
+
+/**
+ * True while a dismissed soft update stays snoozed: same (or older)
+ * [latestVersionCode] than the one dismissed, and the snooze window has
+ * not expired. A newer release than the dismissed one always re-prompts.
+ */
+fun isSoftUpdateSnoozed(
+    snoozedUntilMs: Long,
+    snoozedLatestVersionCode: Int,
+    latestVersionCode: Int,
+    nowMs: Long,
+): Boolean =
+    snoozedUntilMs > nowMs && latestVersionCode <= snoozedLatestVersionCode
 
 /**
  * In-App Update & Version Control Manager (`UpdateManager`):
@@ -70,8 +84,69 @@ object UpdateManager {
 
     private var flexibleInstallListener: InstallStateUpdatedListener? = null
 
-    fun dismissSoftUpdate() {
+    /**
+     * True while a match is live (set from MainActivity on every phase
+     * change). A downloaded flexible update must never auto-restart the
+     * app mid-match; completion waits for Home / match-over.
+     */
+    @Volatile
+    var isMatchActive: Boolean = false
+
+    private const val PREFS_NAME = "dak_update_state"
+    private const val PREF_KEY_SOFT_SNOOZED_UNTIL_MS = "soft_update_snoozed_until_ms"
+    private const val PREF_KEY_SOFT_SNOOZED_LATEST = "soft_update_snoozed_latest_version"
+    private const val SOFT_UPDATE_SNOOZE_MS = 3L * 24 * 60 * 60 * 1000
+
+    @Volatile
+    private var softSnoozedUntilMs: Long = 0L
+
+    @Volatile
+    private var softSnoozedLatestVersionCode: Int = 0
+
+    @Volatile
+    private var softSnoozeLoaded: Boolean = false
+
+    /** Restores the persisted soft-update snooze once per process. */
+    fun loadSoftUpdateSnooze(context: Context) {
+        if (softSnoozeLoaded) return
+        softSnoozeLoaded = true
+        runCatching {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            softSnoozedUntilMs = prefs.getLong(PREF_KEY_SOFT_SNOOZED_UNTIL_MS, 0L)
+            softSnoozedLatestVersionCode = prefs.getInt(PREF_KEY_SOFT_SNOOZED_LATEST, 0)
+        }
+        refreshSoftDismissed()
+    }
+
+    private fun refreshSoftDismissed() {
+        _softUpdateDismissed.value = isSoftUpdateSnoozed(
+            snoozedUntilMs = softSnoozedUntilMs,
+            snoozedLatestVersionCode = softSnoozedLatestVersionCode,
+            latestVersionCode = _config.value.latestVersionCode,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
+    /**
+     * Dismissing a soft update snoozes it for 3 days (persisted, so it
+     * no longer nags on every cold start), unless a newer release than
+     * the dismissed one appears first. Force updates are never snoozed.
+     */
+    fun dismissSoftUpdate(context: Context? = null) {
+        softSnoozedUntilMs = System.currentTimeMillis() + SOFT_UPDATE_SNOOZE_MS
+        softSnoozedLatestVersionCode = _config.value.latestVersionCode
         _softUpdateDismissed.value = true
+        if (context != null) {
+            runCatching {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(PREF_KEY_SOFT_SNOOZED_UNTIL_MS, softSnoozedUntilMs)
+                    .putInt(PREF_KEY_SOFT_SNOOZED_LATEST, softSnoozedLatestVersionCode)
+                    .commit()
+            }
+        }
     }
 
     internal fun syncFromRemoteAdConfig(adConfig: RemoteAdConfig) {
@@ -87,6 +162,8 @@ object UpdateManager {
             updateTitle = adConfig.updateTitle,
             updateMessage = adConfig.updateMessage,
         )
+        // A newer latestVersionCode than the snoozed one re-prompts.
+        if (softSnoozeLoaded) refreshSoftDismissed()
     }
 
     /**
@@ -98,6 +175,7 @@ object UpdateManager {
      */
     suspend fun fetchUpdateConfig(context: Context? = null): UpdateConfig {
         if (context != null) {
+            loadSoftUpdateSnooze(context)
             runCatching {
                 if (FirebaseApp.getApps(context).isEmpty()) {
                     FirebaseApp.initializeApp(context)
@@ -119,7 +197,20 @@ object UpdateManager {
     /**
      * Fallback to Firebase Remote Config when `remote-ads.json` cannot be reached.
      */
+    /**
+     * Bounded at ~5s: the two Remote Config task awaits below have no
+     * timeout of their own, and an unbounded hang here would hold
+     * RemoteAdsManager's fetch mutex (kill-switch/force-update config)
+     * for the whole process. On timeout the [base] config is kept.
+     */
     internal suspend fun fetchFirebaseRemoteConfigFallback(base: RemoteAdConfig): RemoteAdConfig =
+        withTimeoutOrNull(5_000L) {
+            fetchFirebaseRemoteConfigFallbackBounded(base)
+        } ?: base
+
+    private suspend fun fetchFirebaseRemoteConfigFallbackBounded(
+        base: RemoteAdConfig,
+    ): RemoteAdConfig =
         withContext(Dispatchers.IO) {
             runCatching {
                 val rc = FirebaseRemoteConfig.getInstance()
@@ -323,10 +414,15 @@ object UpdateManager {
      * or resume an interrupted immediate update flow.
      */
     fun onActivityResumed(activity: Activity) {
+        // Never auto-restart (flexible complete) or re-enter an immediate
+        // flow over a live match; both wait for Home / match-over. The
+        // force-update prompt itself is entry-gated in MainActivity.
+        if (isMatchActive) return
         runCatching {
             val appUpdateManager = AppUpdateManagerFactory.create(activity.applicationContext)
             appUpdateManager.appUpdateInfo.addOnSuccessListener { info ->
                 if (info.installStatus() == InstallStatus.DOWNLOADED) {
+                    unregisterFlexibleInstallListener(appUpdateManager)
                     appUpdateManager.completeUpdate()
                 } else if (
                     info.updateAvailability() == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS &&
@@ -352,12 +448,32 @@ object UpdateManager {
             runCatching { appUpdateManager.unregisterListener(old) }
         }
         val listener = InstallStateUpdatedListener { state ->
-            if (state.installStatus() == InstallStatus.DOWNLOADED) {
-                runCatching { appUpdateManager.completeUpdate() }
+            when (state.installStatus()) {
+                InstallStatus.DOWNLOADED -> {
+                    // Mid-match: leave the downloaded update pending;
+                    // onActivityResumed completes it at Home/match-over.
+                    if (!isMatchActive) {
+                        unregisterFlexibleInstallListener(appUpdateManager)
+                        runCatching { appUpdateManager.completeUpdate() }
+                    }
+                }
+                InstallStatus.FAILED, InstallStatus.CANCELED ->
+                    unregisterFlexibleInstallListener(appUpdateManager)
+                else -> Unit
             }
         }
         flexibleInstallListener = listener
         runCatching { appUpdateManager.registerListener(listener) }
+    }
+
+    /** Removes the flexible-install listener so it cannot leak/accumulate. */
+    private fun unregisterFlexibleInstallListener(
+        appUpdateManager: com.google.android.play.core.appupdate.AppUpdateManager,
+    ) {
+        flexibleInstallListener?.let { listener ->
+            flexibleInstallListener = null
+            runCatching { appUpdateManager.unregisterListener(listener) }
+        }
     }
 
     /**

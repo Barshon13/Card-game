@@ -1441,6 +1441,7 @@ fun SettingsModal(
                                 } else if (rewardedThemeEnabled) {
                                     AdManager.showRewardedAd(
                                         activity = hostActivity,
+                                        rewardKey = "song:${song.name}",
                                         onRewardEarned = {
                                             selectedSong = song
                                             onUnlockBackgroundSong(song)
@@ -1524,6 +1525,7 @@ fun SettingsModal(
                                     .clickable {
                                         AdManager.showRewardedAd(
                                             activity = hostActivity,
+                                            rewardKey = "song:${song.name}",
                                             onRewardEarned = {
                                                 onUnlockBackgroundSong(song)
                                                 Toast.makeText(
@@ -1659,9 +1661,11 @@ fun SettingsModal(
                 }
             }
 
-            if (adConsentEnabled &&
-                (privacyOptionsRequired || ConsentManager.isPrivacyOptionsRequired(context))
-            ) {
+            // Visible whenever UMP says privacy options are required,
+            // even while ads are remotely off, so consent gathered
+            // earlier remains changeable. (adConsentEnabled no longer
+            // gates this row.)
+            if (privacyOptionsRequired || ConsentManager.isPrivacyOptionsRequired(context)) {
                 PrivacyAdSettingsRow(
                     onClick = {
                         if (hostActivity != null) {
@@ -1836,6 +1840,7 @@ fun TableThemeModal(
                 onWatchAdToUnlock = {
                     AdManager.showRewardedAd(
                         activity = hostActivity,
+                        rewardKey = "theme:${previewTableTheme.name}",
                         onRewardEarned = {
                             onUnlockTableTheme(previewTableTheme)
                             Toast.makeText(
@@ -1940,6 +1945,7 @@ fun TableThemeModal(
                                         } else if (rewardedThemeEnabled) {
                                             AdManager.showRewardedAd(
                                                 activity = hostActivity,
+                                                rewardKey = "theme:${theme.name}",
                                                 onRewardEarned = {
                                                     onUnlockTableTheme(theme)
                                                     Toast.makeText(

@@ -60,10 +60,10 @@ class RemoteAdsManagerTest {
     @Test
     fun `partial json only enables explicitly set flags`() {
         val cfg = RemoteAdsManager.parseJson(
-            """{"admobEnabled":true,"bannerAdUnitId":"ca-app-pub-1/2"}""",
+            """{"admobEnabled":true,"bannerAdUnitId":"ca-app-pub-5199665754619722/6076513556"}""",
         )
         assertTrue(cfg.admobEnabled)
-        assertEquals("ca-app-pub-1/2", cfg.bannerAdUnitId)
+        assertEquals("ca-app-pub-5199665754619722/6076513556", cfg.bannerAdUnitId)
         // Everything not mentioned stays off / blank (no test-ID fallback).
         assertFalse(cfg.bannerEnabled)
         assertFalse(cfg.showBannerOnHome)
@@ -125,7 +125,7 @@ class RemoteAdsManagerTest {
             bannerEnabled = true,
             showBannerOnHome = true,
             rewardedThemeEnabled = true,
-            bannerAdUnitId = "ca-app-pub-1/2",
+            bannerAdUnitId = "ca-app-pub-5199665754619722/6076513556",
             minRequiredVersionCode = 21,
             latestVersionCode = 25,
             title = "DAK",
@@ -349,10 +349,15 @@ class RemoteAdsManagerTest {
         )
         assertEquals(600, cfg.rewardedCooldownSec)
         assertEquals(5, cfg.rewardedDailyCap)
-        // Explicit 0 cooldown is honored; absurd values clamp to one day.
+        // Cooldown floor: explicit 0 / tiny values clamp to the sane
+        // 60s minimum gap; absurd values clamp to one day.
         assertEquals(
-            0,
+            60,
             RemoteAdsManager.parseJson("""{"rewardedCooldownSec": 0}""").rewardedCooldownSec,
+        )
+        assertEquals(
+            60,
+            RemoteAdsManager.parseJson("""{"rewardedCooldownSec": 5}""").rewardedCooldownSec,
         )
         assertEquals(
             86_400,
@@ -368,7 +373,7 @@ class RemoteAdsManagerTest {
             RemoteAdsManager.parseJson("""{"rewardedDailyCap": -3}""").rewardedDailyCap,
         )
         assertEquals(
-            100,
+            20,
             RemoteAdsManager.parseJson("""{"rewardedDailyCap": 500}""").rewardedDailyCap,
         )
     }
@@ -458,5 +463,83 @@ class RemoteAdsManagerTest {
             nextRewardedDailyState("2026-12-13", 8, "2026-12-14"),
         )
         assertEquals("2026-12-13" to 1, nextRewardedDailyState(null, 0, "2026-12-13"))
+    }
+
+    @Test
+    fun `foreign publisher unit ids are dropped to blank`() {
+        val cfg = RemoteAdsManager.parseJson(
+            """{"enabled":true,"admobEnabled":true,"bannerEnabled":true,
+               "bannerAdUnitId":"ca-app-pub-1234567890123456/6076513556",
+               "interstitialAdUnitId":"ca-app-pub-5199665754619722/3287853631",
+               "rewardedAdUnitId":"ca-app-pub-5199665754619722/not-digits"}""",
+        )
+        assertEquals("", cfg.bannerAdUnitId)
+        assertFalse(cfg.isBannerEnabled)
+        assertEquals("ca-app-pub-5199665754619722/3287853631", cfg.interstitialAdUnitId)
+        assertEquals("", cfg.rewardedAdUnitId)
+        assertEquals(
+            "ca-app-pub-5199665754619722/1280637398",
+            RemoteAdConfig.sanitizeAdUnitId(" ca-app-pub-5199665754619722/1280637398 "),
+        )
+        assertEquals("", RemoteAdConfig.sanitizeAdUnitId(null))
+        assertEquals("", RemoteAdConfig.sanitizeAdUnitId("ca-app-pub-5199665754619722/"))
+    }
+
+    @Test
+    fun `sponsor urls are https only`() {
+        assertTrue(RemoteAdConfig.isSafeHttpsUrl("https://example.com/ad.png"))
+        assertFalse(RemoteAdConfig.isSafeHttpsUrl("http://example.com/ad.png"))
+        assertFalse(RemoteAdConfig.isSafeHttpsUrl("javascript:alert(1)"))
+        assertFalse(RemoteAdConfig.isSafeHttpsUrl(""))
+        assertFalse(RemoteAdConfig.isSafeHttpsUrl(null))
+        val cfg = RemoteAdsManager.parseJson(
+            """{"imageUrl":"http://example.com/a.png","clickUrl":"https://example.com"}""",
+        )
+        assertEquals("", cfg.imageUrl)
+        assertEquals("https://example.com", cfg.clickUrl)
+    }
+
+    @Test
+    fun `oversized config body is rejected`() {
+        val huge = "{\"title\":\"" + "x".repeat(RemoteAdsManager.MAX_CONFIG_BODY_BYTES) + "\"}"
+        try {
+            RemoteAdsManager.parseJson(huge)
+            fail("expected oversized config to throw")
+        } catch (expected: Exception) {
+            // Fetch layer keeps the previous config.
+        }
+    }
+
+    @Test
+    fun `daily cap now resists clock forward same boot`() {
+        val wall = 1_700_000_000_000L
+        // Clock wound forward a day, only 60s of monotonic time passed:
+        // effective now is still ~the anchor day, so the cap day holds.
+        assertEquals(
+            wall + 60_000L,
+            effectiveRewardedNowMs(wall, 500_000L, wall + 86_400_000L, 560_000L),
+        )
+        // Clock wound backward: effective now still advances monotonically.
+        assertEquals(
+            wall + 60_000L,
+            effectiveRewardedNowMs(wall, 500_000L, wall - 86_400_000L, 560_000L),
+        )
+        // Reboot (elapsed reset) or no anchor: wall clock is trusted.
+        assertEquals(
+            wall + 86_400_000L,
+            effectiveRewardedNowMs(wall, 500_000L, wall + 86_400_000L, 10_000L),
+        )
+        assertEquals(wall, effectiveRewardedNowMs(0L, 0L, wall, 10_000L))
+    }
+
+    @Test
+    fun `soft update snooze holds for same release and yields to newer`() {
+        val now = 1_700_000_000_000L
+        val until = now + 3L * 24 * 60 * 60 * 1000
+        assertTrue(isSoftUpdateSnoozed(until, 38, 38, now))
+        assertTrue(isSoftUpdateSnoozed(until, 38, 37, now))
+        assertFalse(isSoftUpdateSnoozed(until, 38, 39, now))
+        assertFalse(isSoftUpdateSnoozed(until, 38, 38, until + 1))
+        assertFalse(isSoftUpdateSnoozed(0L, 0, 38, now))
     }
 }
