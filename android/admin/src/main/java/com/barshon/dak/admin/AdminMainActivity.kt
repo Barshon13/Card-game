@@ -723,13 +723,13 @@ private fun WeekChart(days: List<DayStats>) {
                 ) {
                     Box(
                         Modifier.width(13.dp)
-                            .height((8 + 82 * d.opens / maxVal).dp)
+                            .height((8f + 82f * d.opens / maxVal).dp)
                             .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
                             .background(Gold)
                     )
                     Box(
                         Modifier.width(13.dp)
-                            .height((8 + 82 * d.matches / maxVal).dp)
+                            .height((8f + 82f * d.matches / maxVal).dp)
                             .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
                             .background(Color(0xFF4ADE80))
                     )
