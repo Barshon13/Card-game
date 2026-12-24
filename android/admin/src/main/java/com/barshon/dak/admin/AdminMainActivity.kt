@@ -5,30 +5,38 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Typography
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -41,16 +49,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
@@ -59,26 +64,13 @@ import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
 
-/**
- * Dak Admin — Barshon's private control app. NOT for Play Store.
- *
- * Security model:
- * - Login is Firebase Auth email/password (enable the provider in the
- *   Firebase console, create ONE admin account there).
- * - Only [ADMIN_UID] gets controls in this UI, and database.rules.json
- *   independently allows /adminConfig writes + room deletes ONLY for
- *   that uid. The UI check is convenience; the rules are the real gate.
- * - Until Barshon creates the admin account and sends its uid, both
- *   this constant and the rules keep the placeholder below, so no
- *   account can write anything. The login screen shows the signed-in
- *   uid so he can copy and send it.
- */
+/** Dak Admin — Barshon's private control app. NOT for Play Store, never share. */
 const val ADMIN_UID = "mtdNbsRRNSTqEArYNyGWZd6SQS82"
 
 private const val DATABASE_URL =
     "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
 
-/** Full /adminConfig shape. Real ads ON by default; minRequired 39, latest 41 (v41 guided practice + bot partner signalling, 2026-12-24). */
+/** Full /adminConfig shape. Real ads ON by default; minRequired 39, latest 40 (v40 stats/crash/feedback, 2026-12-24). */
 data class AdminConfig(
     val enabled: Boolean = true,
     val admobEnabled: Boolean = true,
@@ -187,6 +179,33 @@ data class RoomInfo(
     val expiresAt: Long,
 )
 
+// ── Dashboard redesign (2026-12-24) ─────────────────────────────
+// Modern casino dashboard: stat tiles, 7-day chart, bottom tabs.
+// All controls/data paths unchanged; only presentation.
+
+private val Gold = Color(0xFFE8C974)
+private val GoldSoft = Color(0xFFF3D98B)
+private val Cream = Color(0xFFF7F0DC)
+private val Muted = Color(0xFFB9C9BC)
+private val CardBg = Color(0xFF0A3524)
+private val CardBg2 = Color(0xFF0E4530)
+private val Danger = Color(0xFFF87171)
+
+private val AdminColors = darkColorScheme(
+    primary = Gold,
+    onPrimary = Color(0xFF2A1D05),
+    secondary = GoldSoft,
+    onSecondary = Color(0xFF2A1D05),
+    background = Color(0xFF02120B),
+    onBackground = Cream,
+    surface = CardBg,
+    onSurface = Cream,
+    surfaceVariant = CardBg2,
+    onSurfaceVariant = Muted,
+    outline = Gold.copy(alpha = 0.35f),
+    error = Danger,
+)
+
 class AdminMainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -195,42 +214,15 @@ class AdminMainActivity : ComponentActivity() {
             FirebaseApp.getApps(this).isNotEmpty()
         }.getOrDefault(false)
         setContent {
-            // Modern casino restyle (v41): same deep-emerald felt, gold
-            // foil and serif headings as the Dak app home.
-            MaterialTheme(
-                colorScheme = AdminCasinoColors,
-                typography = AdminCasinoTypography,
-            ) {
+            MaterialTheme(colorScheme = AdminColors) {
                 Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.radialGradient(
-                                listOf(
-                                    Color(0xFF0E5139),
-                                    Color(0xFF093A29),
-                                    Color(0xFF05261A),
-                                    Color(0xFF02120B),
-                                )
-                            )
-                        ),
-                ) {
-                    // Thin gold-foil frame inset, matching Dak Home.
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(10.dp)
-                            .border(
-                                1.dp,
-                                Color(0xFFE8C974).copy(alpha = 0.40f),
-                                RoundedCornerShape(24.dp),
-                            ),
+                    Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(
+                            listOf(Color(0xFF0B4630), Color(0xFF052A1C), Color(0xFF02120B))
+                        )
                     )
-                    Surface(
-                        modifier = Modifier.fillMaxSize(),
-                        color = Color.Transparent,
-                        contentColor = Color(0xFFF3EAD2),
-                    ) {
+                ) {
+                    Surface(Modifier.fillMaxSize(), color = Color.Transparent, contentColor = Cream) {
                         if (firebaseReady) AdminRoot() else FirebaseSetupScreen()
                     }
                 }
@@ -239,79 +231,43 @@ class AdminMainActivity : ComponentActivity() {
     }
 }
 
-// Modern casino tokens (v41) — mirrors DakColors in the main app.
-private val AdminCasinoColors = darkColorScheme(
-    primary = Color(0xFFE8C974),
-    onPrimary = Color(0xFF2A1D05),
-    secondary = Color(0xFFD4AF37),
-    onSecondary = Color(0xFF2A1D05),
-    background = Color(0xFF02120B),
-    onBackground = Color(0xFFF3EAD2),
-    surface = Color(0xFF05261A),
-    onSurface = Color(0xFFF3EAD2),
-    surfaceVariant = Color(0xFF093A29),
-    onSurfaceVariant = Color(0xFFD6C48C),
-    outline = Color(0xFFE8C974).copy(alpha = 0.45f),
-    error = Color(0xFFF87171),
-)
-
-private val AdminCasinoTypography = Typography(
-    headlineMedium = TextStyle(
-        fontFamily = FontFamily.Serif,
-        fontWeight = FontWeight.Black,
-        fontSize = 28.sp,
-        letterSpacing = 4.sp,
-    ),
-    headlineSmall = TextStyle(
-        fontFamily = FontFamily.Serif,
-        fontWeight = FontWeight.Bold,
-        fontSize = 22.sp,
-        letterSpacing = 2.sp,
-    ),
-    titleMedium = TextStyle(
-        fontFamily = FontFamily.Serif,
-        fontWeight = FontWeight.Bold,
-        fontSize = 16.sp,
-        letterSpacing = 0.5.sp,
-    ),
-)
-
-/** Serif gold-foil wordmark header, same voice as Dak Home. */
 @Composable
-private fun AdminCasinoHeader(subtitle: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = "DAK ADMIN",
-            style = MaterialTheme.typography.headlineMedium,
-            color = Color(0xFFE8C974),
-        )
-        Text(
-            text = subtitle,
-            color = Color(0xFFD6C48C),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 3.sp,
-        )
+private fun GlassCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(Brush.verticalGradient(listOf(CardBg2, CardBg)))
+            .border(1.dp, Gold.copy(alpha = 0.22f), RoundedCornerShape(20.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun SectionTitle(icon: String, title: String, badge: Int = 0) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(icon, fontSize = 18.sp)
+        Text(title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Cream)
+        if (badge > 0) {
+            Box(
+                Modifier.clip(CircleShape).background(Color(0xFFC0392B))
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            ) { Text("$badge", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White) }
+        }
     }
 }
 
 @Composable
 private fun FirebaseSetupScreen() {
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
     ) {
-        AdminCasinoHeader("SETUP বাকি")
-        Text(
-            "Firebase config এই build-এ নেই। Firebase console-এ project dak-be904-তে " +
-                "Android app হিসেবে com.barshon.dak.admin যোগ করে নতুন google-services.json " +
-                "নামিয়ে GOOGLE_SERVICES_JSON secret আপডেট করলেই পরের build-এ login চালু হবে।"
-        )
-        Text(
-            "Add com.barshon.dak.admin as an Android app in the Firebase console " +
-                "(project dak-be904), download the updated google-services.json and " +
-                "update the GOOGLE_SERVICES_JSON GitHub secret."
-        )
+        GlassCard(Modifier.fillMaxWidth()) {
+            Text("♠ DAK ADMIN", fontSize = 26.sp, fontWeight = FontWeight.Black, color = Gold)
+            Text("Firebase config এই build-এ নেই। google-services.json আপডেট করে নতুন build দিলেই login চালু হবে।", color = Muted)
+        }
     }
 }
 
@@ -338,43 +294,47 @@ private fun LoginScreen(auth: FirebaseAuth) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
     ) {
-        AdminCasinoHeader("ADMIN LOGIN / অ্যাডমিন লগইন")
-        OutlinedTextField(
-            value = email,
-            onValueChange = { email = it },
-            label = { Text("Email") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+        Text("♠", fontSize = 54.sp, color = Gold, modifier = Modifier.align(Alignment.CenterHorizontally))
+        Text(
+            "DAK ADMIN", fontSize = 30.sp, fontWeight = FontWeight.Black, color = Gold,
+            letterSpacing = 3.sp, modifier = Modifier.align(Alignment.CenterHorizontally),
         )
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text("Password") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
+        Text(
+            "কন্ট্রোল রুম", color = Muted, fontSize = 14.sp,
+            modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 24.dp),
         )
-        Button(
-            enabled = !busy && email.isNotBlank() && password.isNotBlank(),
-            onClick = {
-                busy = true
-                error = null
-                auth.signInWithEmailAndPassword(email.trim(), password)
-                    .addOnCompleteListener { task ->
-                        busy = false
-                        if (!task.isSuccessful) {
-                            error = "Login failed: ${task.exception?.message ?: "unknown"}. " +
-                                "Firebase console-এ Email/Password provider চালু আর admin " +
-                                "account তৈরি আছে কিনা দেখো।"
+        GlassCard(Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = email, onValueChange = { email = it },
+                label = { Text("Email") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = password, onValueChange = { password = it },
+                label = { Text("Password") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                enabled = !busy && email.isNotBlank() && password.isNotBlank(),
+                onClick = {
+                    busy = true; error = null
+                    auth.signInWithEmailAndPassword(email.trim(), password)
+                        .addOnCompleteListener { task ->
+                            busy = false
+                            if (!task.isSuccessful) {
+                                error = "Login হয়নি: ${task.exception?.message ?: "unknown"}"
+                            }
                         }
-                    }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text(if (busy) "…" else "Login / লগইন") }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                },
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+                shape = RoundedCornerShape(14.dp),
+            ) { Text(if (busy) "…" else "লগইন", fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+            error?.let { Text(it, color = Danger, fontSize = 13.sp) }
+        }
     }
 }
 
@@ -382,26 +342,52 @@ private fun LoginScreen(auth: FirebaseAuth) {
 private fun DeniedScreen(uid: String, onSignOut: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
     ) {
-        Text("Access denied / অনুমতি নেই", style = MaterialTheme.typography.headlineSmall)
-        Text(
-            "এই account admin হিসেবে সেট করা নেই। নিচের uid-টা কপি করে পাঠাও — " +
-                "admin app আর database rules-এ এই uid বসিয়ে নতুন build দিলেই control খুলবে।"
-        )
-        Text("Your uid:")
-        Text(uid, style = MaterialTheme.typography.titleMedium)
-        Button(onClick = { clipboard.setText(AnnotatedString(uid)) }) {
-            Text("Copy uid / uid কপি করো")
+        GlassCard(Modifier.fillMaxWidth()) {
+            Text("⛔ অনুমতি নেই", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Danger)
+            Text("এই account admin নয়। নিচের uid পাঠাও।", color = Muted)
+            Text(uid, fontSize = 13.sp, color = GoldSoft)
+            Button(
+                onClick = { clipboard.setText(AnnotatedString(uid)) },
+                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+            ) { Text("uid কপি করো", fontWeight = FontWeight.Bold) }
+            OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) { Text("Sign out") }
         }
-        OutlinedButton(onClick = onSignOut) { Text("Sign out") }
     }
+}
+
+// ── Data holders ────────────────────────────────────────────────
+
+data class DayStats(val day: String, val firstOpens: Long, val opens: Long, val matches: Long)
+
+data class CrashInfo(
+    val id: String, val timestamp: Long, val appVersion: String,
+    val deviceModel: String, val androidVersion: String,
+    val exceptionClass: String, val message: String, val stackTrace: String,
+)
+
+data class FeedbackInfo(
+    val id: String, val timestamp: Long, val category: String,
+    val message: String, val contact: String, val appVersion: String, val read: Boolean,
+)
+
+private fun formatTimestamp(ts: Long): String =
+    if (ts <= 0L) "?" else java.text.SimpleDateFormat("dd MMM, HH:mm", java.util.Locale.US)
+        .format(java.util.Date(ts))
+
+private enum class Tab(val icon: String, val label: String) {
+    DASH("📊", "ড্যাশবোর্ড"),
+    CONTROL("🎛️", "কন্ট্রোল"),
+    INBOX("💬", "মতামত"),
+    ROOMS("🃏", "রুম"),
 }
 
 @Composable
 private fun AdminHome(auth: FirebaseAuth) {
     val db = remember { FirebaseDatabase.getInstance(DATABASE_URL) }
+    var tab by remember { mutableStateOf(Tab.DASH) }
     var config by remember { mutableStateOf(AdminConfig()) }
     var configLoaded by remember { mutableStateOf(false) }
     var rooms by remember { mutableStateOf<List<RoomInfo>>(emptyList()) }
@@ -409,26 +395,27 @@ private fun AdminHome(auth: FirebaseAuth) {
     var status by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var roomToClose by remember { mutableStateOf<RoomInfo?>(null) }
+    var days by remember { mutableStateOf<List<DayStats>>(emptyList()) }
+    var statsError by remember { mutableStateOf<String?>(null) }
+    var crashes by remember { mutableStateOf<List<CrashInfo>>(emptyList()) }
+    var crashError by remember { mutableStateOf<String?>(null) }
+    var feedback by remember { mutableStateOf<List<FeedbackInfo>>(emptyList()) }
+    var feedbackError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         db.getReference("adminConfig").get()
             .addOnSuccessListener { snap ->
-                config = AdminConfig.fromSnapshot(snap)
-                configLoaded = true
-                if (!snap.exists()) {
-                    status = "/adminConfig এখনো নেই — Save করলেই তৈরি হবে " +
-                        "(rules publish + admin uid বসানো থাকতে হবে)।"
-                }
+                config = AdminConfig.fromSnapshot(snap); configLoaded = true
+                if (!snap.exists()) status = "Config এখনো নেই — Save করলেই তৈরি হবে।"
             }
             .addOnFailureListener { e ->
-                configLoaded = true
-                status = "Config পড়া যায়নি: ${e.message}. Rules publish হয়েছে কিনা দেখো।"
+                configLoaded = true; status = "Config পড়া যায়নি: ${e.message}"
             }
     }
 
     DisposableEffect(Unit) {
-        val ref = db.getReference("rooms")
-        val listener = object : ValueEventListener {
+        val roomsRef = db.getReference("rooms")
+        val roomsListener = object : ValueEventListener {
             override fun onDataChange(snap: DataSnapshot) {
                 roomsError = null
                 rooms = snap.children.map { room ->
@@ -451,211 +438,347 @@ private fun AdminHome(auth: FirebaseAuth) {
                     )
                 }.sortedByDescending { it.createdAt }
             }
-
             override fun onCancelled(error: DatabaseError) {
-                roomsError = "Rooms পড়া যায়নি: ${error.message}. " +
-                    "Database rules publish + admin uid বসানো না থাকলে এমন হবে।"
+                roomsError = "রুম পড়া যায়নি: ${error.message}"
             }
         }
-        ref.addValueEventListener(listener)
-        onDispose { ref.removeEventListener(listener) }
+        roomsRef.addValueEventListener(roomsListener)
+
+        val statsRef = db.getReference("stats/daily").orderByKey().limitToLast(7)
+        val statsListener = object : ValueEventListener {
+            override fun onDataChange(snap: DataSnapshot) {
+                statsError = null
+                days = snap.children.map { day ->
+                    DayStats(
+                        day = day.key ?: "?",
+                        firstOpens = day.child("firstOpens").getValue(Long::class.java) ?: 0L,
+                        opens = day.child("opens").getValue(Long::class.java) ?: 0L,
+                        matches = day.child("matches").getValue(Long::class.java) ?: 0L,
+                    )
+                }.sortedBy { it.day }
+            }
+            override fun onCancelled(error: DatabaseError) {
+                statsError = "হিসাব পড়া যায়নি: ${error.message}"
+            }
+        }
+        statsRef.addValueEventListener(statsListener)
+
+        val crashRef = db.getReference("crashReports").orderByChild("timestamp").limitToLast(30)
+        val crashListener = object : ValueEventListener {
+            override fun onDataChange(snap: DataSnapshot) {
+                crashError = null
+                crashes = snap.children.map { c ->
+                    CrashInfo(
+                        id = c.key ?: "?",
+                        timestamp = c.child("timestamp").getValue(Long::class.java) ?: 0L,
+                        appVersion = "${c.child("appVersionName").getValue(String::class.java) ?: "?"} (" +
+                            "${c.child("appVersionCode").getValue(Long::class.java) ?: "?"})",
+                        deviceModel = c.child("deviceModel").getValue(String::class.java) ?: "?",
+                        androidVersion = c.child("androidVersion").getValue(String::class.java) ?: "?",
+                        exceptionClass = c.child("exceptionClass").getValue(String::class.java) ?: "?",
+                        message = c.child("message").getValue(String::class.java) ?: "",
+                        stackTrace = c.child("stackTrace").getValue(String::class.java) ?: "",
+                    )
+                }.sortedByDescending { it.timestamp }
+            }
+            override fun onCancelled(error: DatabaseError) {
+                crashError = "Crash পড়া যায়নি: ${error.message}"
+            }
+        }
+        crashRef.addValueEventListener(crashListener)
+
+        val feedbackRef = db.getReference("feedback").orderByChild("timestamp").limitToLast(50)
+        val feedbackListener = object : ValueEventListener {
+            override fun onDataChange(snap: DataSnapshot) {
+                feedbackError = null
+                feedback = snap.children.map { f ->
+                    FeedbackInfo(
+                        id = f.key ?: "?",
+                        timestamp = f.child("timestamp").getValue(Long::class.java) ?: 0L,
+                        category = f.child("category").getValue(String::class.java) ?: "other",
+                        message = f.child("message").getValue(String::class.java) ?: "",
+                        contact = f.child("contact").getValue(String::class.java) ?: "",
+                        appVersion = "${f.child("appVersionName").getValue(String::class.java) ?: "?"} (" +
+                            "${f.child("appVersionCode").getValue(Long::class.java) ?: "?"})",
+                        read = f.child("read").getValue(Boolean::class.java) ?: false,
+                    )
+                }.sortedByDescending { it.timestamp }
+            }
+            override fun onCancelled(error: DatabaseError) {
+                feedbackError = "মতামত পড়া যায়নি: ${error.message}"
+            }
+        }
+        feedbackRef.addValueEventListener(feedbackListener)
+
+        onDispose {
+            roomsRef.removeEventListener(roomsListener)
+            statsRef.removeEventListener(statsListener)
+            crashRef.removeEventListener(crashListener)
+            feedbackRef.removeEventListener(feedbackListener)
+        }
     }
 
     fun save() {
-        saving = true
-        status = null
+        saving = true; status = null
         db.getReference("adminConfig").setValue(config.toMap())
-            .addOnSuccessListener {
-                saving = false
-                status = "Saved ✓ Dak app-এ সঙ্গে সঙ্গে apply হবে (live listener)।"
-            }
-            .addOnFailureListener { e ->
-                saving = false
-                status = "Save ব্যর্থ: ${e.message}. সম্ভবত rules publish হয়নি বা " +
-                    "admin uid বসানো নেই — Firebase console-এ database.rules.json publish করো।"
-            }
+            .addOnSuccessListener { saving = false; status = "✓ সংরক্ষিত — app-এ সঙ্গে সঙ্গে চালু" }
+            .addOnFailureListener { e -> saving = false; status = "Save হয়নি: ${e.message}" }
     }
 
     val now = System.currentTimeMillis()
     val liveRooms = rooms.filter { it.expiresAt == 0L || it.expiresAt > now }
     val playersOnline = liveRooms.sumOf { it.playersOnline }
+    val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+    val todayStats = days.firstOrNull { it.day == today }
+    val unread = feedback.count { !it.read }
 
-    Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    Column(Modifier.fillMaxSize()) {
+        // Header
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AdminCasinoHeader("CONTROL ROOM")
-            OutlinedButton(onClick = { auth.signOut() }) { Text("Sign out") }
+            Column(Modifier.weight(1f)) {
+                Text("♠ DAK ADMIN", fontSize = 21.sp, fontWeight = FontWeight.Black, color = Gold, letterSpacing = 2.sp)
+                Text(
+                    if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে",
+                    fontSize = 12.sp,
+                    color = if (config.maintenanceEnabled) Danger else Color(0xFF4ADE80),
+                )
+            }
+            TextButton(onClick = { auth.signOut() }) { Text("Sign out", color = Muted) }
         }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Live / এখনকার অবস্থা", style = MaterialTheme.typography.titleMedium)
-                Text("Live rooms: ${liveRooms.size}  (মোট record: ${rooms.size})")
-                Text("Players online (estimate / আনুমানিক): $playersOnline")
-                Text("Matches today: নিচের Stats অংশে দেখো (v40 থেকে হিসাব আসে)।")
-                roomsError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        Box(Modifier.weight(1f)) {
+            Column(
+                Modifier.fillMaxSize().padding(horizontal = 14.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (tab) {
+                    Tab.DASH -> DashboardTab(
+                        liveRooms = liveRooms.size, totalRooms = rooms.size,
+                        playersOnline = playersOnline, todayStats = todayStats,
+                        days = days, unread = unread, crashCount = crashes.size,
+                        errors = listOfNotNull(roomsError, statsError),
+                        onOpenInbox = { tab = Tab.INBOX },
+                    )
+                    Tab.CONTROL -> ControlTab(
+                        config = config, configLoaded = configLoaded,
+                        saving = saving, status = status,
+                        onChange = { config = it }, onSave = { save() },
+                    )
+                    Tab.INBOX -> InboxTab(
+                        db = db, feedback = feedback, crashes = crashes,
+                        errors = listOfNotNull(feedbackError, crashError),
+                        onStatus = { status = it },
+                    )
+                    Tab.ROOMS -> RoomsTab(
+                        rooms = rooms, now = now, error = roomsError,
+                        onClose = { roomToClose = it },
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
             }
         }
 
-        StatsCrashFeedbackSections(db)
-
-        if (!configLoaded) Text("Config loading…")
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Ads / বিজ্ঞাপন", style = MaterialTheme.typography.titleMedium)
-                ToggleRow("সব ads (master)", config.enabled) {
-                    config = config.copy(enabled = it)
-                }
-                ToggleRow("AdMob", config.admobEnabled) {
-                    config = config.copy(admobEnabled = it)
-                }
-                ToggleRow("Banner", config.bannerEnabled) {
-                    config = config.copy(bannerEnabled = it)
-                }
-                ToggleRow("Banner on Home", config.showBannerOnHome) {
-                    config = config.copy(showBannerOnHome = it)
-                }
-                ToggleRow("Interstitial after match", config.showInterstitialAfterMatch) {
-                    config = config.copy(showInterstitialAfterMatch = it)
-                }
-                ToggleRow("Rewarded theme unlock", config.rewardedThemeEnabled) {
-                    config = config.copy(rewardedThemeEnabled = it)
-                }
-                NumberField("Interstitial cooldown (sec)", config.interstitialCooldownSec) {
-                    config = config.copy(interstitialCooldownSec = it.coerceIn(15, 600))
-                }
-                NumberField("Rewarded cooldown (sec)", config.rewardedCooldownSec) {
-                    // Client floor is 60s (IVT minimum gap); keep admin input inside it.
-                    config = config.copy(rewardedCooldownSec = it.coerceIn(60, 86_400))
-                }
-                NumberField("Rewarded daily cap", config.rewardedDailyCap) {
-                    // Client ceiling is 20/day; keep admin input inside it.
-                    config = config.copy(rewardedDailyCap = it.coerceIn(1, 20))
-                }
-                TextField("Banner unit ID", config.bannerAdUnitId) {
-                    config = config.copy(bannerAdUnitId = it)
-                }
-                TextField("Interstitial unit ID", config.interstitialAdUnitId) {
-                    config = config.copy(interstitialAdUnitId = it)
-                }
-                TextField("Rewarded unit ID", config.rewardedAdUnitId) {
-                    config = config.copy(rewardedAdUnitId = it)
-                }
-            }
-        }
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Version / Update", style = MaterialTheme.typography.titleMedium)
-                NumberField("Min required versionCode (force update)", config.minRequiredVersionCode) {
-                    config = config.copy(minRequiredVersionCode = it.coerceAtLeast(1))
-                }
-                NumberField("Latest versionCode (soft prompt)", config.latestVersionCode) {
-                    config = config.copy(latestVersionCode = it.coerceAtLeast(1))
-                }
-                TextField("Update title", config.updateTitle) {
-                    config = config.copy(updateTitle = it)
-                }
-                TextField("Update message", config.updateMessage) {
-                    config = config.copy(updateMessage = it)
-                }
-            }
-        }
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Announcement / ঘোষণা", style = MaterialTheme.typography.titleMedium)
-                ToggleRow("ঘোষণা দেখাও", config.announcementEnabled) {
-                    config = config.copy(announcementEnabled = it)
-                }
-                TextField("ঘোষণার লেখা", config.announcementText) {
-                    config = config.copy(announcementText = it)
-                }
-                Spacer(Modifier.height(4.dp))
-                Text("Maintenance / রক্ষণাবেক্ষণ", style = MaterialTheme.typography.titleMedium)
-                Text("চালু থাকলে online বন্ধ, offline/Bluetooth চলবে।")
-                ToggleRow("Maintenance mode", config.maintenanceEnabled) {
-                    config = config.copy(maintenanceEnabled = it)
-                }
-                TextField("Maintenance message", config.maintenanceMessage) {
-                    config = config.copy(maintenanceMessage = it)
-                }
-            }
-        }
-
-        Button(
-            enabled = !saving && configLoaded,
-            onClick = { save() },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text(if (saving) "Saving…" else "Save / সংরক্ষণ করো") }
-        status?.let { Text(it) }
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Rooms / রুমসমূহ", style = MaterialTheme.typography.titleMedium)
-                if (rooms.isEmpty()) Text("কোনো room নেই (বা পড়ার অনুমতি নেই)।")
-                rooms.forEach { room ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("#${room.code} · ${room.status} · host: ${room.hostName}")
-                            Text(
-                                "players online ${room.playersOnline}/${room.playersTotal}" +
-                                    if (room.expiresAt in 1..now) " · expired" else ""
-                            )
-                        }
-                        OutlinedButton(onClick = { roomToClose = room }) {
-                            Text("Close")
+        // Bottom nav
+        Row(
+            Modifier.fillMaxWidth()
+                .background(Color(0xFF04180F))
+                .border(1.dp, Gold.copy(alpha = 0.18f))
+                .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            Tab.entries.forEach { t ->
+                val selected = tab == t
+                Column(
+                    Modifier.clip(RoundedCornerShape(14.dp))
+                        .background(if (selected) Gold.copy(alpha = 0.16f) else Color.Transparent)
+                        .clickable { tab = t }
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box {
+                        Text(t.icon, fontSize = 20.sp)
+                        if (t == Tab.INBOX && unread > 0) {
+                            Box(
+                                Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-4).dp)
+                                    .clip(CircleShape).background(Color(0xFFC0392B))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            ) {
+                                Text("$unread", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            }
                         }
                     }
+                    Text(
+                        t.label, fontSize = 11.sp,
+                        color = if (selected) Gold else Muted,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    )
                 }
             }
         }
-        Spacer(Modifier.height(24.dp))
     }
 
     roomToClose?.let { room ->
         AlertDialog(
             onDismissRequest = { roomToClose = null },
-            title = { Text("Room #${room.code} বন্ধ করবে?") },
-            text = { Text("Room-টা মুছে যাবে, ভেতরের খেলোয়াড়দের match ভেঙে যাবে।") },
+            title = { Text("রুম #${room.code} বন্ধ করবে?") },
+            text = { Text("ভেতরের খেলোয়াড়দের match ভেঙে যাবে।") },
             confirmButton = {
                 TextButton(onClick = {
                     roomToClose = null
                     db.getReference("rooms").child(room.code).removeValue()
-                        .addOnSuccessListener { status = "Room #${room.code} বন্ধ হয়েছে ✓" }
-                        .addOnFailureListener { e ->
-                            status = "Room বন্ধ ব্যর্থ: ${e.message}. Rules publish/" +
-                                "admin uid যাচাই করো।"
-                        }
-                }) { Text("Close room") }
+                        .addOnSuccessListener { status = "রুম #${room.code} বন্ধ ✓" }
+                        .addOnFailureListener { e -> status = "বন্ধ হয়নি: ${e.message}" }
+                }) { Text("বন্ধ করো", color = Danger) }
             },
             dismissButton = {
-                TextButton(onClick = { roomToClose = null }) { Text("Cancel") }
+                TextButton(onClick = { roomToClose = null }) { Text("না") }
             },
         )
     }
 }
 
+// ── Dashboard ───────────────────────────────────────────────────
+
 @Composable
-private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun StatTile(icon: String, label: String, value: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(Brush.verticalGradient(listOf(CardBg2, CardBg)))
+            .border(1.dp, Gold.copy(alpha = 0.22f), RoundedCornerShape(18.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(icon, fontSize = 18.sp)
+        Text(value, fontSize = 30.sp, fontWeight = FontWeight.Black, color = Cream)
+        Text(label, fontSize = 12.sp, color = Muted)
+    }
+}
+
+@Composable
+private fun DashboardTab(
+    liveRooms: Int, totalRooms: Int, playersOnline: Int,
+    todayStats: DayStats?, days: List<DayStats>,
+    unread: Int, crashCount: Int, errors: List<String>,
+    onOpenInbox: () -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        StatTile("🃏", "Live রুম (মোট $totalRooms)", "$liveRooms", Modifier.weight(1f))
+        StatTile("👥", "খেলোয়াড় online", "$playersOnline", Modifier.weight(1f))
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        StatTile("⬇️", "আজ নতুন install", "${todayStats?.firstOpens ?: 0}", Modifier.weight(1f))
+        StatTile("▶️", "আজ খুলেছে", "${todayStats?.opens ?: 0}", Modifier.weight(1f))
+        StatTile("🏆", "আজ match শেষ", "${todayStats?.matches ?: 0}", Modifier.weight(1f))
+    }
+
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("📈", "শেষ ৭ দিন")
+        if (days.isEmpty()) {
+            Text("এখনো হিসাব আসেনি — নতুন version ব্যবহার শুরু হলে আসবে।", color = Muted, fontSize = 13.sp)
+        } else {
+            WeekChart(days)
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("■ খুলেছে", color = Gold, fontSize = 12.sp)
+                Text("■ match", color = Color(0xFF4ADE80), fontSize = 12.sp)
+            }
+        }
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            Modifier.weight(1f).clip(RoundedCornerShape(18.dp))
+                .background(Brush.verticalGradient(listOf(CardBg2, CardBg)))
+                .border(1.dp, Gold.copy(alpha = 0.22f), RoundedCornerShape(18.dp))
+                .clickable { onOpenInbox() }.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text("💬", fontSize = 18.sp)
+            Text("$unread", fontSize = 30.sp, fontWeight = FontWeight.Black, color = if (unread > 0) GoldSoft else Cream)
+            Text("না-পড়া মতামত", fontSize = 12.sp, color = Muted)
+        }
+        StatTile("💥", "Crash report", "$crashCount", Modifier.weight(1f))
+    }
+
+    errors.forEach { Text(it, color = Danger, fontSize = 13.sp) }
+}
+
+@Composable
+private fun WeekChart(days: List<DayStats>) {
+    val maxVal = maxOf(1L, days.maxOf { maxOf(it.opens, it.matches) })
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        Modifier.fillMaxWidth().height(130.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        days.forEach { d ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    Box(
+                        Modifier.width(13.dp)
+                            .height((8 + 82 * d.opens / maxVal).dp)
+                            .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                            .background(Gold)
+                    )
+                    Box(
+                        Modifier.width(13.dp)
+                            .height((8 + 82 * d.matches / maxVal).dp)
+                            .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                            .background(Color(0xFF4ADE80))
+                    )
+                }
+                Text(d.day.takeLast(2), fontSize = 11.sp, color = Muted)
+                Text("${d.opens}/${d.matches}", fontSize = 10.sp, color = Muted)
+            }
+        }
+    }
+}
+
+// ── Control ─────────────────────────────────────────────────────
+
+@Composable
+private fun ToggleRow(icon: String, label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Text(icon, fontSize = 17.sp, modifier = Modifier.padding(end = 10.dp))
+        Text(label, fontSize = 15.sp, color = Cream, modifier = Modifier.weight(1f))
+        Switch(
+            checked = checked, onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF2A1D05),
+                checkedTrackColor = Gold,
+                uncheckedThumbColor = Muted,
+                uncheckedTrackColor = Color(0xFF1C3A2C),
+            ),
+        )
+    }
+}
+
+@Composable
+private fun SliderRow(
+    icon: String, label: String, valueText: String,
+    value: Float, range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(icon, fontSize = 17.sp, modifier = Modifier.padding(end = 10.dp))
+            Text(label, fontSize = 15.sp, color = Cream, modifier = Modifier.weight(1f))
+            Text(valueText, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = GoldSoft)
+        }
+        Slider(
+            value = value, onValueChange = onChange, valueRange = range,
+            colors = SliderDefaults.colors(thumbColor = Gold, activeTrackColor = Gold),
+        )
     }
 }
 
@@ -668,8 +791,7 @@ private fun NumberField(label: String, value: Int, onChange: (Int) -> Unit) {
             text = raw.filter { it.isDigit() }.take(9)
             text.toIntOrNull()?.let(onChange)
         },
-        label = { Text(label) },
-        singleLine = true,
+        label = { Text(label) }, singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
         modifier = Modifier.fillMaxWidth(),
     )
@@ -678,285 +800,221 @@ private fun NumberField(label: String, value: Int, onChange: (Int) -> Unit) {
 @Composable
 private fun TextField(label: String, value: String, onChange: (String) -> Unit) {
     OutlinedTextField(
-        value = value,
-        onValueChange = onChange,
-        label = { Text(label) },
-        modifier = Modifier.fillMaxWidth(),
+        value = value, onValueChange = onChange,
+        label = { Text(label) }, modifier = Modifier.fillMaxWidth(),
     )
 }
 
-/** One day of anonymous counters from /stats/daily/<yyyy-MM-dd>. */
-data class DayStats(
-    val day: String,
-    val firstOpens: Long,
-    val opens: Long,
-    val matches: Long,
-)
-
-/** One anonymous crash report from /crashReports. */
-data class CrashInfo(
-    val id: String,
-    val timestamp: Long,
-    val appVersion: String,
-    val deviceModel: String,
-    val androidVersion: String,
-    val exceptionClass: String,
-    val message: String,
-    val stackTrace: String,
-)
-
-/** One user feedback entry from /feedback. */
-data class FeedbackInfo(
-    val id: String,
-    val timestamp: Long,
-    val category: String,
-    val message: String,
-    val contact: String,
-    val appVersion: String,
-    val read: Boolean,
-)
-
-private fun formatTimestamp(ts: Long): String =
-    if (ts <= 0L) "?" else java.text.SimpleDateFormat(
-        "yyyy-MM-dd HH:mm",
-        java.util.Locale.US,
-    ).format(java.util.Date(ts))
-
-/**
- * Stats / Crash / Feedback sections (2026-12-24). Data comes from the
- * Dak app's anonymous counters (/stats), queued crash reports
- * (/crashReports) and Settings feedback (/feedback). All three paths
- * are admin-read-only in database.rules.json, so these sections show
- * an error until the updated rules are published.
- */
 @Composable
-private fun StatsCrashFeedbackSections(db: FirebaseDatabase) {
-    var days by remember { mutableStateOf<List<DayStats>>(emptyList()) }
-    var statsError by remember { mutableStateOf<String?>(null) }
-    var crashes by remember { mutableStateOf<List<CrashInfo>>(emptyList()) }
-    var crashError by remember { mutableStateOf<String?>(null) }
+private fun ControlTab(
+    config: AdminConfig, configLoaded: Boolean, saving: Boolean,
+    status: String?, onChange: (AdminConfig) -> Unit, onSave: () -> Unit,
+) {
+    if (!configLoaded) Text("লোড হচ্ছে…", color = Muted)
+
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("📺", "বিজ্ঞাপন")
+        ToggleRow("🔌", "সব ads", config.enabled) { onChange(config.copy(enabled = it)) }
+        ToggleRow("🎯", "AdMob", config.admobEnabled) { onChange(config.copy(admobEnabled = it)) }
+        ToggleRow("🖼️", "Banner", config.bannerEnabled) { onChange(config.copy(bannerEnabled = it)) }
+        ToggleRow("🏠", "Home-এ banner", config.showBannerOnHome) { onChange(config.copy(showBannerOnHome = it)) }
+        ToggleRow("🎬", "Match শেষে interstitial", config.showInterstitialAfterMatch) {
+            onChange(config.copy(showInterstitialAfterMatch = it))
+        }
+        ToggleRow("🎁", "Rewarded theme unlock", config.rewardedThemeEnabled) {
+            onChange(config.copy(rewardedThemeEnabled = it))
+        }
+        SliderRow(
+            "⏱️", "Interstitial বিরতি", "${config.interstitialCooldownSec} সে.",
+            config.interstitialCooldownSec.toFloat(), 15f..600f,
+        ) { onChange(config.copy(interstitialCooldownSec = it.toInt().coerceIn(15, 600))) }
+        SliderRow(
+            "⏳", "Rewarded বিরতি", "${config.rewardedCooldownSec / 60} মি.",
+            (config.rewardedCooldownSec / 60).toFloat(), 1f..60f,
+        ) { onChange(config.copy(rewardedCooldownSec = (it.toInt() * 60).coerceIn(60, 86_400))) }
+        SliderRow(
+            "🔢", "Rewarded দিনে সর্বোচ্চ", "${config.rewardedDailyCap} বার",
+            config.rewardedDailyCap.toFloat(), 1f..20f,
+        ) { onChange(config.copy(rewardedDailyCap = it.toInt().coerceIn(1, 20))) }
+    }
+
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🔄", "Update")
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.weight(1f)) {
+                NumberField("Force update (min)", config.minRequiredVersionCode) {
+                    onChange(config.copy(minRequiredVersionCode = it.coerceAtLeast(1)))
+                }
+            }
+            Column(Modifier.weight(1f)) {
+                NumberField("সর্বশেষ (latest)", config.latestVersionCode) {
+                    onChange(config.copy(latestVersionCode = it.coerceAtLeast(1)))
+                }
+            }
+        }
+        TextField("Update শিরোনাম", config.updateTitle) { onChange(config.copy(updateTitle = it)) }
+        TextField("Update বার্তা", config.updateMessage) { onChange(config.copy(updateMessage = it)) }
+    }
+
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("📣", "ঘোষণা")
+        ToggleRow("👁️", "ঘোষণা দেখাও", config.announcementEnabled) {
+            onChange(config.copy(announcementEnabled = it))
+        }
+        if (config.announcementEnabled) {
+            TextField("ঘোষণার লেখা", config.announcementText) { onChange(config.copy(announcementText = it)) }
+        }
+    }
+
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🔧", "Maintenance")
+        Text("চালু থাকলে online বন্ধ, offline/Bluetooth চলবে।", color = Muted, fontSize = 13.sp)
+        ToggleRow("🚧", "Maintenance mode", config.maintenanceEnabled) {
+            onChange(config.copy(maintenanceEnabled = it))
+        }
+        if (config.maintenanceEnabled) {
+            TextField("বার্তা", config.maintenanceMessage) { onChange(config.copy(maintenanceMessage = it)) }
+        }
+    }
+
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🆔", "Ad unit ID")
+        TextField("Banner", config.bannerAdUnitId) { onChange(config.copy(bannerAdUnitId = it)) }
+        TextField("Interstitial", config.interstitialAdUnitId) { onChange(config.copy(interstitialAdUnitId = it)) }
+        TextField("Rewarded", config.rewardedAdUnitId) { onChange(config.copy(rewardedAdUnitId = it)) }
+    }
+
+    Button(
+        enabled = !saving && configLoaded, onClick = onSave,
+        modifier = Modifier.fillMaxWidth().height(54.dp),
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Text(if (saving) "সংরক্ষণ হচ্ছে…" else "💾 সংরক্ষণ করো", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+    }
+    status?.let { Text(it, color = GoldSoft, fontSize = 14.sp) }
+}
+
+// ── Inbox: feedback + crashes ───────────────────────────────────
+
+@Composable
+private fun InboxTab(
+    db: FirebaseDatabase, feedback: List<FeedbackInfo>, crashes: List<CrashInfo>,
+    errors: List<String>, onStatus: (String) -> Unit,
+) {
     var expandedCrash by remember { mutableStateOf<String?>(null) }
-    var feedback by remember { mutableStateOf<List<FeedbackInfo>>(emptyList()) }
-    var feedbackError by remember { mutableStateOf<String?>(null) }
-    var actionStatus by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(Unit) {
-        val statsRef = db.getReference("stats/daily").orderByKey().limitToLast(7)
-        val statsListener = object : ValueEventListener {
-            override fun onDataChange(snap: DataSnapshot) {
-                statsError = null
-                days = snap.children.map { day ->
-                    DayStats(
-                        day = day.key ?: "?",
-                        firstOpens = day.child("firstOpens")
-                            .getValue(Long::class.java) ?: 0L,
-                        opens = day.child("opens")
-                            .getValue(Long::class.java) ?: 0L,
-                        matches = day.child("matches")
-                            .getValue(Long::class.java) ?: 0L,
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("💬", "মতামত", badge = feedback.count { !it.read })
+        if (feedback.isEmpty()) Text("কোনো মতামত নেই।", color = Muted)
+        feedback.forEach { f ->
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF062117)).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!f.read) {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(Gold))
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(
+                        when (f.category) {
+                            "bug" -> "🐞 সমস্যা"; "suggestion" -> "💡 পরামর্শ"; else -> "💬 অন্য"
+                        },
+                        fontWeight = FontWeight.Bold, color = GoldSoft, fontSize = 13.sp,
                     )
-                }.sortedByDescending { it.day }
+                    Spacer(Modifier.weight(1f))
+                    Text("${formatTimestamp(f.timestamp)} · v${f.appVersion}", color = Muted, fontSize = 11.sp)
+                }
+                Text(f.message, color = Cream, fontSize = 15.sp)
+                if (f.contact.isNotBlank()) Text("📩 ${f.contact}", color = Muted, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!f.read) {
+                        OutlinedButton(onClick = {
+                            db.getReference("feedback").child(f.id).child("read").setValue(true)
+                                .addOnFailureListener { e -> onStatus("হয়নি: ${e.message}") }
+                        }) { Text("✓ পড়া হয়েছে") }
+                    }
+                    OutlinedButton(onClick = {
+                        db.getReference("feedback").child(f.id).removeValue()
+                            .addOnSuccessListener { onStatus("মতামত মুছে গেছে ✓") }
+                            .addOnFailureListener { e -> onStatus("মোছা হয়নি: ${e.message}") }
+                    }) { Text("🗑️ মুছো", color = Danger) }
+                }
             }
-
-            override fun onCancelled(error: DatabaseError) {
-                statsError = "Stats পড়া যায়নি: ${error.message}. " +
-                    "নতুন database rules publish হয়েছে কিনা দেখো।"
-            }
-        }
-        statsRef.addValueEventListener(statsListener)
-
-        val crashRef = db.getReference("crashReports")
-            .orderByChild("timestamp").limitToLast(30)
-        val crashListener = object : ValueEventListener {
-            override fun onDataChange(snap: DataSnapshot) {
-                crashError = null
-                crashes = snap.children.map { c ->
-                    CrashInfo(
-                        id = c.key ?: "?",
-                        timestamp = c.child("timestamp")
-                            .getValue(Long::class.java) ?: 0L,
-                        appVersion = "${c.child("appVersionName")
-                            .getValue(String::class.java) ?: "?"} (" +
-                            "${c.child("appVersionCode")
-                                .getValue(Long::class.java) ?: "?"})",
-                        deviceModel = c.child("deviceModel")
-                            .getValue(String::class.java) ?: "?",
-                        androidVersion = c.child("androidVersion")
-                            .getValue(String::class.java) ?: "?",
-                        exceptionClass = c.child("exceptionClass")
-                            .getValue(String::class.java) ?: "?",
-                        message = c.child("message")
-                            .getValue(String::class.java) ?: "",
-                        stackTrace = c.child("stackTrace")
-                            .getValue(String::class.java) ?: "",
-                    )
-                }.sortedByDescending { it.timestamp }
-            }
-
-            override fun onCancelled(error: DatabaseError) {
-                crashError = "Crash report পড়া যায়নি: ${error.message}. " +
-                    "নতুন database rules publish হয়েছে কিনা দেখো।"
-            }
-        }
-        crashRef.addValueEventListener(crashListener)
-
-        val feedbackRef = db.getReference("feedback")
-            .orderByChild("timestamp").limitToLast(50)
-        val feedbackListener = object : ValueEventListener {
-            override fun onDataChange(snap: DataSnapshot) {
-                feedbackError = null
-                feedback = snap.children.map { f ->
-                    FeedbackInfo(
-                        id = f.key ?: "?",
-                        timestamp = f.child("timestamp")
-                            .getValue(Long::class.java) ?: 0L,
-                        category = f.child("category")
-                            .getValue(String::class.java) ?: "other",
-                        message = f.child("message")
-                            .getValue(String::class.java) ?: "",
-                        contact = f.child("contact")
-                            .getValue(String::class.java) ?: "",
-                        appVersion = "${f.child("appVersionName")
-                            .getValue(String::class.java) ?: "?"} (" +
-                            "${f.child("appVersionCode")
-                                .getValue(Long::class.java) ?: "?"})",
-                        read = f.child("read")
-                            .getValue(Boolean::class.java) ?: false,
-                    )
-                }.sortedByDescending { it.timestamp }
-            }
-
-            override fun onCancelled(error: DatabaseError) {
-                feedbackError = "Feedback পড়া যায়নি: ${error.message}. " +
-                    "নতুন database rules publish হয়েছে কিনা দেখো।"
-            }
-        }
-        feedbackRef.addValueEventListener(feedbackListener)
-
-        onDispose {
-            statsRef.removeEventListener(statsListener)
-            crashRef.removeEventListener(crashListener)
-            feedbackRef.removeEventListener(feedbackListener)
         }
     }
 
-    val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
-        .format(java.util.Date())
-    val todayStats = days.firstOrNull { it.day == today }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Stats / হিসাব (শেষ ৭ দিন)", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "আজ ($today): নতুন install/first open " +
-                    "${todayStats?.firstOpens ?: 0}, খুলেছে (install) " +
-                    "${todayStats?.opens ?: 0}, শেষ হওয়া match " +
-                    "${todayStats?.matches ?: 0}"
-            )
-            if (days.isEmpty() && statsError == null) {
-                Text("এখনো কোনো হিসাব আসেনি — v40 ব্যবহার শুরু হলে আসবে।")
-            }
-            days.forEach { d ->
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("💥", "Crash", badge = crashes.size)
+        if (crashes.isEmpty()) Text("কোনো crash নেই — ভালো খবর! 🎉", color = Muted)
+        crashes.forEach { c ->
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF062117)).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Text(
-                    "${d.day}: first open ${d.firstOpens} · " +
-                        "opens ${d.opens} · matches ${d.matches}"
+                    c.exceptionClass.substringAfterLast('.') +
+                        if (c.message.isNotBlank()) ": ${c.message}" else "",
+                    color = Cream, fontWeight = FontWeight.Bold, fontSize = 14.sp,
                 )
-            }
-            Text(
-                "এগুলো anonymous install-এর হিসাব, মানুষের সংখ্যা নয়। " +
-                    "একই ফোনে reinstall হলে আবার first open ধরা হবে।"
-            )
-            statsError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        }
-    }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                "Feedback / মতামত (${feedback.count { !it.read }} unread)",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            if (feedback.isEmpty() && feedbackError == null) {
-                Text("কোনো feedback নেই।")
-            }
-            feedback.forEach { f ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        (if (f.read) "" else "● ") +
-                            "[${f.category}] ${formatTimestamp(f.timestamp)} · v${f.appVersion}"
-                    )
-                    Text(f.message)
-                    if (f.contact.isNotBlank()) Text("Contact: ${f.contact}")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!f.read) {
-                            OutlinedButton(onClick = {
-                                db.getReference("feedback").child(f.id)
-                                    .child("read").setValue(true)
-                                    .addOnFailureListener { e ->
-                                        actionStatus = "Mark read ব্যর্থ: ${e.message}"
-                                    }
-                            }) { Text("Mark read") }
-                        }
-                        OutlinedButton(onClick = {
-                            db.getReference("feedback").child(f.id).removeValue()
-                                .addOnSuccessListener {
-                                    actionStatus = "Feedback মুছে গেছে ✓"
-                                }
-                                .addOnFailureListener { e ->
-                                    actionStatus = "Feedback মোছা ব্যর্থ: ${e.message}"
-                                }
-                        }) { Text("Delete") }
-                    }
+                Text(
+                    "${formatTimestamp(c.timestamp)} · v${c.appVersion} · ${c.deviceModel} · Android ${c.androidVersion}",
+                    color = Muted, fontSize = 11.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        expandedCrash = if (expandedCrash == c.id) null else c.id
+                    }) { Text(if (expandedCrash == c.id) "লুকাও" else "বিস্তারিত") }
+                    OutlinedButton(onClick = {
+                        db.getReference("crashReports").child(c.id).removeValue()
+                            .addOnSuccessListener { onStatus("Crash মুছে গেছে ✓") }
+                            .addOnFailureListener { e -> onStatus("মোছা হয়নি: ${e.message}") }
+                    }) { Text("🗑️ মুছো", color = Danger) }
+                }
+                if (expandedCrash == c.id) {
+                    Text(c.exceptionClass, color = GoldSoft, fontSize = 12.sp)
+                    Text(c.stackTrace, color = Muted, fontSize = 11.sp)
                 }
             }
-            feedbackError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                "Crashes / ক্র্যাশ (${crashes.size} latest)",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            if (crashes.isEmpty() && crashError == null) {
-                Text("কোনো crash report নেই — ভালো খবর!")
-            }
-            crashes.forEach { c ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    errors.forEach { Text(it, color = Danger, fontSize = 13.sp) }
+}
+
+// ── Rooms ───────────────────────────────────────────────────────
+
+@Composable
+private fun RoomsTab(
+    rooms: List<RoomInfo>, now: Long, error: String?,
+    onClose: (RoomInfo) -> Unit,
+) {
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🃏", "রুম (${rooms.size})")
+        if (rooms.isEmpty()) Text("কোনো রুম নেই।", color = Muted)
+        rooms.forEach { room ->
+            val expired = room.expiresAt in 1..now
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF062117)).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "${formatTimestamp(c.timestamp)} · v${c.appVersion} · " +
-                            "${c.deviceModel} · Android ${c.androidVersion}"
+                        "#${room.code} · ${room.hostName}",
+                        fontWeight = FontWeight.Bold, color = Cream, fontSize = 15.sp,
                     )
                     Text(
-                        c.exceptionClass.substringAfterLast('.') +
-                            if (c.message.isNotBlank()) ": ${c.message}" else ""
+                        "👥 ${room.playersOnline}/${room.playersTotal} · ${room.status}" +
+                            if (expired) " · মেয়াদ শেষ" else "",
+                        color = if (expired) Danger else Muted, fontSize = 12.sp,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = {
-                            expandedCrash = if (expandedCrash == c.id) null else c.id
-                        }) {
-                            Text(if (expandedCrash == c.id) "Hide" else "Details")
-                        }
-                        OutlinedButton(onClick = {
-                            db.getReference("crashReports").child(c.id).removeValue()
-                                .addOnSuccessListener {
-                                    actionStatus = "Crash report মুছে গেছে ✓"
-                                }
-                                .addOnFailureListener { e ->
-                                    actionStatus = "Crash মোছা ব্যর্থ: ${e.message}"
-                                }
-                        }) { Text("Delete") }
-                    }
-                    if (expandedCrash == c.id) {
-                        Text(c.exceptionClass)
-                        Text(c.stackTrace)
-                    }
                 }
+                OutlinedButton(onClick = { onClose(room) }) { Text("বন্ধ", color = Danger) }
             }
-            crashError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
+        error?.let { Text(it, color = Danger, fontSize = 13.sp) }
     }
-
-    actionStatus?.let { Text(it) }
 }
