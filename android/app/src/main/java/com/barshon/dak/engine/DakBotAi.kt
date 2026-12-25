@@ -1290,7 +1290,10 @@ object DakBotAi {
             val suit = cards.first().suit
             var score = cards.size * 10 + (cards.maxOfOrNull { it.rank } ?: 0)
             when (signalsFromPartner[suit]) {
-                PartnerSignal.STRONG -> score += 8
+                // Strong enough to return partner's suit over a one-card
+                // longer side suit; the void-opponent vetoes below
+                // (-18 next seat, -4 any) still override it.
+                PartnerSignal.STRONG -> score += 14
                 PartnerSignal.WEAK ->
                     if ((cards.maxOfOrNull { it.rank } ?: 0) < 12) score -= 5
                 null -> if (suit in memory.seatLedSuits[partnerSeat].orEmpty()) score += 6
