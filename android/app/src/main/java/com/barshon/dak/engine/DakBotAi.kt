@@ -538,6 +538,8 @@ object DakBotAi {
                 return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
             }
             val opening = when {
+                // Last to act after three passes: cheapest contract wins.
+                bidTurnIndex >= 3 -> 7
                 exceptional && safe >= 10 -> 10
                 safe >= 9 -> 9
                 isVeryStrong(hand, bestEval) -> 8
@@ -547,7 +549,8 @@ object DakBotAi {
         }
 
         if (partnerHoldsBid) {
-            val mayRaise = (exceptional && safe >= 10) || safe >= currentMinBid + 2
+            // Partner's bid is information: support at our safe level.
+            val mayRaise = safe >= currentMinBid
             return if (mayRaise) {
                 DakRulesAndAi.AiBidDecision(BidActionType.BID, currentMinBid)
             } else {
@@ -1008,12 +1011,19 @@ object DakBotAi {
                 // strong here and still to act behind the opponent. Trust
                 // the signal and duck low instead of spending a winner
                 // partner is set up to take.
+                val cheapestWinner = beatingCards.first()
                 val partnerStrongHere = partnerSignals(memory, partnerSeat)[leadSuit] ==
                     PartnerSignal.STRONG
-                if (partnerStrongHere && !mustWinEveryTrick) {
+                // Never duck a master on a stale signal: partner's
+                // signal honour is already spent, so only a higher
+                // unseen card could still save the trick.
+                if (partnerStrongHere && !mustWinEveryTrick &&
+                    highestTableRank <= 11 &&
+                    !memory.isSeatVoidIn(partnerSeat, leadSuit) &&
+                    !memory.isMasterCard(cheapestWinner, hand, ownKnownHidden)
+                ) {
                     return asc.first()
                 }
-                val cheapestWinner = beatingCards.first()
                 if (memory.isMasterCard(cheapestWinner, hand, ownKnownHidden)) {
                     return cheapestWinner
                 }
@@ -1114,6 +1124,22 @@ object DakBotAi {
                 val lowTrick = (currentWinner?.card?.suit != activeTrumpSuit) &&
                     (currentWinner?.card?.rank ?: 0) <= 10
                 if (!mustWinEveryTrick) {
+                    // Partner signalled STRONG in the led suit and is
+                    // yet to act: don't burn trump on a cheap trick
+                    // partner is set up to win.
+                    if (partnerYetToAct && lowTrick && cheapestWinner.rank <= 11 &&
+                        leadSuit != null &&
+                        partnerSignals(memory, partnerSeat)[leadSuit] == PartnerSignal.STRONG &&
+                        !memory.isSeatVoidIn(partnerSeat, leadSuit)
+                    ) {
+                        return chooseSmartDiscard(
+                            hand = hand,
+                            candidates = nonTrumpLegal.ifEmpty { legal },
+                            trumpSuit = activeTrumpSuit,
+                            ownKnownHidden = ownKnownHidden,
+                            memory = memory,
+                        )
+                    }
                     // Don't burn a high trump (Queen or better) on a low trick
                     // when partner is still to act — partner may win it, and
                     // the honor trump is worth more saved for a trick it can
@@ -1264,8 +1290,9 @@ object DakBotAi {
             val suit = cards.first().suit
             var score = cards.size * 10 + (cards.maxOfOrNull { it.rank } ?: 0)
             when (signalsFromPartner[suit]) {
-                PartnerSignal.STRONG -> score += 14
-                PartnerSignal.WEAK -> score -= 8
+                PartnerSignal.STRONG -> score += 8
+                PartnerSignal.WEAK ->
+                    if ((cards.maxOfOrNull { it.rank } ?: 0) < 12) score -= 5
                 null -> if (suit in memory.seatLedSuits[partnerSeat].orEmpty()) score += 6
             }
             if (activeTrumpSuit != null && memory.isPartnerVoidIn(seat, suit) &&
@@ -1273,7 +1300,7 @@ object DakBotAi {
             ) {
                 score += 5
             }
-            if (memory.isSeatVoidIn(nextOpponent, suit)) score -= 10
+            if (memory.isSeatVoidIn(nextOpponent, suit)) score -= 18
             if (memory.anyOpponentVoidIn(seat, suit)) score -= 4
             return score
         }
@@ -1299,9 +1326,18 @@ object DakBotAi {
         // trump saved. Both are ordinary public leads; nothing hidden
         // is revealed beyond the card itself.
         val earlyTrick = trickNumber in 1..5
-        val strongSuit = desc.size >= 4 || (desc.size >= 2 && desc[1].rank >= 10)
-        if (earlyTrick && strongSuit && desc.first().rank in 11..13) {
+        // Signal STRONG only with continuing strength: honour backed
+        // by length + a 10+, never into a known-void opponent.
+        val strongSuit = desc.size >= 3 && desc[1].rank >= 10
+        if (earlyTrick && strongSuit && desc.first().rank in 12..13 &&
+            !opponentMayRuffSuit(desc.first().suit)
+        ) {
             return desc.first()
+        }
+        // Holding K/Q but not signalling: lead a mid card (no signal)
+        // instead of a low card partner would misread as WEAK.
+        if (earlyTrick && desc.first().rank >= 12) {
+            desc.firstOrNull { it.rank in 8..10 }?.let { return it }
         }
         return desc.lastOrNull() ?: legal.first()
     }

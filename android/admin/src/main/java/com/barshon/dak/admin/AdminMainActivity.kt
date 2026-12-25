@@ -147,15 +147,15 @@ data class AdminConfig(
                 showBannerOnHome = bool("showBannerOnHome", d.showBannerOnHome),
                 showInterstitialAfterMatch =
                     bool("showInterstitialAfterMatch", d.showInterstitialAfterMatch),
-                interstitialCooldownSec = int("interstitialCooldownSec", d.interstitialCooldownSec),
+                interstitialCooldownSec = int("interstitialCooldownSec", d.interstitialCooldownSec).coerceIn(15, 600),
                 rewardedThemeEnabled = bool("rewardedThemeEnabled", d.rewardedThemeEnabled),
-                rewardedCooldownSec = int("rewardedCooldownSec", d.rewardedCooldownSec),
-                rewardedDailyCap = int("rewardedDailyCap", d.rewardedDailyCap),
+                rewardedCooldownSec = int("rewardedCooldownSec", d.rewardedCooldownSec).coerceIn(60, 3600),
+                rewardedDailyCap = int("rewardedDailyCap", d.rewardedDailyCap).coerceIn(1, 20),
                 bannerAdUnitId = str("bannerAdUnitId", d.bannerAdUnitId),
                 interstitialAdUnitId = str("interstitialAdUnitId", d.interstitialAdUnitId),
                 rewardedAdUnitId = str("rewardedAdUnitId", d.rewardedAdUnitId),
-                minRequiredVersionCode = int("minRequiredVersionCode", d.minRequiredVersionCode),
-                latestVersionCode = int("latestVersionCode", d.latestVersionCode),
+                minRequiredVersionCode = int("minRequiredVersionCode", d.minRequiredVersionCode).coerceIn(1, 100000),
+                latestVersionCode = int("latestVersionCode", d.latestVersionCode).coerceIn(1, 100000),
                 updateTitle = str("updateTitle", d.updateTitle),
                 updateMessage = str("updateMessage", d.updateMessage),
                 announcementEnabled =
@@ -409,7 +409,9 @@ private fun AdminHome(auth: FirebaseAuth) {
                 if (!snap.exists()) status = "Config এখনো নেই — Save করলেই তৈরি হবে।"
             }
             .addOnFailureListener { e ->
-                configLoaded = true; status = "Config পড়া যায়নি: ${e.message}"
+                // Keep Save disabled: saving defaults would overwrite
+                // the real config after a failed load.
+                configLoaded = false; status = "Config পড়া যায়নি: ${e.message} — Save বন্ধ, আবার খুলো"
             }
     }
 
@@ -541,7 +543,7 @@ private fun AdminHome(auth: FirebaseAuth) {
             Column(Modifier.weight(1f)) {
                 Text("♠ DAK ADMIN", fontSize = 21.sp, fontWeight = FontWeight.Black, color = Gold, letterSpacing = 2.sp)
                 Text(
-                    if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে",
+                    (if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে") + " · Admin v2",
                     fontSize = 12.sp,
                     color = if (config.maintenanceEnabled) Danger else Color(0xFF4ADE80),
                 )
@@ -555,6 +557,11 @@ private fun AdminHome(auth: FirebaseAuth) {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                status?.let { msg ->
+                    GlassCard(Modifier.fillMaxWidth()) {
+                        Text(msg, color = if (msg.startsWith("✓")) Color(0xFF4ADE80) else Danger, fontSize = 13.sp)
+                    }
+                }
                 when (tab) {
                     Tab.DASH -> DashboardTab(
                         liveRooms = liveRooms.size, totalRooms = rooms.size,

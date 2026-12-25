@@ -149,8 +149,8 @@ class DakBotSignallingTest {
     @Test
     fun botTrustsPartnerStrongSignalAndDucksSecondSeat() {
         // Partner signalled strong hearts (K♥ lead trick 1) and acts last;
-        // opponent West is winning with Q♥. Bot holds the master A♥ but
-        // ducks low, trusting partner's signal instead of spending it.
+        // opponent West is winning with Q♥. Bot holds the master A♥:
+        // a master is never ducked on a stale signal (K already spent).
         val memory = CardMemorySnapshot(
             playedRanksBySuit = mapOf(Suit.HEARTS to setOf(13, 2, 3, 4)),
             seatLedSuits = mapOf(SeatId.NORTH to setOf(Suit.HEARTS)),
@@ -181,8 +181,39 @@ class DakBotSignallingTest {
         )
         assertTrue(decision is DakRulesAndAi.AiTrickDecision.PlayCard)
         assertEquals(
-            card(Suit.HEARTS, 5),
+            card(Suit.HEARTS, 14),
             (decision as DakRulesAndAi.AiTrickDecision.PlayCard).card,
         )
+    }
+
+    @Test
+    fun botDoesNotWasteJackTenDoubletonAsStrongSignal() {
+        val hand = listOf(
+            card(Suit.CLUBS, 11), card(Suit.CLUBS, 10),
+            card(Suit.DIAMONDS, 9), card(Suit.DIAMONDS, 6), card(Suit.DIAMONDS, 3),
+            card(Suit.HEARTS, 5),
+        )
+        val chosen = leadCard(hand, trickNumber = 2)
+        assertTrue(chosen != card(Suit.CLUBS, 11))
+    }
+
+    @Test
+    fun partnerRaiseAtSafeLevelAndLastSeatOpensSeven() {
+        // Safe hand: partner holds 7, raise to 8 with support.
+        val strong = listOf(
+            card(Suit.SPADES, 14), card(Suit.SPADES, 13), card(Suit.SPADES, 12),
+            card(Suit.HEARTS, 14), card(Suit.CLUBS, 13),
+        )
+        val raise = DakBotAi.computeBidDecision(
+            hand = strong, highestBid = 7, mustAutoSeven = false,
+            mySeat = SeatId.SOUTH, highestBidderSeat = SeatId.NORTH, bidTurnIndex = 2,
+        )
+        assertEquals(BidActionType.BID, raise.action)
+        assertTrue((raise.amount ?: 0) in 8..10)
+        val opening = DakBotAi.computeBidDecision(
+            hand = strong, highestBid = null, mustAutoSeven = false,
+            mySeat = SeatId.SOUTH, bidTurnIndex = 3,
+        )
+        assertEquals(7, opening.amount)
     }
 }

@@ -239,6 +239,22 @@ object OnlineProtocol {
     fun isPrivateHandVersionFresh(version: Long, lastAppliedVersion: Long): Boolean =
         version <= 0L || version > lastAppliedVersion
 
+    /**
+     * A private hand whose version restarted below the guest gate but
+     * belongs to the current or a newer round is a restarted host
+     * sequence (rejoin after host restart), not a stale replay.
+     * Previous-round hands stay stale.
+     */
+    fun isPrivateHandSeqRestart(
+        version: Long,
+        lastAppliedVersion: Long,
+        handRound: Int,
+        currentRound: Int,
+    ): Boolean =
+        version in 1..MAX_MOVE_SEQ && lastAppliedVersion > 0L &&
+            version <= lastAppliedVersion &&
+            (handRound <= 0 || currentRound <= 0 || handRound >= currentRound)
+
     /** Extended expiry on activity, using server time (clock-skew safe). */
     fun extendedExpiryMs(serverNowMs: Long, currentExpiryMs: Long?): Long =
         maxOf(currentExpiryMs ?: 0L, serverNowMs + ROOM_EXPIRY_MS)
