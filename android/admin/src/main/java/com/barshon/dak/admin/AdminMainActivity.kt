@@ -85,7 +85,7 @@ data class AdminConfig(
     val interstitialAdUnitId: String = "ca-app-pub-5199665754619722/3287853631",
     val rewardedAdUnitId: String = "ca-app-pub-5199665754619722/1280637398",
     val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 41,
+    val latestVersionCode: Int = 42,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
