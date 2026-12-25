@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -54,6 +55,7 @@ import com.barshon.dak.engine.Card
 import com.barshon.dak.engine.DakGameViewModel
 import com.barshon.dak.engine.GamePhase
 import com.barshon.dak.engine.MatchMode
+import com.barshon.dak.engine.PrivateChannel
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.network.AdManager
@@ -324,6 +326,8 @@ fun DakGameRoot(
 ) {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    // Anonymous match-event start time (Admin detail); reset on TITLE.
+    var matchStartedAtMs by remember { mutableLongStateOf(0L) }
     val remoteAd by RemoteAdsManager.config.collectAsStateWithLifecycle()
     val remoteAdBitmap by viewModel.remoteSponsorAdBitmap.collectAsStateWithLifecycle()
     val updateConfig by UpdateManager.config.collectAsStateWithLifecycle()
@@ -512,11 +516,39 @@ fun DakGameRoot(
         if (state.phase == GamePhase.MATCH_OVER && scoreboardOpen) {
             scoreboardOpen = false
         }
+        if (state.phase != GamePhase.TITLE && state.phase != GamePhase.MATCH_OVER &&
+            matchStartedAtMs == 0L
+        ) {
+            matchStartedAtMs = System.currentTimeMillis()
+        }
+        if (state.phase == GamePhase.TITLE) matchStartedAtMs = 0L
         if (state.phase == GamePhase.MATCH_OVER) {
             // Anonymous completed-match counter for Dak Admin stats.
             // This effect runs once per phase change, so a rematch
             // (phase leaves and returns) counts as a new match.
             StatsReporter.reportMatch(context)
+            // Detailed anonymous event: one writer per match only
+            // (offline device, or the private-match host) so a 4-phone
+            // match is not counted 4 times. No names/uid/room code.
+            val isEventWriter = state.matchMode == MatchMode.OFFLINE ||
+                state.privateRoom.isHost
+            if (isEventWriter) {
+                StatsReporter.reportMatchEvent(
+                    context = context,
+                    mode = when {
+                        state.matchMode == MatchMode.OFFLINE -> "offline"
+                        state.privateRoom.channel == PrivateChannel.BLUETOOTH_NEARBY -> "bluetooth"
+                        else -> "online"
+                    },
+                    startedAtMs = matchStartedAtMs,
+                    targetScore = state.matchTargetScore,
+                    winnerTeam = if (state.matchWinnerTeam == TeamId.Y) "Y" else "X",
+                    rounds = state.roundHistory.size,
+                    scoreX = state.cumulativePoints[TeamId.X] ?: 0,
+                    scoreY = state.cumulativePoints[TeamId.Y] ?: 0,
+                )
+            }
+            matchStartedAtMs = 0L
         }
     }
 

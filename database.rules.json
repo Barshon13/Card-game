@@ -198,6 +198,49 @@
         }
       }
     },
+    "matchEvents": {
+      ".read": "auth != null && auth.uid == 'mtdNbsRRNSTqEArYNyGWZd6SQS82'",
+      ".indexOn": [
+        "timestamp"
+      ],
+      "$id": {
+        "$other": {
+          ".validate": false
+        },
+        ".validate": "newData.hasChildren(['timestamp','startedAt','durationSec','mode','targetScore','winnerTeam','rounds','scoreX','scoreY','appVersionCode'])",
+        ".write": "auth != null && ((!data.exists() && newData.exists()) || (auth.uid == 'mtdNbsRRNSTqEArYNyGWZd6SQS82' && !newData.exists() && data.exists()))",
+        "timestamp": {
+          ".validate": "newData.isNumber() && newData.val() >= now - 300000 && newData.val() <= now + 300000"
+        },
+        "startedAt": {
+          ".validate": "newData.isNumber() && newData.val() >= now - 86400000 && newData.val() <= now + 300000"
+        },
+        "durationSec": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 86400"
+        },
+        "mode": {
+          ".validate": "newData.val() == 'online' || newData.val() == 'bluetooth' || newData.val() == 'offline'"
+        },
+        "targetScore": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 500"
+        },
+        "winnerTeam": {
+          ".validate": "newData.val() == 'X' || newData.val() == 'Y'"
+        },
+        "rounds": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 200"
+        },
+        "scoreX": {
+          ".validate": "newData.isNumber() && newData.val() >= -500 && newData.val() <= 2000"
+        },
+        "scoreY": {
+          ".validate": "newData.isNumber() && newData.val() >= -500 && newData.val() <= 2000"
+        },
+        "appVersionCode": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
+        }
+      }
+    },
     "rooms": {
       ".read": "auth != null && auth.uid == 'mtdNbsRRNSTqEArYNyGWZd6SQS82'",
       "$code": {

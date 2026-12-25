@@ -85,7 +85,7 @@ data class AdminConfig(
     val interstitialAdUnitId: String = "ca-app-pub-5199665754619722/3287853631",
     val rewardedAdUnitId: String = "ca-app-pub-5199665754619722/1280637398",
     val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 42,
+    val latestVersionCode: Int = 43,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
@@ -368,6 +368,12 @@ data class CrashInfo(
     val exceptionClass: String, val message: String, val stackTrace: String,
 )
 
+data class MatchEventInfo(
+    val id: String, val timestamp: Long, val startedAt: Long,
+    val durationSec: Long, val mode: String, val targetScore: Long,
+    val winnerTeam: String, val rounds: Long, val scoreX: Long, val scoreY: Long,
+)
+
 data class FeedbackInfo(
     val id: String, val timestamp: Long, val category: String,
     val message: String, val contact: String, val appVersion: String, val read: Boolean,
@@ -401,6 +407,8 @@ private fun AdminHome(auth: FirebaseAuth) {
     var crashError by remember { mutableStateOf<String?>(null) }
     var feedback by remember { mutableStateOf<List<FeedbackInfo>>(emptyList()) }
     var feedbackError by remember { mutableStateOf<String?>(null) }
+    var matchEvents by remember { mutableStateOf<List<MatchEventInfo>>(emptyList()) }
+    var matchEventsError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         db.getReference("adminConfig").get()
@@ -512,11 +520,37 @@ private fun AdminHome(auth: FirebaseAuth) {
         }
         feedbackRef.addValueEventListener(feedbackListener)
 
+        val matchRef = db.getReference("matchEvents").orderByChild("timestamp").limitToLast(100)
+        val matchListener = object : ValueEventListener {
+            override fun onDataChange(snap: DataSnapshot) {
+                matchEventsError = null
+                matchEvents = snap.children.map { m ->
+                    MatchEventInfo(
+                        id = m.key ?: "?",
+                        timestamp = m.child("timestamp").getValue(Long::class.java) ?: 0L,
+                        startedAt = m.child("startedAt").getValue(Long::class.java) ?: 0L,
+                        durationSec = m.child("durationSec").getValue(Long::class.java) ?: 0L,
+                        mode = m.child("mode").getValue(String::class.java) ?: "?",
+                        targetScore = m.child("targetScore").getValue(Long::class.java) ?: 0L,
+                        winnerTeam = m.child("winnerTeam").getValue(String::class.java) ?: "?",
+                        rounds = m.child("rounds").getValue(Long::class.java) ?: 0L,
+                        scoreX = m.child("scoreX").getValue(Long::class.java) ?: 0L,
+                        scoreY = m.child("scoreY").getValue(Long::class.java) ?: 0L,
+                    )
+                }.sortedByDescending { it.timestamp }
+            }
+            override fun onCancelled(error: DatabaseError) {
+                matchEventsError = "Match হিসাব পড়া যায়নি: ${error.message}"
+            }
+        }
+        matchRef.addValueEventListener(matchListener)
+
         onDispose {
             roomsRef.removeEventListener(roomsListener)
             statsRef.removeEventListener(statsListener)
             crashRef.removeEventListener(crashListener)
             feedbackRef.removeEventListener(feedbackListener)
+            matchRef.removeEventListener(matchListener)
         }
     }
 
@@ -567,7 +601,8 @@ private fun AdminHome(auth: FirebaseAuth) {
                         liveRooms = liveRooms.size, totalRooms = rooms.size,
                         playersOnline = playersOnline, todayStats = todayStats,
                         days = days, unread = unread, crashCount = crashes.size,
-                        errors = listOfNotNull(roomsError, statsError),
+                        matchEvents = matchEvents,
+                        errors = listOfNotNull(roomsError, statsError, matchEventsError),
                         onOpenInbox = { tab = Tab.INBOX },
                     )
                     Tab.CONTROL -> ControlTab(
@@ -670,7 +705,7 @@ private fun StatTile(icon: String, label: String, value: String, modifier: Modif
 private fun DashboardTab(
     liveRooms: Int, totalRooms: Int, playersOnline: Int,
     todayStats: DayStats?, days: List<DayStats>,
-    unread: Int, crashCount: Int, errors: List<String>,
+    unread: Int, crashCount: Int, matchEvents: List<MatchEventInfo>, errors: List<String>,
     onOpenInbox: () -> Unit,
 ) {
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -709,6 +744,38 @@ private fun DashboardTab(
             Text("না-পড়া মতামত", fontSize = 12.sp, color = Muted)
         }
         StatTile("💥", "Crash report", "$crashCount", Modifier.weight(1f))
+    }
+
+    // Detailed anonymous match events (v43+): today by mode + recent list.
+    val dayStart = java.util.Calendar.getInstance().apply {
+        set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0)
+        set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    val todayEvents = matchEvents.filter { it.timestamp >= dayStart }
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🏆", "আজকের match (mode অনুযায়ী)", badge = todayEvents.size)
+        if (matchEvents.isEmpty()) {
+            Text("এখনো বিস্তারিত match আসেনি — v43 থেকে আসবে।", color = Muted, fontSize = 13.sp)
+        } else {
+            Text(
+                "🌐 Online ${todayEvents.count { it.mode == "online" }}  ·  " +
+                    "📶 Bluetooth ${todayEvents.count { it.mode == "bluetooth" }}  ·  " +
+                    "🤖 Offline ${todayEvents.count { it.mode == "offline" }}",
+                color = Cream, fontSize = 14.sp,
+            )
+            matchEvents.take(20).forEach { m ->
+                val modeLabel = when (m.mode) {
+                    "online" -> "🌐 Online"; "bluetooth" -> "📶 Bluetooth"; else -> "🤖 Offline"
+                }
+                Text(
+                    "$modeLabel · শুরু ${formatTimestamp(m.startedAt)} · " +
+                        "${m.durationSec / 60} মি ${m.durationSec % 60} সে · " +
+                        "target ${m.targetScore} · ${m.rounds} round · " +
+                        "X ${m.scoreX}–${m.scoreY} Y · জিতেছে ${m.winnerTeam}",
+                    color = Muted, fontSize = 12.sp,
+                )
+            }
+        }
     }
 
     errors.forEach { Text(it, color = Danger, fontSize = 13.sp) }

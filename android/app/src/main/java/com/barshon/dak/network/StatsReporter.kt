@@ -137,6 +137,43 @@ object StatsReporter {
     }
 
     /**
+     * Anonymous completed-match event for Admin detail (2026-12-26).
+     * No names, no uid, no room code. Caller ensures only one device
+     * per match writes (offline device, or private-match host).
+     * Local daily cap shares the match counter cap.
+     */
+    fun reportMatchEvent(
+        context: Context, mode: String, startedAtMs: Long,
+        targetScore: Int, winnerTeam: String, rounds: Int,
+        scoreX: Int, scoreY: Int,
+    ) {
+        val appContext = context.applicationContext
+        runCatching {
+            val now = System.currentTimeMillis()
+            val start = if (startedAtMs in 1..now) startedAtMs else now
+            val event = mapOf<String, Any>(
+                "timestamp" to now,
+                "startedAt" to start,
+                "durationSec" to ((now - start) / 1000L).coerceIn(0L, 86_400L),
+                "mode" to mode,
+                "targetScore" to targetScore.coerceIn(1, 500),
+                "winnerTeam" to winnerTeam,
+                "rounds" to rounds.coerceIn(0, 200),
+                "scoreX" to scoreX.coerceIn(-500, 2000),
+                "scoreY" to scoreY.coerceIn(-500, 2000),
+                "appVersionCode" to BuildConfig.VERSION_CODE,
+            )
+            withAuth(appContext) {
+                FirebaseDatabase.getInstance(DATABASE_URL)
+                    .getReference("matchEvents").push().setValue(event)
+                    .addOnFailureListener { e ->
+                        Log.w(TAG, "match event failed: ${e.message}")
+                    }
+            }
+        }.onFailure { Log.w(TAG, "reportMatchEvent failed: ${it.message}") }
+    }
+
+    /**
      * Queues a crash report on disk. Called from the uncaught
      * exception handler, so it must be fast, synchronous and never
      * throw. Upload happens on the next launch ([flushPendingCrashes]).
