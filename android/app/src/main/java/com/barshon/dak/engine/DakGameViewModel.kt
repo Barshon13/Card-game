@@ -3495,6 +3495,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             // after its card was already played). Legacy unversioned
             // hands (version 0) fall through to the round check.
             val handVersion = DakSyncCodec.extractPrivateHandVersion(handJson)
+            val handRoundEarly = DakSyncCodec.extractPrivateHandRound(handJson)
+            // Host restart rebase: a much lower hand version for the
+            // current/next round is a restarted host seq, not a stale
+            // replay — dropping it left rejoining guests handless.
+            val handSeqRestart = OnlineProtocol.isPrivateHandSeqRestart(
+                handVersion, lastAppliedPrivateHandVersion,
+                handRoundEarly, _uiState.value.roundNumber,
+            )
+            if (handSeqRestart) lastAppliedPrivateHandVersion = 0L
             if (!OnlineProtocol.isPrivateHandVersionFresh(
                     handVersion,
                     lastAppliedPrivateHandVersion,
@@ -3513,11 +3522,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
             val sorted = DakRulesAndAi.sortHand(cards)
-            _uiState.update { curr ->
-                curr.copy(hands = curr.hands + (localSeat to sorted))
-            }
-            _pureState.update { currPure ->
-                currPure.copy(hands = currPure.hands + (localSeat.seatIndex to sorted))
+            // Apply on Main in arrival order (see checkpoint note):
+            // bg-thread application could overtake a queued move.
+            withContext(Dispatchers.Main.immediate) {
+                _uiState.update { curr ->
+                    curr.copy(hands = curr.hands + (localSeat to sorted))
+                }
+                _pureState.update { currPure ->
+                    currPure.copy(hands = currPure.hands + (localSeat.seatIndex to sorted))
+                }
             }
         }
     }
@@ -3531,13 +3544,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (publicJson.length > 32_768) return@launch
             val incomingSeq = DakSyncCodec.extractStateSeq(publicJson)
             if (incomingSeq > OnlineProtocol.MAX_MOVE_SEQ) return@launch
-            if (incomingSeq > 0L && incomingSeq <= lastAppliedStateSeq) {
-                return@launch
-            }
             val incomingMoveSeq = DakSyncCodec.extractMoveSeq(publicJson)
-            if (incomingSeq > 0L) {
-                lastAppliedStateSeq = incomingSeq
-            }
             val hostClockMs = DakSyncCodec.extractHostClockMs(publicJson)
             if (hostClockMs > 0L) {
                 hostClockOffsetMs = hostClockMs - System.currentTimeMillis()
@@ -3563,6 +3570,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 GamePhase.HIDE_TRUMP,
                 GamePhase.TRICK_PLAY,
             )
+            // Seq-restart rebase for ALL gates: host restart lowers
+            // stateSeq/hand version too; gating on them first dropped
+            // every checkpoint/hand and froze rejoining guests forever.
+            if (isSeqRestartCheckpoint) {
+                lastAppliedStateSeq = 0L
+                lastAppliedPrivateHandVersion = 0L
+            }
+            if (incomingSeq > 0L && incomingSeq <= lastAppliedStateSeq) {
+                return@launch
+            }
+            if (incomingSeq > 0L) {
+                lastAppliedStateSeq = incomingSeq
+            }
             val isTrickPlayHealCheckpoint = parsedPhase == GamePhase.TRICK_PLAY &&
                 prevSnapshot.phase in setOf(
                     GamePhase.HIDE_TRUMP,
@@ -3618,6 +3638,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
 
             var mergedSnapshot: DakUiState? = null
+            // Apply on Main in arrival order: moves suspend on
+            // Main.immediate, so a bg-thread checkpoint could overtake
+            // a queued PLAY and clear the center before its animation
+            // (cards vanished early online). Main queue is FIFO.
+            withContext(Dispatchers.Main.immediate) {
             _uiState.update { curr ->
                 val merged = DakSyncCodec.applySanitizedPublicState(
                     current = curr,
@@ -3657,6 +3682,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 )
                 mergedSnapshot = finalized
                 finalized
+            }
             }
 
             val merged = mergedSnapshot ?: return@launch
@@ -3834,6 +3860,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 // Host restarted its move seq: rebase instead of dropping
                 // the deal and the whole round.
                 lastAppliedMoveSeq = 0L
+                lastAppliedStateSeq = 0L
+                lastAppliedPrivateHandVersion = 0L
             }
             if (!OnlineProtocol.isPlausibleMoveSeq(effectiveSeq, lastAppliedMoveSeq)) {
                 return@launch
@@ -3861,10 +3889,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun drainPendingGuestAnimMoves() {
-        val curr = _uiState.value
-        if (curr.trickResolution != null || curr.trump.isAnimatingReveal) return
-        val next = pendingGuestAnimMoves.removeFirstOrNull() ?: return
-        applyAuthorityMoveLive(next)
+        // Drain ALL queued moves (lag bursts can queue two), stopping
+        // as soon as one starts a new sweep/reveal animation.
+        while (pendingGuestAnimMoves.isNotEmpty()) {
+            val curr = _uiState.value
+            if (curr.trickResolution != null || curr.trump.isAnimatingReveal) return
+            val next = pendingGuestAnimMoves.removeFirstOrNull() ?: return
+            applyAuthorityMoveLive(next)
+        }
     }
 
     private fun applyAuthorityMoveLive(move: DakSyncCodec.AuthorityMove) {

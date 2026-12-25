@@ -149,6 +149,7 @@ class NearbyBluetoothManager(
     @Volatile private var isAdvertising: Boolean = false
     private var pingLoopJob: Job? = null
     private var discoveryTimeoutJob: Job? = null
+    private var readvertiseJob: Job? = null
 
     /** Specific, actionable radio errors instead of a generic failure. */
     private fun radioPreflightError(): String? {
@@ -276,8 +277,21 @@ class NearbyBluetoothManager(
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
             if (isHostRole && connectedEndpoints.size + pendingApprovals.size >= MAX_HOST_PEERS) {
-                runCatching { clientOrNull?.rejectConnection(endpointId) }
-                return
+                // Evict a stale endpoint (silent > stall window) instead
+                // of rejecting the rejoining guest who needs its slot.
+                val nowMs = SystemClock.elapsedRealtime()
+                val stale = connectedEndpoints.firstOrNull { ep ->
+                    BluetoothProtocol.isEndpointStalled(
+                        endpointLastSeenElapsedMs[ep] ?: 0L, nowMs, ENDPOINT_STALL_MS,
+                    )
+                }
+                if (stale != null) {
+                    runCatching { clientOrNull?.disconnectFromEndpoint(stale) }
+                    handleEndpointGone(stale)
+                } else {
+                    runCatching { clientOrNull?.rejectConnection(endpointId) }
+                    return
+                }
             }
             pendingEndpointNames[endpointId] = info.endpointName
             if (isHostRole && shouldAutoApproveRejoin(info.endpointName)) {
@@ -379,9 +393,20 @@ class NearbyBluetoothManager(
      * rediscover this table and reclaim its seat with its token (P1-8).
      */
     fun resumeAdvertisingForRejoin() {
-        if (!isHostRole || isAdvertising) return
-        if (radioPreflightError() != null) return
-        beginAdvertising(hostAdvertisedName) {}
+        if (!isHostRole) return
+        // Retry through the seat-hold grace window: one failed/stale
+        // startAdvertising previously left the host undiscoverable
+        // forever and rejoin always timed out.
+        if (readvertiseJob?.isActive == true) return
+        readvertiseJob = bgScope.launch {
+            repeat(12) {
+                if (!isHostRole) return@launch
+                if (!isAdvertising && radioPreflightError() == null) {
+                    beginAdvertising(hostAdvertisedName) {}
+                }
+                delay(10_000L)
+            }
+        }
     }
 
     /** CLIENT: discover nearby hosts (60s timeout, then stop + report). */
@@ -534,6 +559,8 @@ class NearbyBluetoothManager(
     }
 
     fun stopAll() {
+        readvertiseJob?.cancel()
+        readvertiseJob = null
         pingLoopJob?.cancel()
         pingLoopJob = null
         discoveryTimeoutJob?.cancel()

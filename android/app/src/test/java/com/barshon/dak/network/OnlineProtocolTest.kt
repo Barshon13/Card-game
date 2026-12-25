@@ -635,4 +635,16 @@ class OnlineProtocolTest {
         assertFalse(OnlineProtocol.rateGateOk(lastMs = 100L, nowMs = 500L, minIntervalMs = 1_000L))
         assertTrue(OnlineProtocol.rateGateOk(lastMs = 100L, nowMs = 1_100L, minIntervalMs = 1_000L))
     }
+
+    @Test
+    fun privateHandSeqRestartRebasesOnlyCurrentOrNewerRound() {
+        // Host restart: version fell below gate, same round -> restart.
+        assertTrue(OnlineProtocol.isPrivateHandSeqRestart(3L, 800L, 2, 2))
+        assertTrue(OnlineProtocol.isPrivateHandSeqRestart(3L, 800L, 3, 2))
+        // Previous-round replay stays stale.
+        assertFalse(OnlineProtocol.isPrivateHandSeqRestart(3L, 800L, 1, 2))
+        // Normal fresh hand is not a restart.
+        assertFalse(OnlineProtocol.isPrivateHandSeqRestart(801L, 800L, 2, 2))
+        assertFalse(OnlineProtocol.isPrivateHandSeqRestart(0L, 800L, 2, 2))
+    }
 }
