@@ -160,9 +160,21 @@ dependencies {
     // Google Nearby Connections for 1-Tap Offline Bluetooth / Nearby (P2P_STAR) multiplayer
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
 
-    // Google Mobile Ads SDK & Google UMP Consent SDK (Unity mediation removed v28: unused, audit P1-29)
+    // Google Mobile Ads SDK & Google UMP Consent SDK. Real ads stay ON;
+    // no test ad unit IDs anywhere in the app.
     implementation("com.google.android.gms:play-services-ads:23.6.0")
     implementation("com.google.android.ump:user-messaging-platform:3.1.0")
+
+    // Unity Ads via AdMob mediation (Barshon approved 2026-12-26).
+    // Versions are pinned to the pair Google built/tested against
+    // play-services-ads 23.6.0 (adapter 4.13.1.0 / Unity Ads SDK 4.13.1);
+    // do not bump one without the matching GMA SDK. No code or manifest
+    // entry is needed: the adapter initializes from the Game ID +
+    // Placement ID mapping configured in the AdMob mediation group.
+    // Until that mapping exists this is inert and AdMob serves as before.
+    // Setup steps: docs/UNITY_MEDIATION.md
+    implementation("com.unity3d.ads:unity-ads:4.13.1")
+    implementation("com.google.ads.mediation:unity:4.13.1.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
