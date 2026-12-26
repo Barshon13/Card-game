@@ -80,8 +80,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     @Volatile private var onlinePlayerId: String = ""
 
     private fun onlineId(): String = onlinePlayerId
-    private val peerSeatByPlayerId = mutableMapOf<String, SeatId>()
-    private val nearbyEndpointBySeat = mutableMapOf<SeatId, String>()
+    private val peerSeatByPlayerId = ConcurrentHashMap<String, SeatId>()
+    private val nearbyEndpointBySeat = ConcurrentHashMap<SeatId, String>()
     // Bluetooth seat-reclaim (audit P1-7/P1-8, H3): host keeps only token
     // HASHES per seat; a guest keeps its own token (persisted on-device,
     // excluded from backup) bound to the issuing host's playerId. The
@@ -110,7 +110,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     )
     private val pendingBluetoothSwaps = ConcurrentHashMap<String, PendingBluetoothSwap>()
     @Volatile private var awaitingNearbyReconnect: Boolean = false
-    private val remoteHumanSeats = mutableSetOf<SeatId>()
+    private val remoteHumanSeats = ConcurrentHashMap.newKeySet<SeatId>()
     private val disconnectGraceJobs = mutableMapOf<SeatId, Job>()
     // Offline debounce for the "Reconnecting..." pill (see handleOnlineLobbySync
     // and isPeerOfflineDebounced): Firebase presence is edge-triggered — every
@@ -161,6 +161,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     // instantly overwrote center cards mid-animation (cards left before
     // their throw/sweep finished); they drain in order once it completes.
     private val pendingGuestAnimMoves = ArrayDeque<DakSyncCodec.AuthorityMove>()
+    // Bluetooth approval queue: simultaneous guests must not overwrite
+    // each other's approval slot (orphaned guests timed out at 30s).
+    private data class PendingNearbyApproval(val endpointId: String, val name: String, val digits: String)
+    private val pendingNearbyApprovals = ArrayDeque<PendingNearbyApproval>()
+    @Volatile private var lastGuestPlayAppliedAtMs: Long = 0L
+    private var guestAnimDrainJob: Job? = null
+    @Volatile private var nearbyConnectingEndpointId: String? = null
     private var countdownTickJob: Job? = null
     private var nextRoundCountdownJob: Job? = null
     private var screenshotAlertJob: Job? = null
@@ -368,6 +375,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     }
                     broadcastPeerLobbySync()
                 } else {
+                    nearbyConnectingEndpointId = null
                     nearbyHostEndpointId = endpointId
                     nearbyHostName = peerName
                     awaitingNearbyReconnect = false
@@ -406,6 +414,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         DakSyncCodec.ClientPacket.JoinHello(localPlayerId, myName, myAvatarB64)
                     )
                     nearbyBluetoothManager.broadcastJson(helloJson)
+                    // JoinHello retry: one lost/raced packet used to leave
+                    // the guest stuck on "Syncing Lobby..." forever.
+                    viewModelScope.launch {
+                        repeat(8) {
+                            delay(2_000L)
+                            if (remoteSeatAssigned || nearbyHostEndpointId != endpointId) return@launch
+                            nearbyBluetoothManager.broadcastJson(helloJson)
+                        }
+                    }
                 }
             },
             onPeerDisconnected = { endpointId ->
@@ -495,15 +512,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             },
             onPacketReceived = { endpointId, json -> handlePeerJson(json, senderEndpointId = endpointId) },
             onConnectionApprovalRequested = { endpointId, peerName, digits ->
-                _uiState.update { curr ->
-                    curr.copy(
-                        privateRoom = curr.privateRoom.copy(
-                            pendingNearbyApprovalEndpointId = endpointId,
-                            pendingNearbyApprovalName = peerName,
-                            pendingNearbyApprovalDigits = digits,
-                            statusMessage = "$peerName wants to join — check the code matches their phone, then Approve.",
+                if (pendingNearbyApprovals.none { it.endpointId == endpointId }) {
+                    pendingNearbyApprovals.addLast(PendingNearbyApproval(endpointId, peerName, digits))
+                }
+                val head = pendingNearbyApprovals.firstOrNull()
+                if (head != null) {
+                    _uiState.update { curr ->
+                        curr.copy(
+                            privateRoom = curr.privateRoom.copy(
+                                pendingNearbyApprovalEndpointId = head.endpointId,
+                                pendingNearbyApprovalName = head.name,
+                                pendingNearbyApprovalDigits = head.digits,
+                                statusMessage = "${head.name} wants to join — check the code matches their phone, then Approve.",
+                            )
                         )
-                    )
+                    }
                 }
             },
             onAuthenticationDigits = { peerName, digits ->
@@ -524,6 +547,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         privateRoom = curr.privateRoom.copy(
                             isBusy = false,
                             isNearbyScanning = false,
+                            discoveredNearbyHosts = emptyList(),
                             errorMessage = "No nearby Dak host found in 60 seconds. Make sure the host is on the Nearby lobby screen, Bluetooth is ON, and you are close — then scan again.",
                         )
                     )
@@ -2138,6 +2162,23 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * 7. OFFLINE BLUETOOTH / NEARBY: Client taps a discovered Host to connect (1-tap).
      */
     fun connectToNearbyHost(host: NearbyDiscoveredHost) {
+        if (nearbyConnectingEndpointId != null) return
+        nearbyConnectingEndpointId = host.endpointId
+        viewModelScope.launch {
+            delay(25_000L)
+            if (nearbyConnectingEndpointId == host.endpointId &&
+                !_uiState.value.privateRoom.isConnected
+            ) {
+                nearbyConnectingEndpointId = null
+                nearbyBluetoothManager.disconnectEndpoint(host.endpointId)
+                _uiState.update { state ->
+                    state.copy(privateRoom = state.privateRoom.copy(
+                        isBusy = false,
+                        errorMessage = "Host did not respond. Ask the host to keep the Nearby lobby open and Approve, then try again.",
+                    ))
+                }
+            }
+        }
         sfx.haptic(14)
         nearbyHostName = host.hostName
         val playerName = _uiState.value.localPlayerName.ifBlank { "Friend" }
@@ -2157,13 +2198,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     fun respondNearbyApproval(approved: Boolean) {
         val endpointId = _uiState.value.privateRoom.pendingNearbyApprovalEndpointId ?: return
         nearbyBluetoothManager.respondToConnectionApproval(endpointId, approved)
+        pendingNearbyApprovals.removeAll { it.endpointId == endpointId }
+        val next = pendingNearbyApprovals.firstOrNull()
         _uiState.update { curr ->
             curr.copy(
                 privateRoom = curr.privateRoom.copy(
-                    pendingNearbyApprovalEndpointId = null,
-                    pendingNearbyApprovalName = "",
-                    pendingNearbyApprovalDigits = "",
-                    statusMessage = if (approved) {
+                    pendingNearbyApprovalEndpointId = next?.endpointId,
+                    pendingNearbyApprovalName = next?.name ?: "",
+                    pendingNearbyApprovalDigits = next?.digits ?: "",
+                    statusMessage = if (next != null) {
+                        "${next.name} wants to join — check the code matches their phone, then Approve."
+                    } else if (approved) {
                         "Approved — connecting guest..."
                     } else {
                         "Connection request rejected."
@@ -3206,7 +3251,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             "LOBBY_SYNC" -> {
                 val payload = DakSyncCodec.decodeLobbySync(json) ?: return
-                if (payload.appVersionCode != BuildConfig.VERSION_CODE) {
+                if (payload.appVersionCode in 1 until 39) { // compat range, not equality: mixed v39+ pairs must join
                     val msg = if (BuildConfig.VERSION_CODE < payload.appVersionCode) {
                         "Host is running a newer version of DAK (v${payload.appVersionCode} vs your v${BuildConfig.VERSION_CODE}). Please tap Update App to update on Google Play."
                     } else {
@@ -3607,9 +3652,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 GamePhase.DEALING_WAVE_2,
                 GamePhase.DEALING_WAVE_3,
             )
-            if (isSeqRestartCheckpoint ||
-                (incomingMoveSeq > lastAppliedMoveSeq && !isTransitionalCheckpoint)
-            ) {
+            // Never advance the move gate from a checkpoint: if it
+            // overtakes its PLAY (separate Firebase nodes), that PLAY
+            // was dropped as stale and its throw never animated.
+            if (isSeqRestartCheckpoint) {
                 lastAppliedMoveSeq = incomingMoveSeq
             }
 
@@ -3661,8 +3707,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 // throwing/sweeping/flipping, making cards vanish early
                 // and trump jump. Keep animation-owned fields until the
                 // local animation job finishes and clears them itself.
+                val throwInFlight = SystemClock.elapsedRealtime() - lastGuestPlayAppliedAtMs < 650L &&
+                    curr.currentTrickPlays.isNotEmpty()
                 val animPreserved = when {
-                    curr.trickResolution != null -> merged.copy(
+                    curr.trickResolution != null || throwInFlight -> merged.copy(
                         centerTrickCards = curr.centerTrickCards,
                         currentTrickPlays = curr.currentTrickPlays,
                         trickResolution = curr.trickResolution,
@@ -3889,13 +3937,29 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun drainPendingGuestAnimMoves() {
-        // Drain ALL queued moves (lag bursts can queue two), stopping
-        // as soon as one starts a new sweep/reveal animation.
-        while (pendingGuestAnimMoves.isNotEmpty()) {
-            val curr = _uiState.value
-            if (curr.trickResolution != null || curr.trump.isAnimatingReveal) return
-            val next = pendingGuestAnimMoves.removeFirstOrNull() ?: return
-            applyAuthorityMoveLive(next)
+        // Paced drain: one move per animation window. The old drain-all
+        // applied lag bursts in one synchronous pass, so Compose only
+        // composed the last state and earlier throws never rendered.
+        if (pendingGuestAnimMoves.isEmpty()) return
+        val curr = _uiState.value
+        if (curr.trickResolution != null || curr.trump.isAnimatingReveal) return
+        val sinceLast = SystemClock.elapsedRealtime() - lastGuestPlayAppliedAtMs
+        if (sinceLast < 450L) {
+            if (guestAnimDrainJob?.isActive != true) {
+                guestAnimDrainJob = viewModelScope.launch {
+                    delay(450L - sinceLast)
+                    drainPendingGuestAnimMoves()
+                }
+            }
+            return
+        }
+        val next = pendingGuestAnimMoves.removeFirstOrNull() ?: return
+        applyAuthorityMoveLive(next)
+        if (pendingGuestAnimMoves.isNotEmpty()) {
+            guestAnimDrainJob = viewModelScope.launch {
+                delay(450L)
+                drainPendingGuestAnimMoves()
+            }
         }
     }
 
@@ -3906,10 +3970,23 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val animCurr = _uiState.value
         if ((move is DakSyncCodec.AuthorityMove.PlayCard ||
                 move is DakSyncCodec.AuthorityMove.ShowTrump) &&
-            (animCurr.trickResolution != null || animCurr.trump.isAnimatingReveal)
+            (animCurr.trickResolution != null || animCurr.trump.isAnimatingReveal ||
+                (animCurr.currentTrickPlays.isNotEmpty() &&
+                    SystemClock.elapsedRealtime() - lastGuestPlayAppliedAtMs < 450L))
         ) {
             pendingGuestAnimMoves.addLast(move)
+            if (guestAnimDrainJob?.isActive != true) {
+                guestAnimDrainJob = viewModelScope.launch {
+                    delay(460L)
+                    drainPendingGuestAnimMoves()
+                }
+            }
             return
+        }
+        if (move is DakSyncCodec.AuthorityMove.PlayCard ||
+            move is DakSyncCodec.AuthorityMove.ShowTrump
+        ) {
+            lastGuestPlayAppliedAtMs = SystemClock.elapsedRealtime()
         }
         pendingAckTimeoutJob?.cancel()
         optimisticRollbackState = null
@@ -5708,7 +5785,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         val cappedAvatar = packet.avatarBase64?.takeIf {
                             it.isNotBlank() && it.length <= BluetoothProtocol.MAX_PEER_AVATAR_CHARS
                         }
-                        if (packet.appVersionCode != BuildConfig.VERSION_CODE) {
+                        if (packet.appVersionCode in 1 until 39) { // compat range, not equality
                             val peerVerLabel = if (packet.appVersionCode > 0) "v${packet.appVersionCode}" else "older version"
                             val clientMsg = if (packet.appVersionCode < BuildConfig.VERSION_CODE) {
                                 "Host is running a newer version of DAK (v${BuildConfig.VERSION_CODE} vs your $peerVerLabel). Please tap Update App to update on Google Play."
@@ -5809,13 +5886,22 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 return@withContext
                             }
                         }
+                        var promotedBotSeat: SeatId? = null
                         val seatToAssign = existingSeat ?: run {
                             val candidates = listOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST, SeatId.SOUTH)
                                 .filter { it != room.localSeat && it !in room.botSeats && it !in remoteHumanSeats }
-                            if (room.format == PrivateFormat.TWO_FRIENDS_TWO_BOTS && remoteHumanSeats.size >= 1) {
-                                null
-                            } else {
-                                candidates.firstOrNull()
+                            candidates.firstOrNull() ?: run {
+                                // Auto-promote: default 2+2 format seated only
+                                // ONE guest while UI promised 3 friends.
+                                // In the lobby, a further approved guest
+                                // takes a bot seat and format becomes 4H.
+                                if (curr.phase == GamePhase.TITLE) {
+                                    listOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST, SeatId.SOUTH)
+                                        .firstOrNull { it != room.localSeat && it in room.botSeats && it !in remoteHumanSeats }
+                                        ?.also { promotedBotSeat = it }
+                                } else {
+                                    null
+                                }
                             }
                         }
                         if (seatToAssign == null) {
@@ -5860,12 +5946,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         }
                         remoteHumanSeats.add(seatToAssign)
                         cancelPeerDisconnectGrace(seatToAssign)
-                        // All human seats present again: stop re-advertising.
-                        if (_uiState.value.phase != GamePhase.TITLE &&
-                            remoteHumanSeats.all { it in nearbyEndpointBySeat }
-                        ) {
-                            nearbyBluetoothManager.stopLobbyDiscoveryAndAdvertising()
-                        }
+                        // Keep advertising during the match: stopping and
+                        // restarting Nearby advertising while endpoints are
+                        // connected can be refused (OUT_OF_ORDER), which
+                        // broke rejoin. Full-table joins are rejected at
+                        // seat assignment instead.
 
                         _uiState.update { state ->
                             val updatedSeats = state.privateRoom.joinedSeats + (seatToAssign to cleanPeerName)
@@ -5888,6 +5973,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 peerPingMs = initialPing,
                                 remoteHumanSeats = remoteHumanSeats.toSet(),
                                 privateRoom = state.privateRoom.copy(
+                                    format = if (promotedBotSeat != null) PrivateFormat.FOUR_FRIENDS else state.privateRoom.format,
+                                    botSeats = if (promotedBotSeat != null) state.privateRoom.botSeats - promotedBotSeat!! else state.privateRoom.botSeats,
                                     joinedSeats = updatedSeats,
                                     peerPresence = updatedPresence,
                                     joinedAvatarBase64 = updatedJoinedAvatars,
@@ -7109,7 +7196,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
             onlineRoomManager.markMatchStarted(room.roomCode, onlineId())
         } else if (room.channel == PrivateChannel.BLUETOOTH_NEARBY && room.isHost) {
-            nearbyBluetoothManager.stopLobbyDiscoveryAndAdvertising()
+            // Keep advertising so a disconnected guest can rejoin.
         }
         val names = SeatId.entries.associateWith { seat ->
             when {
