@@ -65,3 +65,17 @@
 -dontwarn com.google.android.gms.**
 -dontwarn com.google.android.ump.**
 -dontwarn com.google.android.play.core.**
+# AdMob mediation adapters (Unity Ads + Meta Audience Network, PR #86).
+# Meta AN references com.facebook.infer.annotation.Nullsafe* annotations
+# that are not shipped in the adapter AAR; without dontwarn R8 fails the
+# release build with missing-class errors (CI #160). The annotations are
+# compile-time only, so ignoring them is safe.
+-dontwarn com.facebook.infer.annotation.**
+-keep class com.facebook.ads.** { *; }
+-keepclassmembers class com.facebook.ads.** { *; }
+-dontwarn com.facebook.ads.**
+-keep class com.google.ads.mediation.facebook.** { *; }
+-keep class com.unity3d.ads.** { *; }
+-keepclassmembers class com.unity3d.ads.** { *; }
+-dontwarn com.unity3d.ads.**
+-keep class com.google.ads.mediation.unity.** { *; }
