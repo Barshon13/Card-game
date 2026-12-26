@@ -176,12 +176,5 @@ dependencies {
     implementation("com.unity3d.ads:unity-ads:4.13.1")
     implementation("com.google.ads.mediation:unity:4.13.1.0")
 
-    // Meta Audience Network via AdMob mediation (bidding only).
-    // Adapter 6.19.0.0 is the version Google built/tested against
-    // play-services-ads 23.6.0; it bundles the Audience Network SDK.
-    // Same deal as Unity: no code/manifest needed, inert until the
-    // Placement ID mapping exists in the AdMob mediation group.
-    implementation("com.google.ads.mediation:facebook:6.19.0.0")
-
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
