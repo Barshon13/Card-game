@@ -1118,6 +1118,44 @@ private fun PrivacyAdSettingsRow(onClick: () -> Unit) {
 }
 
 /**
+ * Ads diagnostics (v46): last AdMob load error code/message per
+ * placement, so a no-fill/limited-serving failure can be reported
+ * exactly instead of "ads don't show". Read-only, no identifiers.
+ */
+@Composable
+private fun AdsDiagnosticsRow() {
+    val errors by AdManager.lastAdLoadErrors.collectAsStateWithLifecycle()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF061B12))
+            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        Text(
+            text = "Ads status",
+            color = Color(0xFFE5F2EB),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            text = if (errors.isEmpty()) {
+                "No ad load error yet"
+            } else {
+                errors.values.joinToString("\n") {
+                    "${it.placement.label}: code ${it.code} — ${it.message}"
+                }
+            },
+            color = Color(0xFF9FB8AA),
+            fontSize = 10.sp,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
  * User report / feedback entry (Settings). Category + message, with an
  * optional contact left blank by default — nothing identifying is
  * attached automatically. Sends go to RTDB /feedback via
@@ -1916,6 +1954,8 @@ fun SettingsModal(
             }
 
             PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
+
+            AdsDiagnosticsRow()
 
             FeedbackSection(language = appLanguage)
 

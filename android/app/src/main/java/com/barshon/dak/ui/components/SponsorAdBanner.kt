@@ -30,6 +30,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +52,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.barshon.dak.network.AdManager
+import com.barshon.dak.network.AdPlacement
 import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
@@ -69,12 +72,13 @@ import com.google.android.gms.ads.LoadAdError
  * Gated by UMP `ConsentManager.canRequestAdsState`, the remote banner
  * switches, and completed `MobileAds` initialization: the first load is
  * only issued after `AdManager.isInitializedState` is true, never racing
- * SDK init. A failed load retries with bounded backoff (5s/10s/20s/40s,
- * max [MAX_BANNER_LOAD_RETRIES] retries per consecutive-failure streak,
- * reset on a successful load) instead of leaving a dead slot until the
- * user leaves and returns to Home.
+ * SDK init. A failed load retries with backoff (5s/10s/20s/40s, then
+ * capped at 60s) for as long as the banner stays composed on Home
+ * (v46 — previously the retry budget ran out after 4 attempts and the
+ * slot stayed dead). While loading/failed the reserved slot shows a
+ * visible "Ad loading…" placeholder (with the AdMob error code after a
+ * failure) instead of an invisible blank, so a no-fill is obvious.
  */
-private const val MAX_BANNER_LOAD_RETRIES = 4
 
 /**
  * Height Home must reserve at the bottom for the banner slot (item 4):
@@ -135,12 +139,21 @@ fun AdMobBannerBar(
 
     if (!isAdsInitialized) {
         // Reserve the banner slot while init completes so Home content
-        // does not jump when the ad view appears.
+        // does not jump when the ad view appears. Visible placeholder
+        // (v46) instead of an invisible blank.
         Box(
+            contentAlignment = Alignment.Center,
             modifier = modifier
                 .width(bannerWidthDp)
                 .height(bannerHeightDp),
-        )
+        ) {
+            Text(
+                text = "Ad loading…",
+                color = DakColors.GoldSoft.copy(alpha = 0.75f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
         return
     }
 
@@ -148,6 +161,8 @@ fun AdMobBannerBar(
     // State holders (not delegated vars) so the AdListener captured at
     // AdView creation always reads/writes the current values.
     val consecutiveFailures = remember(adUnitId) { mutableIntStateOf(0) }
+    val bannerLoaded = remember(adUnitId) { mutableStateOf(false) }
+    val lastAdErrors by AdManager.lastAdLoadErrors.collectAsStateWithLifecycle()
     val pendingRetry = remember(adUnitId) { arrayOfNulls<Runnable>(1) }
 
     val adView = remember(context, adUnitId, adaptiveSize) {
@@ -158,6 +173,8 @@ fun AdMobBannerBar(
         view.adListener = object : AdListener() {
             override fun onAdLoaded() {
                 consecutiveFailures.intValue = 0
+                bannerLoaded.value = true
+                AdManager.recordAdLoadSuccess(AdPlacement.BANNER)
                 pendingRetry[0]?.let { retryHandler.removeCallbacks(it) }
                 pendingRetry[0] = null
                 Log.d("DakAdManager", "Adaptive Banner ad loaded ($adUnitId)")
@@ -166,17 +183,16 @@ fun AdMobBannerBar(
             override fun onAdFailedToLoad(adError: LoadAdError) {
                 val attempt = consecutiveFailures.intValue + 1
                 consecutiveFailures.intValue = attempt
+                bannerLoaded.value = false
+                AdManager.recordAdLoadError(AdPlacement.BANNER, adError.code, adError.message)
                 Log.w(
                     "DakAdManager",
                     "Adaptive Banner failed to load ($adUnitId): code=${adError.code}, " +
                         "msg=${adError.message}, consecutiveFailures=$attempt",
                 )
-                if (attempt > MAX_BANNER_LOAD_RETRIES) {
-                    Log.w("DakAdManager", "Adaptive Banner retry budget exhausted ($adUnitId)")
-                    return
-                }
                 pendingRetry[0]?.let { retryHandler.removeCallbacks(it) }
-                val delayMs = minOf(5_000L shl (attempt - 1), 60_000L)
+                // Cap the shift too: retries now continue indefinitely.
+                val delayMs = minOf(5_000L shl minOf(attempt - 1, 4), 60_000L)
                 val retry = Runnable {
                     pendingRetry[0] = null
                     // Re-check every gate at fire time: consent/config may
@@ -231,6 +247,19 @@ fun AdMobBannerBar(
             .width(bannerWidthDp)
             .height(bannerHeightDp),
     ) {
+        if (!bannerLoaded.value) {
+            val bannerError = lastAdErrors[AdPlacement.BANNER]
+            Text(
+                text = if (bannerError != null) {
+                    "Ad loading… (code ${bannerError.code})"
+                } else {
+                    "Ad loading…"
+                },
+                color = DakColors.GoldSoft.copy(alpha = 0.75f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
         AndroidView(
             factory = { adView },
             modifier = Modifier

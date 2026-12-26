@@ -73,7 +73,7 @@ const val ADMIN_UID = "mtdNbsRRNSTqEArYNyGWZd6SQS82"
 private const val DATABASE_URL =
     "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
 
-/** Full /adminConfig shape. Real ads ON by default; minRequired 39, latest 40 (v40 stats/crash/feedback, 2026-12-24). */
+/** Full /adminConfig shape. Real ads ON by default; minRequired 39, latest 46 (v46 ads diagnostics). */
 data class AdminConfig(
     val enabled: Boolean = true,
     val admobEnabled: Boolean = true,
@@ -88,7 +88,7 @@ data class AdminConfig(
     val interstitialAdUnitId: String = "ca-app-pub-5199665754619722/3287853631",
     val rewardedAdUnitId: String = "ca-app-pub-5199665754619722/1280637398",
     val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 44,
+    val latestVersionCode: Int = 46,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
