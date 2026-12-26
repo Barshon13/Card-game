@@ -24,7 +24,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -67,6 +70,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -260,13 +264,15 @@ fun LaunchWelcomeScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 20.dp, vertical = 14.dp),
         ) {
-            val compactHeight = maxHeight < 340.dp
-            val cardWidth = if (compactHeight) 68.dp else 78.dp
-            val cardHeight = if (compactHeight) 96.dp else 110.dp
+            val compactHeight = maxHeight < 380.dp
+            // Fan scales with the actual window height so it can never grow
+            // into the wordmark below it, on short landscape phones too.
+            val cardHeight = (maxHeight * 0.38f).coerceIn(70.dp, 112.dp)
+            val cardWidth = cardHeight * 0.71f
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(22.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (compactHeight) 14.dp else 22.dp),
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
@@ -275,15 +281,23 @@ fun LaunchWelcomeScreen(
                     },
             ) {
                 // LEFT: Fanned 4-Ace Signature Hand with Organic Spring Deal & Smooth Sweep Exit
-                Box(
-                    contentAlignment = Alignment.Center,
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
                     modifier = Modifier
                         .weight(0.95f)
-                        .fillMaxSize(),
+                        .fillMaxHeight(),
                 ) {
+                  Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(cardHeight + 34.dp),
+                  ) {
                     val angles = listOf(-21f, -7f, 7f, 21f)
-                    val xOffsets = listOf(-56f, -19f, 19f, 56f)
-                    val yOffsets = listOf(14f, -4f, -4f, 14f)
+                    val xOffsets = listOf(-0.72f, -0.24f, 0.24f, 0.72f)
+                        .map { it * cardWidth.value }
+                    val yOffsets = listOf(10f, -3f, -3f, 10f)
 
                     aceCards.forEachIndexed { idx, card ->
                         Box(
@@ -313,12 +327,12 @@ fun LaunchWelcomeScreen(
                         }
                     }
 
-                    // Subtle "DAK" wordmark anchored beneath the 4-Ace fan
+                  }
+                    // "DAK" wordmark in flow beneath the fan — never overlapped
+                    Spacer(modifier = Modifier.height(2.dp))
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = if (compactHeight) 6.dp else 14.dp)
                             .graphicsLayer {
                                 alpha = panelAlpha.value * (1f - sweepProgress.value)
                             },
@@ -343,7 +357,7 @@ fun LaunchWelcomeScreen(
 
                 // RIGHT: Warm Time-Aware Greeting & Returning / First-Time Player Setup Card
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(if (compactHeight) 8.dp else 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (compactHeight) 6.dp else 9.dp),
                     modifier = Modifier
                         .weight(1.25f)
                         .widthIn(max = 430.dp)
@@ -358,7 +372,7 @@ fun LaunchWelcomeScreen(
                         .background(DakColors.PanelDarkAlpha)
                         .border(1.2.dp, DakColors.GoldWarm.copy(alpha = 0.58f), RoundedCornerShape(22.dp))
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 18.dp, vertical = if (compactHeight) 12.dp else 16.dp),
+                        .padding(horizontal = 16.dp, vertical = if (compactHeight) 10.dp else 14.dp),
                 ) {
                     if (!isPrefsLoaded) {
                         Text(
@@ -521,7 +535,7 @@ fun LaunchWelcomeScreen(
                                     avatarIndex = avatarDraft,
                                     customBitmap = pickedBitmap,
                                     isActiveTurn = true,
-                                    size = 52.dp,
+                                    size = 46.dp,
                                 )
                                 Box(
                                     contentAlignment = Alignment.Center,
@@ -558,6 +572,16 @@ fun LaunchWelcomeScreen(
                                         }
                                     },
                                     singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = {
+                                            if (isFirstTimeValid) {
+                                                triggerTableSweepAndEnter {
+                                                    onSaveFirstTimeProfile(trimmedName, avatarDraft, pickedBitmap)
+                                                }
+                                            }
+                                        },
+                                    ),
                                     shape = RoundedCornerShape(50),
                                     placeholder = {
                                         Text(
@@ -576,7 +600,7 @@ fun LaunchWelcomeScreen(
                                         focusedContainerColor = Color(0xFF051810),
                                         unfocusedContainerColor = Color(0xFF051810),
                                     ),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().height(50.dp),
                                 )
                                 Row(
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -633,7 +657,7 @@ fun LaunchWelcomeScreen(
                                         }
                                         .padding(2.dp),
                                 ) {
-                                    AvatarPortrait(seat = SeatId.SOUTH, avatarIndex = i, size = 26.dp)
+                                    AvatarPortrait(seat = SeatId.SOUTH, avatarIndex = i, size = 24.dp)
                                 }
                             }
                         }
