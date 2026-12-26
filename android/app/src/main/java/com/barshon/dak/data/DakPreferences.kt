@@ -56,6 +56,14 @@ private val Context.dakDataStore: DataStore<Preferences> by preferencesDataStore
 private fun normalizeMatchTargetScore(score: Int): Int =
     (((score.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
 
+/**
+ * Persisted offline-bot difficulty preference. Kept in the data layer so
+ * UI/settings do not depend on the engine's `BotDifficulty` contract;
+ * the ViewModel maps this 1:1 (`EASY`/`HARD`, default [HARD]) when it
+ * starts an offline match.
+ */
+enum class BotDifficultyPref { EASY, HARD }
+
 data class DakUserPrefs(
     val playerId: String = "",
     val playerName: String = "",
@@ -65,6 +73,10 @@ data class DakUserPrefs(
     val roundsPlayed: Int = 0,
     val soundEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
+    /** Card deal/throw/sweep animations; off = instant cards (item 9). */
+    val animationsEnabled: Boolean = true,
+    /** Offline bot difficulty; default HARD (item 7). */
+    val botDifficulty: BotDifficultyPref = BotDifficultyPref.HARD,
     val musicEnabled: Boolean = true,
     val musicVolume: Float = 0.40f,
     val appLanguage: AppLanguage = AppLanguage.ENGLISH,
@@ -148,6 +160,8 @@ class DakPreferencesRepository(private val context: Context) {
         val ROUNDS_PLAYED = intPreferencesKey("rounds_played")
         val SOUND_ENABLED = booleanPreferencesKey("sound_enabled")
         val VIBRATION_ENABLED = booleanPreferencesKey("vibration_enabled")
+        val ANIMATIONS_ENABLED = booleanPreferencesKey("animations_enabled")
+        val BOT_DIFFICULTY = stringPreferencesKey("bot_difficulty")
         val MUSIC_ENABLED = booleanPreferencesKey("music_enabled")
         val MUSIC_VOLUME = floatPreferencesKey("music_volume")
         val APP_LANGUAGE = stringPreferencesKey("app_language")
@@ -296,6 +310,10 @@ class DakPreferencesRepository(private val context: Context) {
             roundsPlayed = p.safe(Keys.ROUNDS_PLAYED) ?: 0,
             soundEnabled = p.safe(Keys.SOUND_ENABLED) ?: true,
             vibrationEnabled = p.safe(Keys.VIBRATION_ENABLED) ?: true,
+            animationsEnabled = p.safe(Keys.ANIMATIONS_ENABLED) ?: true,
+            botDifficulty = p.safe(Keys.BOT_DIFFICULTY)
+                ?.let { runCatching { BotDifficultyPref.valueOf(it) }.getOrNull() }
+                ?: BotDifficultyPref.HARD,
             musicEnabled = p.safe(Keys.MUSIC_ENABLED) ?: true,
             musicVolume = savedMusicVolume,
             appLanguage = savedLanguage,
@@ -538,6 +556,18 @@ class DakPreferencesRepository(private val context: Context) {
             prefs[Keys.MATCH_TARGET] = normalizeMatchTargetScore(matchTargetScore)
             prefs[Keys.TEAM_X_NAME] = teamXName.trim().take(14).ifEmpty { "Team X" }
             prefs[Keys.TEAM_Y_NAME] = teamYName.trim().take(14).ifEmpty { "Team Y" }
+        }
+    }
+
+    suspend fun saveAnimationsEnabled(enabled: Boolean) {
+        safeEdit { prefs ->
+            prefs[Keys.ANIMATIONS_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveBotDifficulty(difficulty: BotDifficultyPref) {
+        safeEdit { prefs ->
+            prefs[Keys.BOT_DIFFICULTY] = difficulty.name
         }
     }
 

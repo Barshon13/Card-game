@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -49,6 +50,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.barshon.dak.data.BotDifficultyPref
+import com.barshon.dak.data.DakPreferencesRepository
+import com.barshon.dak.data.DakUserPrefs
 import com.barshon.dak.engine.BackgroundSong
 import com.barshon.dak.engine.BidActionType
 import com.barshon.dak.engine.Card
@@ -345,6 +349,22 @@ fun DakGameRoot(
         remoteAd.isRewardedEnabled && canRequestAds
     val adConsentEnabled = remoteConfigLoaded && remoteAd.anyAdMobPlacementEnabled
 
+    // Items 7/9 settings (bot difficulty + card animations) live in
+    // DakPreferences; read them here so UI wiring does not depend on
+    // new ViewModel state. Optimistic overrides keep the toggle/selector
+    // and the table in sync before the DataStore write lands. When the
+    // ViewModel exposes these in uiState, this block can be replaced by
+    // state fields + ViewModel save calls (same pref keys).
+    val prefsRepo = remember { DakPreferencesRepository(context.applicationContext) }
+    val userPrefs by prefsRepo.prefsFlow.collectAsStateWithLifecycle(
+        initialValue = DakUserPrefs(),
+    )
+    val prefsScope = rememberCoroutineScope()
+    var animationsOverride by remember { mutableStateOf<Boolean?>(null) }
+    var botDifficultyOverride by remember { mutableStateOf<BotDifficultyPref?>(null) }
+    val animationsEnabled = animationsOverride ?: userPrefs.animationsEnabled
+    val botDifficulty = botDifficultyOverride ?: userPrefs.botDifficulty
+
     // Remote config fetch must never crash or black-screen first launch: the
     // fetch itself is guarded internally, and this outer guard is belt & braces.
     LaunchedEffect(Unit) {
@@ -375,9 +395,16 @@ fun DakGameRoot(
     }
 
     // Consent form only when ads are actually enabled; gatherConsent
-    // itself re-checks and latches after one real gather.
-    LaunchedEffect(adConsentEnabled) {
-        if (adConsentEnabled) {
+    // itself re-checks and latches after one real gather. Deferred
+    // until after setContent (never before — v21 Helio crash) and
+    // gated to Home (TITLE) so a slow remote config can never pop the
+    // UMP form over a live match/lobby; returning Home re-triggers it,
+    // which also covers a gather that failed on a finishing activity.
+    // Ads initialize only after consent (canRequestAds); if consent is
+    // denied/unavailable, no ads load at all (no non-personalized
+    // request while canRequestAds() is false).
+    LaunchedEffect(adConsentEnabled, state.phase) {
+        if (adConsentEnabled && state.phase == GamePhase.TITLE) {
             val hostActivity = context as? Activity
             if (hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
                 runCatching { ConsentManager.gatherConsent(hostActivity) }
@@ -522,6 +549,14 @@ fun DakGameRoot(
             matchStartedAtMs = System.currentTimeMillis()
         }
         if (state.phase == GamePhase.TITLE) matchStartedAtMs = 0L
+        // Item 4 placement gate: arm exactly one post-match
+        // interstitial opportunity; any other phase disarms it, so it
+        // can never fire on first open or mid-match/lobby.
+        if (state.phase == GamePhase.MATCH_OVER) {
+            AdManager.noteMatchOver()
+        } else {
+            AdManager.clearMatchOverArm()
+        }
         if (state.phase == GamePhase.MATCH_OVER) {
             // Anonymous completed-match counter for Dak Admin stats.
             // This effect runs once per phase change, so a rematch
@@ -758,6 +793,8 @@ fun DakGameRoot(
                         onSendQuickChat = onSendQuickChatCb,
                         rewardedUndoEnabled = rewardedAdsEnabled,
                         onRewardedOfflineUndo = onRewardedOfflineUndoCb,
+                        animationsEnabled = animationsEnabled,
+                        rewardedHintEnabled = rewardedAdsEnabled,
                     )
                 }
             }
@@ -785,6 +822,16 @@ fun DakGameRoot(
                     songAdViews = state.songAdViews,
                     rewardedThemeEnabled = rewardedAdsEnabled,
                     adConsentEnabled = adConsentEnabled,
+                    animationsEnabled = animationsEnabled,
+                    botDifficulty = botDifficulty,
+                    onAnimationsChange = { enabled ->
+                        animationsOverride = enabled
+                        prefsScope.launch { prefsRepo.saveAnimationsEnabled(enabled) }
+                    },
+                    onBotDifficultyChange = { difficulty ->
+                        botDifficultyOverride = difficulty
+                        prefsScope.launch { prefsRepo.saveBotDifficulty(difficulty) }
+                    },
                     onSelectLanguage = { lang -> viewModel.updateAppLanguage(lang) },
                     onMusicSettingsChange = { enabled, vol -> viewModel.updateMusicSettings(enabled, vol) },
                     onSelectAudioTheme = { theme -> viewModel.updateAudioTheme(theme) },

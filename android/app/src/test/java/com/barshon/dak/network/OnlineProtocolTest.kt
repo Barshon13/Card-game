@@ -637,6 +637,279 @@ class OnlineProtocolTest {
     }
 
     @Test
+    fun serialMoveSeqClassification() {
+        // Next in order applies; duplicates drop; a gap buffers.
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.APPLY,
+            OnlineProtocol.classifyMoveSeq(11L, 10L, isRoundDeal = false),
+        )
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.DUPLICATE,
+            OnlineProtocol.classifyMoveSeq(10L, 10L, isRoundDeal = false),
+        )
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.DUPLICATE,
+            OnlineProtocol.classifyMoveSeq(3L, 10L, isRoundDeal = false),
+        )
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.GAP,
+            OnlineProtocol.classifyMoveSeq(13L, 10L, isRoundDeal = false),
+        )
+        // Only a round deal rebases a restarted host sequence; a
+        // round deal also supersedes missed end-of-round moves.
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.RESTART,
+            OnlineProtocol.classifyMoveSeq(1L, 57L, isRoundDeal = true),
+        )
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.APPLY,
+            OnlineProtocol.classifyMoveSeq(60L, 57L, isRoundDeal = true),
+        )
+        // Fresh join baseline and absurd seqs.
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.APPLY,
+            OnlineProtocol.classifyMoveSeq(57L, 0L, isRoundDeal = false),
+        )
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.INVALID,
+            OnlineProtocol.classifyMoveSeq(0L, 10L, isRoundDeal = false),
+        )
+        assertEquals(
+            OnlineProtocol.MoveSeqDecision.INVALID,
+            OnlineProtocol.classifyMoveSeq(
+                OnlineProtocol.MAX_MOVE_SEQ + 1L, 10L, isRoundDeal = false,
+            ),
+        )
+    }
+
+    @Test
+    fun gapBufferReleasesOnlyContiguousInOrder() {
+        val buffer = OnlineProtocol.MoveGapBuffer(capacity = 4)
+        assertTrue(buffer.offer(13L, "m13"))
+        assertTrue(buffer.offer(12L, "m12"))
+        assertFalse(buffer.offer(12L, "dup"))
+        // Hole at 11: nothing releases.
+        assertTrue(buffer.drainContiguous(10L).isEmpty())
+        // Missing 11 applied elsewhere: 12,13 release in order.
+        assertEquals(
+            listOf(12L to "m12", 13L to "m13"),
+            buffer.drainContiguous(11L),
+        )
+        assertEquals(0, buffer.size)
+        // Snapshot rebase drops everything it already includes.
+        buffer.offer(20L, "m20")
+        buffer.offer(21L, "m21")
+        assertEquals(2, buffer.dropThrough(25L))
+        assertEquals(0, buffer.size)
+        // Bounded: overflow drops the oldest buffered move.
+        val small = OnlineProtocol.MoveGapBuffer(capacity = 2)
+        small.offer(1L, "a")
+        small.offer(2L, "b")
+        small.offer(3L, "c")
+        assertEquals(2, small.size)
+        assertFalse(small.contains(1L))
+    }
+
+    @Test
+    fun safeProxyBidCapsAtTenAndHonoursForcedSeven() {
+        assertEquals(7, OnlineProtocol.safeProxyBid(null, null, mustAutoSeven = true))
+        assertEquals(7, OnlineProtocol.safeProxyBid(12, null, mustAutoSeven = true))
+        assertEquals(9, OnlineProtocol.safeProxyBid(9, 8, mustAutoSeven = false))
+        assertEquals(10, OnlineProtocol.safeProxyBid(10, 9, mustAutoSeven = false))
+        // Never 11+, never a non-raising bid: pass instead.
+        assertNull(OnlineProtocol.safeProxyBid(11, 10, mustAutoSeven = false))
+        assertNull(OnlineProtocol.safeProxyBid(8, 8, mustAutoSeven = false))
+        assertNull(OnlineProtocol.safeProxyBid(null, 8, mustAutoSeven = false))
+        assertNull(OnlineProtocol.safeProxyBid(6, null, mustAutoSeven = false))
+    }
+
+    @Test
+    fun proxySeatOnlyAfterDisconnectGrace() {
+        assertFalse(
+            OnlineProtocol.shouldProxySeat(
+                isRemoteHuman = true, isDisconnected = true,
+                disconnectedForMs = OnlineProtocol.PROXY_DISCONNECT_GRACE_MS - 1L,
+            ),
+        )
+        assertTrue(
+            OnlineProtocol.shouldProxySeat(
+                isRemoteHuman = true, isDisconnected = true,
+                disconnectedForMs = OnlineProtocol.PROXY_DISCONNECT_GRACE_MS,
+            ),
+        )
+        assertFalse(
+            OnlineProtocol.shouldProxySeat(
+                isRemoteHuman = true, isDisconnected = false,
+                disconnectedForMs = 60_000L,
+            ),
+        )
+        assertFalse(
+            OnlineProtocol.shouldProxySeat(
+                isRemoteHuman = false, isDisconnected = true,
+                disconnectedForMs = 60_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun snapshotExpectedOwnHandSizeByPhaseAndTrick() {
+        assertEquals(
+            5,
+            OnlineProtocol.expectedOwnHandSize("BIDDING", 0, false, false, false),
+        )
+        assertEquals(
+            4,
+            OnlineProtocol.expectedOwnHandSize("HIDE_TRUMP", 0, false, true, true),
+        )
+        assertEquals(
+            12,
+            OnlineProtocol.expectedOwnHandSize("DEALING_WAVE_3", 0, false, true, true),
+        )
+        // Trick 5, not yet played, bidder trump still hidden: 13-4-1.
+        assertEquals(
+            8,
+            OnlineProtocol.expectedOwnHandSize("TRICK_PLAY", 5, false, true, true),
+        )
+        // Trick 5, already played, trump revealed: 13-4-1.
+        assertEquals(
+            8,
+            OnlineProtocol.expectedOwnHandSize("TRICK_PLAY", 5, true, true, false),
+        )
+        assertNull(
+            OnlineProtocol.expectedOwnHandSize("ROUND_SUMMARY", 13, false, false, false),
+        )
+    }
+
+    @Test
+    fun snapshotProblemsCatchLeakAndInconsistency() {
+        val ok = OnlineProtocol.snapshotProblems(
+            phaseName = "TRICK_PLAY", trickNumber = 5,
+            centerPlayCount = 2, centerSeatCount = 2,
+            ownHandSize = 8, playedThisTrick = false,
+            isBidder = true, trumpRevealed = false,
+            trumpSuitKnown = false, trumpCardKnown = false,
+            trumpHiddenUnreturned = true, activeTurnSeatKnown = true,
+        )
+        assertTrue(ok.isEmpty())
+        val leaked = OnlineProtocol.snapshotProblems(
+            phaseName = "TRICK_PLAY", trickNumber = 5,
+            centerPlayCount = 2, centerSeatCount = 1,
+            ownHandSize = 13, playedThisTrick = false,
+            isBidder = false, trumpRevealed = false,
+            trumpSuitKnown = true, trumpCardKnown = true,
+            trumpHiddenUnreturned = true, activeTurnSeatKnown = false,
+        )
+        assertTrue(leaked.any { it.contains("leaked") })
+        assertTrue(leaked.any { it.contains("center") })
+        assertTrue(leaked.any { it.contains("hand size") })
+    }
+
+    @Test
+    fun guestStaleWatchdogOnlyWhileWaitingForHost() {
+        val now = 1_000_000L
+        assertFalse(
+            OnlineProtocol.isGuestSnapshotStale(
+                waitingForHost = false,
+                lastHostActivityElapsedMs = now - 60_000L,
+                nowElapsedMs = now, deadlinePassed = true,
+            ),
+        )
+        assertTrue(
+            OnlineProtocol.isGuestSnapshotStale(
+                waitingForHost = true,
+                lastHostActivityElapsedMs = now - 1_000L,
+                nowElapsedMs = now, deadlinePassed = true,
+            ),
+        )
+        assertTrue(
+            OnlineProtocol.isGuestSnapshotStale(
+                waitingForHost = true,
+                lastHostActivityElapsedMs =
+                    now - OnlineProtocol.GUEST_STALE_NO_UPDATE_MS - 1L,
+                nowElapsedMs = now, deadlinePassed = false,
+            ),
+        )
+        assertFalse(
+            OnlineProtocol.isGuestSnapshotStale(
+                waitingForHost = true,
+                lastHostActivityElapsedMs = now - 1_000L,
+                nowElapsedMs = now, deadlinePassed = false,
+            ),
+        )
+    }
+
+    @Test
+    fun resyncRequestPacketRoundTrips() {
+        val json = DakSyncCodec.encodeClientPacket(
+            DakSyncCodec.ClientPacket.ResyncRequest(
+                seat = SeatId.WEST,
+                lastAppliedMoveSeq = 41L,
+                lastAppliedStateSeq = 97L,
+            ),
+        )
+        val decoded = DakSyncCodec.decodeClientPacket(json)
+            as DakSyncCodec.ClientPacket.ResyncRequest
+        assertEquals(SeatId.WEST, decoded.seat)
+        assertEquals(41L, decoded.lastAppliedMoveSeq)
+        assertEquals(97L, decoded.lastAppliedStateSeq)
+    }
+
+    @Test
+    fun snapshotCheckpointTargetsSeatAndMarksProxy() {
+        val hostState = DakUiState(
+            phase = GamePhase.TRICK_PLAY,
+            roundNumber = 2,
+            trickNumber = 5,
+            activeTurnSeat = SeatId.WEST,
+            turnDeadlineEpochMs = 1_900_000_000_000L,
+            trump = TrumpState(
+                hiddenCard = card(Suit.CLUBS, 8),
+                hiddenBy = SeatId.NORTH,
+                isRevealed = false,
+                suit = Suit.CLUBS,
+            ),
+        )
+        val json = DakSyncCodec.encodeSanitizedPublicState(
+            state = hostState,
+            includeStaticMeta = true,
+            hostClockMs = 1_900_000_000_000L,
+            moveSeq = 42L,
+            proxySeats = setOf(SeatId.EAST),
+            snapshotSeat = SeatId.WEST,
+        )
+        assertTrue(DakSyncCodec.isSnapshotCheckpointFor(json, SeatId.WEST))
+        assertFalse(DakSyncCodec.isSnapshotCheckpointFor(json, SeatId.EAST))
+        assertEquals(SeatId.WEST, DakSyncCodec.extractSnapshotSeat(json))
+        assertEquals(setOf(SeatId.EAST), DakSyncCodec.extractProxySeats(json))
+        // Hidden trump never leaks in a snapshot: no suit, no card.
+        assertFalse(json.contains("revealedCard"))
+        assertFalse(json.contains("\"suit\":\"CLUBS\""))
+        val merged = DakSyncCodec.applySanitizedPublicState(
+            DakUiState(phase = GamePhase.TRICK_PLAY, roundNumber = 2),
+            json,
+            SeatId.WEST,
+        )
+        assertEquals("hidden-masked", merged.trump.hiddenCard?.id)
+        assertNull(merged.trump.suit)
+        assertEquals(SeatId.WEST, merged.activeTurnSeat)
+        assertEquals(
+            DakSyncCodec.PROXY_REACTION_TEXT,
+            merged.seatReactions[SeatId.EAST]?.text,
+        )
+        // Proxy marker clears when the seat leaves the proxy list.
+        val clearedJson = DakSyncCodec.encodeSanitizedPublicState(
+            state = hostState,
+            includeStaticMeta = true,
+            moveSeq = 43L,
+            proxySeats = emptySet(),
+        )
+        val cleared = DakSyncCodec.applySanitizedPublicState(
+            merged, clearedJson, SeatId.WEST,
+        )
+        assertNull(cleared.seatReactions[SeatId.EAST])
+    }
+
+    @Test
     fun privateHandSeqRestartRebasesOnlyCurrentOrNewerRound() {
         // Host restart: version fell below gate, same round -> restart.
         assertTrue(OnlineProtocol.isPrivateHandSeqRestart(3L, 800L, 2, 2))

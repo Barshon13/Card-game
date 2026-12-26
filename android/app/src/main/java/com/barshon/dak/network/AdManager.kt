@@ -183,6 +183,28 @@ object AdManager {
      */
     private val interstitialShowInFlight = AtomicBoolean(false)
 
+    /**
+     * Placement gate (item 4): an interstitial may only show after a
+     * match has actually ended in this process. [noteMatchOver] arms
+     * exactly one show opportunity; [showInterstitialIfReady] consumes
+     * it whether or not an ad is ready. This makes "never on first
+     * open, never mid-match/lobby" a code invariant instead of relying
+     * on call sites alone — a stray call from Home/lobby/gameplay just
+     * continues without an ad.
+     */
+    @Volatile
+    private var matchOverArmed: Boolean = false
+
+    /** Call when the match-over screen is reached (once per match). */
+    fun noteMatchOver() {
+        matchOverArmed = true
+    }
+
+    /** Call when leaving match-over without the interstitial path. */
+    fun clearMatchOverArm() {
+        matchOverArmed = false
+    }
+
     @Volatile
     private var isInitializing = false
 
@@ -545,6 +567,16 @@ object AdManager {
             Log.d(TAG, "Interstitial show already in flight; dropping duplicate continue")
             return
         }
+        if (!matchOverArmed) {
+            // Not a post-match transition (first open / mid-match /
+            // lobby): never show, just continue.
+            Log.d(TAG, "Interstitial not armed (no match just ended); continuing without ad")
+            onContinue()
+            return
+        }
+        // One opportunity per finished match, consumed even when no ad
+        // is ready / cooldown blocks the show.
+        matchOverArmed = false
         val cfg = RemoteAdsManager.config.value
         val ad = interstitialAd
         if (activity != null) {

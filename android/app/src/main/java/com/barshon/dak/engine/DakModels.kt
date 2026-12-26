@@ -189,6 +189,19 @@ enum class MatchMode {
     PRIVATE,
 }
 
+/**
+ * Bot strength. [HARD] is the default everywhere (full card counting,
+ * partner signalling, endgame solver, simulation-calibrated bidding);
+ * [EASY] is deliberately weaker — looser bidding, no solver, no void /
+ * signal memory, occasional suboptimal card — so new players can win.
+ * Every bot API takes this as a parameter defaulting to [HARD], so
+ * existing callers keep today's behaviour unchanged.
+ */
+enum class BotDifficulty {
+    EASY,
+    HARD,
+}
+
 enum class PrivateChannel {
     ONLINE_ROOM,
     BLUETOOTH_NEARBY,
@@ -514,6 +527,8 @@ data class PrivateRoomState(
 data class DakUiState(
     val phase: GamePhase = GamePhase.TITLE,
     val matchMode: MatchMode = MatchMode.OFFLINE,
+    /** Bot strength for offline / bot seats; HARD unless the player picks Easy. */
+    val botDifficulty: BotDifficulty = BotDifficulty.HARD,
     val localSeat: SeatId = SeatId.SOUTH,
     val isPrefsLoaded: Boolean = false,
     val localPlayerName: String = "",

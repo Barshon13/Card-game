@@ -133,6 +133,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.barshon.dak.data.AvatarStorage
+import com.barshon.dak.data.BotDifficultyPref
 import com.barshon.dak.network.StatsReporter
 import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.AudioTheme
@@ -1269,6 +1270,10 @@ fun SettingsModal(
     songAdViews: Map<BackgroundSong, List<Long>> = emptyMap(),
     rewardedThemeEnabled: Boolean = false,
     adConsentEnabled: Boolean = false,
+    animationsEnabled: Boolean = true,
+    botDifficulty: BotDifficultyPref = BotDifficultyPref.HARD,
+    onAnimationsChange: (Boolean) -> Unit = {},
+    onBotDifficultyChange: (BotDifficultyPref) -> Unit = {},
     onSelectLanguage: (AppLanguage) -> Unit = {},
     onMusicSettingsChange: (Boolean, Float) -> Unit = { _, _ -> },
     onSelectAudioTheme: (AudioTheme) -> Unit = {},
@@ -1288,6 +1293,14 @@ fun SettingsModal(
     val privacyOptionsRequired by ConsentManager.isPrivacyOptionsRequiredState.collectAsStateWithLifecycle()
     var sound by remember(soundEnabled) { mutableStateOf(soundEnabled) }
     var vib by remember(vibrationEnabled) { mutableStateOf(vibrationEnabled) }
+    var animationsOn by remember(animationsEnabled) { mutableStateOf(animationsEnabled) }
+    var selectedBotDifficulty by remember(botDifficulty) { mutableStateOf(botDifficulty) }
+    // Refresh the UMP privacy-options requirement off-composition: the
+    // getter writes a StateFlow, so calling it during composition (the
+    // old row condition did) is a side effect in composition.
+    LaunchedEffect(Unit) {
+        ConsentManager.isPrivacyOptionsRequired(context)
+    }
     var musicOn by remember(musicEnabled) { mutableStateOf(musicEnabled) }
     var musicVol by remember(musicVolume) { mutableStateOf(musicVolume.coerceIn(0f, 1f)) }
     var selectedLanguage by remember(appLanguage) { mutableStateOf(appLanguage) }
@@ -1413,6 +1426,82 @@ fun SettingsModal(
                         onAudioToggle(sound, vib)
                     },
                     colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF16A34A)),
+                )
+            }
+
+            // Card animations on/off (item 9): persisted immediately,
+            // like sound/vibration; off = instant deal/throw/sweep.
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(strings.animationsLabel, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Switch(
+                        checked = animationsOn,
+                        onCheckedChange = { enabled ->
+                            animationsOn = enabled
+                            onAnimationsChange(enabled)
+                        },
+                        colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF16A34A)),
+                    )
+                }
+                Text(
+                    text = strings.animationsDescription,
+                    color = Color(0xFFA8CCB9).copy(alpha = 0.85f),
+                    fontSize = 9.5.sp,
+                    lineHeight = 12.sp,
+                )
+            }
+
+            // Offline bot difficulty Easy/Hard (item 7, default Hard):
+            // persisted immediately; applies to the next offline match.
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                Text(strings.botDifficultyLabel, color = Color(0xFFA8CCB9), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    BotDifficultyPref.entries.forEach { difficultyOption ->
+                        val active = selectedBotDifficulty == difficultyOption
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) DakColors.GoldBright else Color(0xFF051B11))
+                                .border(
+                                    width = if (active) 1.2.dp else 1.dp,
+                                    color = if (active) DakColors.GoldSoft else Color.White.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(8.dp),
+                                )
+                                .clickable {
+                                    selectedBotDifficulty = difficultyOption
+                                    onBotDifficultyChange(difficultyOption)
+                                }
+                                .semantics {
+                                    role = Role.RadioButton
+                                    selected = active
+                                },
+                        ) {
+                            Text(
+                                text = if (difficultyOption == BotDifficultyPref.EASY) {
+                                    strings.botDifficultyEasy
+                                } else {
+                                    strings.botDifficultyHard
+                                },
+                                color = if (active) Color(0xFF261403) else Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Black,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = strings.botDifficultyDescription,
+                    color = Color(0xFFA8CCB9).copy(alpha = 0.85f),
+                    fontSize = 9.5.sp,
+                    lineHeight = 12.sp,
                 )
             }
 
@@ -1816,7 +1905,7 @@ fun SettingsModal(
             // even while ads are remotely off, so consent gathered
             // earlier remains changeable. (adConsentEnabled no longer
             // gates this row.)
-            if (privacyOptionsRequired || ConsentManager.isPrivacyOptionsRequired(context)) {
+            if (privacyOptionsRequired) {
                 PrivacyAdSettingsRow(
                     onClick = {
                         if (hostActivity != null) {

@@ -127,6 +127,7 @@ object DakRulesAndAi {
         myTeamScore: Int = 0,
         opponentTeamScore: Int = 0,
         targetScore: Int = 50,
+        difficulty: BotDifficulty = BotDifficulty.HARD,
     ): AiBidDecision = DakBotAi.computeBidDecision(
         hand = hand,
         highestBid = highestBid,
@@ -137,12 +138,45 @@ object DakRulesAndAi {
         myTeamScore = myTeamScore,
         opponentTeamScore = opponentTeamScore,
         targetScore = targetScore,
+        difficulty = difficulty,
+    )
+
+    /**
+     * Suggested bid for the human player: amount to bid, or null to
+     * pass. Respects the current minimum and the absolute cap of 10.
+     * See [DakBotAi.suggestedBid].
+     */
+    fun suggestedBid(
+        hand: List<Card>,
+        highestBid: Int?,
+        mustAutoSeven: Boolean = false,
+        mySeat: SeatId? = null,
+        highestBidderSeat: SeatId? = null,
+        bidTurnIndex: Int = 0,
+        myTeamScore: Int = 0,
+        opponentTeamScore: Int = 0,
+        targetScore: Int = 50,
+        difficulty: BotDifficulty = BotDifficulty.HARD,
+    ): Int? = DakBotAi.suggestedBid(
+        hand = hand,
+        highestBid = highestBid,
+        mustAutoSeven = mustAutoSeven,
+        mySeat = mySeat,
+        highestBidderSeat = highestBidderSeat,
+        bidTurnIndex = bidTurnIndex,
+        myTeamScore = myTeamScore,
+        opponentTeamScore = opponentTeamScore,
+        targetScore = targetScore,
+        difficulty = difficulty,
     )
 
     /**
      * AI selects the strongest suit's lowest-safe card to hide as Hidden Trump.
      */
-    fun chooseAiHiddenTrumpCard(hand: List<Card>): Card? = DakBotAi.chooseHiddenTrumpCard(hand)
+    fun chooseAiHiddenTrumpCard(
+        hand: List<Card>,
+        difficulty: BotDifficulty = BotDifficulty.HARD,
+    ): Card? = DakBotAi.chooseHiddenTrumpCard(hand, difficulty)
 
     sealed class AiTrickDecision {
         data object ShowTrump : AiTrickDecision()
@@ -164,6 +198,7 @@ object DakRulesAndAi {
         bidAmount: Int? = null,
         bidderSeat: SeatId? = null,
         roundTricksWon: Map<TeamId, Int> = emptyMap(),
+        difficulty: BotDifficulty = BotDifficulty.HARD,
     ): AiTrickDecision = DakBotAi.computeTrickDecision(
         seat = seat,
         hand = hand,
@@ -176,6 +211,40 @@ object DakRulesAndAi {
         bidAmount = bidAmount,
         bidderSeat = bidderSeat,
         roundTricksWon = roundTricksWon,
+        difficulty = difficulty,
+    )
+
+    /**
+     * Best legal card hint for the human player, or null when Show
+     * Trump is recommended first / hand is empty. Public information
+     * only — no hidden-trump leak. See [DakBotAi.hintCard].
+     */
+    fun hintCard(
+        seat: SeatId,
+        hand: List<Card>,
+        currentTrickPlays: List<TrickPlay>,
+        leadSuit: Suit?,
+        trump: TrumpState,
+        callingTeam: TeamId?,
+        trickNumber: Int = 1,
+        memory: CardMemorySnapshot = CardMemorySnapshot(),
+        bidAmount: Int? = null,
+        bidderSeat: SeatId? = null,
+        roundTricksWon: Map<TeamId, Int> = emptyMap(),
+        difficulty: BotDifficulty = BotDifficulty.HARD,
+    ): Card? = DakBotAi.hintCard(
+        seat = seat,
+        hand = hand,
+        currentTrickPlays = currentTrickPlays,
+        leadSuit = leadSuit,
+        trump = trump,
+        callingTeam = callingTeam,
+        trickNumber = trickNumber,
+        memory = memory,
+        bidAmount = bidAmount,
+        bidderSeat = bidderSeat,
+        roundTricksWon = roundTricksWon,
+        difficulty = difficulty,
     )
 
     /**

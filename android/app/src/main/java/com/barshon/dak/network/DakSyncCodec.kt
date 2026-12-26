@@ -15,6 +15,7 @@ import com.barshon.dak.engine.RevealStage
 import com.barshon.dak.engine.RoundHistoryEntry
 import com.barshon.dak.engine.RoundScoreResult
 import com.barshon.dak.engine.SeatId
+import com.barshon.dak.engine.SeatReaction
 import com.barshon.dak.engine.Suit
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.engine.TrickPlay
@@ -62,6 +63,20 @@ object DakSyncCodec {
             val fromSeat: SeatId,
             val toSeat: SeatId,
             val accepted: Boolean,
+        ) : ClientPacket()
+
+        /**
+         * Guest -> host snapshot resync request: the guest detected a
+         * move-seq gap, a stale/no-update table, or rejoined and wants
+         * the full rebuild (sanitized public checkpoint + its own
+         * private hand). Carries only the guest's applied seq floors —
+         * never any card/trump information. The host derives the
+         * sender's seat from the transport identity, not [seat].
+         */
+        data class ResyncRequest(
+            val seat: SeatId,
+            val lastAppliedMoveSeq: Long = 0L,
+            val lastAppliedStateSeq: Long = 0L,
         ) : ClientPacket()
     }
 
@@ -152,6 +167,12 @@ object DakSyncCodec {
                 obj.put("toSeat", packet.toSeat.name)
                 obj.put("accepted", packet.accepted)
             }
+            is ClientPacket.ResyncRequest -> {
+                obj.put("type", "RESYNC_REQUEST")
+                obj.put("seat", packet.seat.name)
+                obj.put("lastMoveSeq", packet.lastAppliedMoveSeq)
+                obj.put("lastStateSeq", packet.lastAppliedStateSeq)
+            }
         }
         return obj.toString()
     }
@@ -222,6 +243,13 @@ object DakSyncCodec {
                 fromSeat = SeatId.valueOf(obj.getString("fromSeat")),
                 toSeat = SeatId.valueOf(obj.getString("toSeat")),
                 accepted = obj.getBoolean("accepted"),
+            )
+            "RESYNC_REQUEST" -> ClientPacket.ResyncRequest(
+                seat = SeatId.valueOf(obj.getString("seat")),
+                lastAppliedMoveSeq = obj.optLong("lastMoveSeq", 0L)
+                    .coerceIn(0L, OnlineProtocol.MAX_MOVE_SEQ),
+                lastAppliedStateSeq = obj.optLong("lastStateSeq", 0L)
+                    .coerceIn(0L, OnlineProtocol.MAX_MOVE_SEQ),
             )
             else -> null
         }
@@ -465,6 +493,36 @@ object DakSyncCodec {
         JSONObject(json).optLong("moveSeq", 0L)
     }.getOrDefault(0L)
 
+    /** Seat this snapshot checkpoint targets, or null for ordinary/all. */
+    fun extractSnapshotSeat(json: String): SeatId? = runCatching {
+        JSONObject(json).optString("snapshotSeat")
+            .takeIf { it.isNotBlank() && it != "null" }
+            ?.let { SeatId.valueOf(it) }
+    }.getOrNull()
+
+    /**
+     * True when this checkpoint is a snapshot rebuild for [localSeat]:
+     * applying it may rebase the guest move-seq floor to its moveSeq
+     * and drop gap-buffered moves it already includes.
+     */
+    fun isSnapshotCheckpointFor(json: String, localSeat: SeatId): Boolean =
+        runCatching {
+            val obj = JSONObject(json)
+            obj.optBoolean("snapshotAll", false) ||
+                extractSnapshotSeat(json) == localSeat
+        }.getOrDefault(false)
+
+    /** Proxy (host auto-play) seats carried by a checkpoint, if present. */
+    fun extractProxySeats(json: String): Set<SeatId>? = runCatching {
+        val arr = JSONObject(json).optJSONArray("proxySeats") ?: return null
+        val seats = mutableSetOf<SeatId>()
+        for (i in 0 until minOf(arr.length(), 4)) {
+            runCatching { SeatId.valueOf(arr.getString(i)) }.getOrNull()
+                ?.let { seats.add(it) }
+        }
+        seats
+    }.getOrNull()
+
     /**
      * Ultra-lightweight (<600B during gameplay) sanitized public game state:
      * - NEVER includes `avatarBase64` (exchanged once in Lobby & cached in memory)
@@ -472,16 +530,34 @@ object DakSyncCodec {
      * - Includes monotonic `stateSeq` to discard out-of-order / stale packets
      * - Uses compact card IDs (`spades-14`) & omits static/empty metadata during active turns
      */
+    /** Seat-reaction text marking a host proxy (auto-play) seat. */
+    const val PROXY_REACTION_TEXT = "🤖 Auto-playing"
+
     fun encodeSanitizedPublicState(
         state: DakUiState,
         includeStaticMeta: Boolean = true,
         hostClockMs: Long = 0L,
         moveSeq: Long = 0L,
+        proxySeats: Set<SeatId> = emptySet(),
+        snapshotSeat: SeatId? = null,
+        snapshotAll: Boolean = false,
     ): String {
         val obj = JSONObject()
         obj.put("type", "PUBLIC_STATE")
         obj.put("stateSeq", state.stateSeq)
         if (moveSeq > 0L) obj.put("moveSeq", moveSeq)
+        // Snapshot checkpoint (gap heal / reconnect rebuild): only the
+        // targeted seat (or every seat when snapshotAll) rebases its
+        // move-seq floor to moveSeq; other guests treat this as an
+        // ordinary checkpoint so an in-flight PLAY still animates.
+        if (snapshotAll) obj.put("snapshotAll", true)
+        snapshotSeat?.let { obj.put("snapshotSeat", it.name) }
+        // Proxy seats are always written (even empty) so a returning
+        // player's proxy marker clears on the next checkpoint. Older
+        // guests ignore the unknown field.
+        val proxyArr = JSONArray()
+        proxySeats.forEach { proxyArr.put(it.name) }
+        obj.put("proxySeats", proxyArr)
         obj.put("phase", state.phase.name)
         obj.put("roundNumber", state.roundNumber)
         obj.put("dealerSeat", state.dealerSeat.name)
@@ -1098,6 +1174,28 @@ object DakSyncCodec {
             }
         }
 
+        // Proxy marker via the existing seatReactions field (DakUiState
+        // has no proxy field): proxy seats show the auto-play pill,
+        // cleared when the seat leaves the proxy list. A live quick-chat
+        // reaction is never overwritten by the marker.
+        val proxySeats = extractProxySeats(json)
+        val nextReactions = if (proxySeats == null) {
+            current.seatReactions
+        } else {
+            val kept = current.seatReactions.filter { (seat, reaction) ->
+                reaction.text != PROXY_REACTION_TEXT || seat in proxySeats
+            }.toMutableMap()
+            proxySeats.forEach { seat ->
+                if (kept[seat] == null) {
+                    kept[seat] = SeatReaction(
+                        id = -1_000L - seat.seatIndex,
+                        text = PROXY_REACTION_TEXT,
+                    )
+                }
+            }
+            kept.toMap()
+        }
+
         current.copy(
             stateSeq = incomingSeq,
             turnStartTimestamp = timer?.turnStartTimestamp ?: 0L,
@@ -1143,6 +1241,7 @@ object DakSyncCodec {
             rematchRequestedBySeats = rematchVotes,
             remoteHumanSeats = remoteHumans,
             peerDisconnectDeadlinesMs = deadlinesMap,
+            seatReactions = nextReactions,
             lastCompletedTrick = lastTrick,
             turnTimer = timer,
             hands = SeatId.entries.associateWith { seat ->

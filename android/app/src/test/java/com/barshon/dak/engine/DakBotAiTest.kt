@@ -1,6 +1,7 @@
 package com.barshon.dak.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -25,6 +26,7 @@ class DakBotAiTest {
         bidAmount: Int? = 8,
         roundTricksWon: Map<TeamId, Int> = mapOf(TeamId.X to 3, TeamId.Y to 3),
         trickNumber: Int = 6,
+        difficulty: BotDifficulty = BotDifficulty.HARD,
     ): DakRulesAndAi.AiTrickDecision = DakBotAi.computeTrickDecision(
         seat = seat,
         hand = hand,
@@ -37,6 +39,7 @@ class DakBotAiTest {
         bidAmount = bidAmount,
         bidderSeat = SeatId.SOUTH,
         roundTricksWon = roundTricksWon,
+        difficulty = difficulty,
     )
 
     private fun playedCard(decision: DakRulesAndAi.AiTrickDecision): Card {
@@ -542,6 +545,438 @@ class DakBotAiTest {
         assertEquals(
             BidActionType.BID,
             DakBotAi.computeBidDecision(playable, null, false, mySeat = SeatId.EAST).action,
+        )
+    }
+
+    @Test
+    fun memoryCountsVoidsHonorsUnseenTrumpsAndPartnerCards() {
+        val memory = RoundCardMemory()
+        // Trick 1: partner (North) leads K♣, East discards — East is
+        // confirmed void in clubs.
+        memory.recordPlay(SeatId.NORTH, card(Suit.CLUBS, 13), null)
+        memory.recordPlay(SeatId.WEST, card(Suit.CLUBS, 2), Suit.CLUBS)
+        memory.recordPlay(SeatId.SOUTH, card(Suit.CLUBS, 3), Suit.CLUBS)
+        memory.recordPlay(SeatId.EAST, card(Suit.DIAMONDS, 4), Suit.CLUBS)
+        // Trick 2: East leads A♥; caller passes the merged lead suit
+        // even for the leader — the led suit must still be recorded.
+        memory.recordPlay(SeatId.EAST, card(Suit.HEARTS, 14), Suit.HEARTS)
+        memory.recordPlay(SeatId.SOUTH, card(Suit.HEARTS, 5), Suit.HEARTS)
+        memory.recordPlay(SeatId.WEST, card(Suit.HEARTS, 6), Suit.HEARTS)
+        memory.recordPlay(SeatId.NORTH, card(Suit.HEARTS, 7), Suit.HEARTS)
+
+        val snapshot = memory.snapshot()
+        assertTrue(snapshot.isSeatVoidIn(SeatId.EAST, Suit.CLUBS))
+        assertEquals(setOf(Suit.CLUBS), snapshot.knownVoidSuits(SeatId.EAST))
+        assertEquals(listOf(card(Suit.CLUBS, 13)), snapshot.honorsPlayedBy(SeatId.NORTH))
+        assertEquals(2, snapshot.knownCardsPlayedBy(SeatId.NORTH).size)
+        assertTrue(Suit.CLUBS in snapshot.effectiveSeatLedSuits()[SeatId.NORTH].orEmpty())
+        assertTrue(Suit.HEARTS in snapshot.effectiveSeatLedSuits()[SeatId.EAST].orEmpty())
+
+        val myHand = listOf(card(Suit.CLUBS, 14), card(Suit.HEARTS, 12), card(Suit.SPADES, 2))
+        // K♣ played, A♣ in hand: only Q♣/J♣ honors are unseen.
+        assertEquals(listOf(12, 11), snapshot.unseenHighHonors(Suit.CLUBS, myHand))
+        // Exact unseen trumps (hearts): A/5/6/7 played, Q in hand.
+        assertEquals(
+            listOf(2, 3, 4, 8, 9, 10, 11, 13),
+            snapshot.unseenTrumpRanks(Suit.HEARTS, myHand),
+        )
+        // East cannot hold clubs; North/West still can.
+        assertEquals(
+            listOf(SeatId.NORTH, SeatId.WEST),
+            snapshot.possibleHoldersOfSuit(Suit.CLUBS, SeatId.SOUTH, myHand),
+        )
+        assertEquals(
+            0..0,
+            snapshot.seatSuitRemainingBounds(SeatId.EAST, Suit.CLUBS, SeatId.SOUTH, myHand),
+        )
+        // 9 clubs unseen, North/West hold at most 5 cards each:
+        // North must hold 4..5 of them.
+        assertEquals(
+            4..5,
+            snapshot.seatSuitRemainingBounds(
+                SeatId.NORTH, Suit.CLUBS, SeatId.SOUTH, myHand,
+                remainingSlots = mapOf(SeatId.NORTH to 5, SeatId.WEST to 5),
+            ),
+        )
+
+        // A snapshot rebuilt from the ordered public history alone
+        // (restore / remote merge) counts identically.
+        val rebuilt = CardMemorySnapshot(orderedPlays = snapshot.orderedPlays)
+        assertTrue(rebuilt.isSeatVoidIn(SeatId.EAST, Suit.CLUBS))
+        assertEquals(8, rebuilt.totalPlayedCount())
+        assertEquals(listOf(12, 11), rebuilt.unseenHighHonors(Suit.CLUBS, myHand))
+
+        // Cards on the table count even before the trick completes:
+        // South discarding on a heart lead is void in hearts.
+        val withTable = CardMemorySnapshot(
+            orderedPlays = snapshot.orderedPlays.take(4),
+        ).withCurrentTrick(
+            listOf(
+                TrickPlay(SeatId.EAST, card(Suit.HEARTS, 14)),
+                TrickPlay(SeatId.SOUTH, card(Suit.DIAMONDS, 5)),
+            ),
+            Suit.HEARTS,
+        )
+        assertTrue(withTable.isSeatVoidIn(SeatId.SOUTH, Suit.HEARTS))
+        assertEquals(6, withTable.totalPlayedCount())
+        assertEquals(6, withTable.orderedPlays.size)
+    }
+
+    @Test
+    fun solverRunsForBidderBeforeRevealUsingOwnHiddenCard() {
+        // Bidder (South) holds A♠/3♣ plus the hidden 2♥; everyone else
+        // holds 3 cards. Without the hidden card the unseen pool cannot
+        // balance and the solver must bail; with it, it solves.
+        val hand = listOf(card(Suit.SPADES, 14), card(Suit.CLUBS, 3))
+        val hidden = card(Suit.HEARTS, 2)
+        val unseen = listOf(
+            card(Suit.SPADES, 13), card(Suit.SPADES, 12), card(Suit.SPADES, 11),
+            card(Suit.CLUBS, 13), card(Suit.CLUBS, 12), card(Suit.CLUBS, 11),
+            card(Suit.DIAMONDS, 14), card(Suit.DIAMONDS, 13), card(Suit.DIAMONDS, 12),
+        )
+        val excluded = (hand + hidden + unseen).map { it.suit to it.rank }.toSet()
+        val memory = CardMemorySnapshot(
+            playedRanksBySuit = Suit.entries.associateWith { suit ->
+                (2..14).filter { rank -> (suit to rank) !in excluded }.toSet()
+            },
+        )
+        val withoutHidden = DakBotAi.EndgameSolver.findBestMove(
+            mySeat = SeatId.SOUTH,
+            myHand = hand,
+            legal = hand,
+            currentTrickPlays = emptyList(),
+            leadSuit = null,
+            activeTrumpSuit = Suit.HEARTS,
+            memory = memory,
+            tieBreakerPreferred = card(Suit.CLUBS, 3),
+            maxWorlds = 32,
+            timeBudgetNs = 5_000_000_000L,
+        )
+        assertNull(withoutHidden)
+        val withHidden = DakBotAi.EndgameSolver.findBestMove(
+            mySeat = SeatId.SOUTH,
+            myHand = hand,
+            legal = hand,
+            currentTrickPlays = emptyList(),
+            leadSuit = null,
+            activeTrumpSuit = Suit.HEARTS,
+            memory = memory,
+            tieBreakerPreferred = card(Suit.CLUBS, 3),
+            knownHiddenCard = hidden,
+            hiddenHeldBySeat = SeatId.SOUTH,
+            maxWorlds = 32,
+            timeBudgetNs = 5_000_000_000L,
+        )
+        assertTrue(withHidden != null && withHidden in hand)
+    }
+
+    @Test
+    fun easyBiddingIsLooserAndWeakerButCapTenHolds() {
+        // Lone King + junk: HARD passes, EASY opens a hopeful 7.
+        val weakHonor = listOf(
+            card(Suit.SPADES, 13), card(Suit.HEARTS, 7), card(Suit.CLUBS, 6),
+            card(Suit.DIAMONDS, 5), card(Suit.HEARTS, 4),
+        )
+        assertEquals(
+            BidActionType.PASS,
+            DakBotAi.computeBidDecision(weakHonor, null, false, mySeat = SeatId.EAST).action,
+        )
+        assertEquals(
+            7,
+            DakBotAi.computeBidDecision(
+                weakHonor, null, false,
+                mySeat = SeatId.EAST, difficulty = BotDifficulty.EASY,
+            ).amount,
+        )
+        // Exceptional hand: HARD opens 9, EASY never jump-opens past 8,
+        // and neither can raise a standing 10.
+        val exceptional = listOf(
+            card(Suit.SPADES, 14), card(Suit.SPADES, 13), card(Suit.SPADES, 12),
+            card(Suit.SPADES, 11), card(Suit.HEARTS, 14),
+        )
+        assertEquals(
+            8,
+            DakBotAi.computeBidDecision(
+                exceptional, null, false,
+                mySeat = SeatId.EAST, difficulty = BotDifficulty.EASY,
+            ).amount,
+        )
+        assertEquals(
+            BidActionType.PASS,
+            DakBotAi.computeBidDecision(
+                exceptional, 10, false,
+                mySeat = SeatId.EAST, highestBidderSeat = SeatId.SOUTH,
+                difficulty = BotDifficulty.EASY,
+            ).action,
+        )
+        // Safe-9 hand over a standing 9: HARD passes (one above safe),
+        // EASY stretches to 10 and gets set.
+        val safeNine = listOf(
+            card(Suit.SPADES, 13), card(Suit.SPADES, 12), card(Suit.SPADES, 11),
+            card(Suit.HEARTS, 14), card(Suit.CLUBS, 4),
+        )
+        assertEquals(
+            BidActionType.PASS,
+            DakBotAi.computeBidDecision(
+                safeNine, 9, false,
+                mySeat = SeatId.EAST, highestBidderSeat = SeatId.SOUTH,
+            ).action,
+        )
+        assertEquals(
+            10,
+            DakBotAi.computeBidDecision(
+                safeNine, 9, false,
+                mySeat = SeatId.EAST, highestBidderSeat = SeatId.SOUTH,
+                difficulty = BotDifficulty.EASY,
+            ).amount,
+        )
+        // Partner support: HARD raises partner's 8 with a safe-9 hand,
+        // EASY under-supports and passes.
+        assertEquals(
+            9,
+            DakBotAi.computeBidDecision(
+                safeNine, 8, false,
+                mySeat = SeatId.SOUTH, highestBidderSeat = SeatId.NORTH,
+            ).amount,
+        )
+        assertEquals(
+            BidActionType.PASS,
+            DakBotAi.computeBidDecision(
+                safeNine, 8, false,
+                mySeat = SeatId.SOUTH, highestBidderSeat = SeatId.NORTH,
+                difficulty = BotDifficulty.EASY,
+            ).action,
+        )
+    }
+
+    @Test
+    fun easyRevealsTrumpEagerlyAndSometimesPlaysSuboptimally() {
+        // Same position HARD keeps trump hidden for a cheap trick;
+        // EASY gives the suit away at once.
+        val voidHand = listOf(
+            card(Suit.DIAMONDS, 2), card(Suit.HEARTS, 9), card(Suit.HEARTS, 11),
+            card(Suit.DIAMONDS, 8), card(Suit.CLUBS, 3),
+            card(Suit.CLUBS, 7), card(Suit.CLUBS, 10),
+        )
+        val hiddenTrump = TrumpState(
+            hiddenCard = card(Suit.HEARTS, 2),
+            hiddenBy = SeatId.WEST,
+            isRevealed = false,
+            suit = Suit.HEARTS,
+            currentTrickNumber = 3,
+        )
+        val cheapLead = listOf(TrickPlay(SeatId.SOUTH, card(Suit.SPADES, 6)))
+        assertTrue(
+            decide(SeatId.EAST, voidHand, cheapLead, Suit.SPADES, hiddenTrump, trickNumber = 3)
+                is DakRulesAndAi.AiTrickDecision.PlayCard,
+        )
+        assertTrue(
+            decide(
+                SeatId.EAST, voidHand, cheapLead, Suit.SPADES, hiddenTrump,
+                trickNumber = 3, difficulty = BotDifficulty.EASY,
+            ) is DakRulesAndAi.AiTrickDecision.ShowTrump,
+        )
+
+        // Last to act over Q♥: HARD wins cheaply with K♥; EASY's
+        // occasional suboptimal card ducks with 2♥ instead (still legal).
+        val hand = listOf(
+            card(Suit.HEARTS, 13), card(Suit.HEARTS, 14), card(Suit.HEARTS, 2),
+            card(Suit.DIAMONDS, 3), card(Suit.DIAMONDS, 4),
+            card(Suit.CLUBS, 5), card(Suit.CLUBS, 6),
+        )
+        val plays = listOf(
+            TrickPlay(SeatId.SOUTH, card(Suit.HEARTS, 12)),
+            TrickPlay(SeatId.EAST, card(Suit.HEARTS, 4)),
+            TrickPlay(SeatId.NORTH, card(Suit.HEARTS, 10)),
+        )
+        assertEquals(
+            card(Suit.HEARTS, 13),
+            playedCard(
+                decide(SeatId.WEST, hand, plays, Suit.HEARTS, revealedTrump(Suit.CLUBS), trickNumber = 5),
+            ),
+        )
+        val easyCard = playedCard(
+            decide(
+                SeatId.WEST, hand, plays, Suit.HEARTS, revealedTrump(Suit.CLUBS),
+                trickNumber = 5, difficulty = BotDifficulty.EASY,
+            ),
+        )
+        assertEquals(card(Suit.HEARTS, 2), easyCard)
+        assertTrue(easyCard in hand.filter { it.suit == Suit.HEARTS })
+    }
+
+    @Test
+    fun suggestedBidRespectsMinimumCapAndPass() {
+        val weak = listOf(
+            card(Suit.SPADES, 13), card(Suit.HEARTS, 7), card(Suit.CLUBS, 6),
+            card(Suit.DIAMONDS, 5), card(Suit.HEARTS, 4),
+        )
+        assertNull(DakBotAi.suggestedBid(weak, null, mySeat = SeatId.SOUTH))
+        // Mandatory auto-7 is always suggested, however weak.
+        assertEquals(7, DakBotAi.suggestedBid(weak, null, mustAutoSeven = true, mySeat = SeatId.SOUTH))
+
+        val exceptional = listOf(
+            card(Suit.SPADES, 14), card(Suit.SPADES, 13), card(Suit.SPADES, 12),
+            card(Suit.SPADES, 11), card(Suit.HEARTS, 14),
+        )
+        assertEquals(9, DakBotAi.suggestedBid(exceptional, null, mySeat = SeatId.SOUTH))
+        assertEquals(
+            10,
+            DakBotAi.suggestedBid(
+                exceptional, 9, mySeat = SeatId.SOUTH, highestBidderSeat = SeatId.EAST,
+            ),
+        )
+        // A standing 10 (or more) can never be raised: suggest pass.
+        assertNull(
+            DakBotAi.suggestedBid(
+                exceptional, 10, mySeat = SeatId.SOUTH, highestBidderSeat = SeatId.EAST,
+            ),
+        )
+        assertNull(
+            DakBotAi.suggestedBid(
+                exceptional, 12, mySeat = SeatId.SOUTH, highestBidderSeat = SeatId.EAST,
+            ),
+        )
+        // Every suggestion is null or inside [minimum, 10].
+        for (highest in listOf(null, 7, 8, 9, 10, 12)) {
+            for (hand in listOf(weak, exceptional)) {
+                val suggestion = DakBotAi.suggestedBid(
+                    hand, highest, mySeat = SeatId.SOUTH, highestBidderSeat = SeatId.EAST,
+                )
+                val minBid = DakPureEngine.minAllowedBid(highest)
+                assertTrue(suggestion == null || suggestion in minBid..10)
+            }
+        }
+    }
+
+    @Test
+    fun hintCardIsLegalAndNeverLeaksHiddenTrump() {
+        // Fourth to act over Q♥: hint the cheapest winner, K♥.
+        val hand = listOf(
+            card(Suit.HEARTS, 13), card(Suit.HEARTS, 14), card(Suit.HEARTS, 2),
+            card(Suit.DIAMONDS, 3), card(Suit.DIAMONDS, 4),
+            card(Suit.CLUBS, 5), card(Suit.CLUBS, 6),
+        )
+        val plays = listOf(
+            TrickPlay(SeatId.SOUTH, card(Suit.HEARTS, 12)),
+            TrickPlay(SeatId.EAST, card(Suit.HEARTS, 4)),
+            TrickPlay(SeatId.NORTH, card(Suit.HEARTS, 10)),
+        )
+        val hint = DakBotAi.hintCard(
+            seat = SeatId.WEST,
+            hand = hand,
+            currentTrickPlays = plays,
+            leadSuit = Suit.HEARTS,
+            trump = revealedTrump(Suit.CLUBS),
+            callingTeam = TeamId.X,
+            trickNumber = 6,
+            bidAmount = 8,
+            bidderSeat = SeatId.SOUTH,
+            roundTricksWon = mapOf(TeamId.X to 3, TeamId.Y to 3),
+        )
+        assertEquals(card(Suit.HEARTS, 13), hint)
+        assertTrue(hint in hand.filter { it.suit == Suit.HEARTS })
+
+        // Honor at stake while void: the hint is Show Trump, so no card.
+        val voidHand = listOf(
+            card(Suit.DIAMONDS, 2), card(Suit.HEARTS, 9), card(Suit.HEARTS, 11),
+            card(Suit.DIAMONDS, 8), card(Suit.CLUBS, 3),
+            card(Suit.CLUBS, 7), card(Suit.CLUBS, 10),
+        )
+        val kingLead = listOf(TrickPlay(SeatId.SOUTH, card(Suit.SPADES, 13)))
+        val hiddenHearts = TrumpState(
+            hiddenCard = card(Suit.HEARTS, 2),
+            hiddenBy = SeatId.WEST,
+            isRevealed = false,
+            suit = Suit.HEARTS,
+            currentTrickNumber = 3,
+        )
+        assertNull(
+            DakBotAi.hintCard(
+                seat = SeatId.EAST,
+                hand = voidHand,
+                currentTrickPlays = kingLead,
+                leadSuit = Suit.SPADES,
+                trump = hiddenHearts,
+                callingTeam = TeamId.Y,
+                trickNumber = 3,
+                bidAmount = 8,
+                bidderSeat = SeatId.WEST,
+            ),
+        )
+        assertTrue(
+            DakBotAi.hintDecision(
+                seat = SeatId.EAST,
+                hand = voidHand,
+                currentTrickPlays = kingLead,
+                leadSuit = Suit.SPADES,
+                trump = hiddenHearts,
+                callingTeam = TeamId.Y,
+                trickNumber = 3,
+                bidAmount = 8,
+                bidderSeat = SeatId.WEST,
+            ) is DakRulesAndAi.AiTrickDecision.ShowTrump,
+        )
+
+        // No leak: with a cheap lead the hint must be identical whatever
+        // the real hidden trump suit is — only public information counts.
+        val cheapLead = listOf(TrickPlay(SeatId.SOUTH, card(Suit.SPADES, 6)))
+        fun hintWithHidden(hiddenSuit: Suit): Card? = DakBotAi.hintCard(
+            seat = SeatId.EAST,
+            hand = voidHand,
+            currentTrickPlays = cheapLead,
+            leadSuit = Suit.SPADES,
+            trump = TrumpState(
+                hiddenCard = card(hiddenSuit, 2),
+                hiddenBy = SeatId.WEST,
+                isRevealed = false,
+                suit = hiddenSuit,
+                currentTrickNumber = 3,
+            ),
+            callingTeam = TeamId.Y,
+            trickNumber = 3,
+            bidAmount = 8,
+            bidderSeat = SeatId.WEST,
+        )
+        assertEquals(card(Suit.DIAMONDS, 2), hintWithHidden(Suit.HEARTS))
+        assertEquals(hintWithHidden(Suit.HEARTS), hintWithHidden(Suit.CLUBS))
+        assertEquals(hintWithHidden(Suit.HEARTS), hintWithHidden(Suit.DIAMONDS))
+
+        // Bidder hinting with its own hidden trump known: still a legal
+        // card from hand, never the hidden card itself.
+        val bidderHand = listOf(
+            card(Suit.DIAMONDS, 2), card(Suit.DIAMONDS, 3),
+            card(Suit.CLUBS, 4), card(Suit.CLUBS, 5), card(Suit.CLUBS, 6),
+            card(Suit.DIAMONDS, 7), card(Suit.CLUBS, 8),
+        )
+        val bidderHint = DakBotAi.hintCard(
+            seat = SeatId.EAST,
+            hand = bidderHand,
+            currentTrickPlays = cheapLead,
+            leadSuit = Suit.SPADES,
+            trump = TrumpState(
+                hiddenCard = card(Suit.HEARTS, 13),
+                hiddenBy = SeatId.EAST,
+                isRevealed = false,
+                suit = Suit.HEARTS,
+                currentTrickNumber = 3,
+            ),
+            callingTeam = TeamId.Y,
+            trickNumber = 3,
+            bidAmount = 8,
+            bidderSeat = SeatId.EAST,
+        )
+        assertTrue(bidderHint != null && bidderHint in bidderHand)
+
+        assertNull(
+            DakBotAi.hintCard(
+                seat = SeatId.SOUTH,
+                hand = emptyList(),
+                currentTrickPlays = emptyList(),
+                leadSuit = null,
+                trump = TrumpState(),
+                callingTeam = null,
+            ),
         )
     }
 }

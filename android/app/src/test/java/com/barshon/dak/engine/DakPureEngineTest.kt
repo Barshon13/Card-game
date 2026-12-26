@@ -696,7 +696,7 @@ class DakPureEngineTest {
     }
 
     @Test
-    fun botOpensTenWithExceptionalHandAtMinSeven() {
+    fun botOpensNineWithExceptionalHandAtMinSeven() {
         val hand = listOf(
             card("spades-14", Suit.SPADES, 14),
             card("spades-13", Suit.SPADES, 13),
@@ -706,9 +706,11 @@ class DakPureEngineTest {
         )
         val decision = botBid(hand, null)
         assertEquals(BidActionType.BID, decision.action)
-        // Truly strong hands open at strength (cap 10) so the contract
-        // cannot be stolen cheaply in the one-cycle auction.
-        assertEquals(10, decision.amount)
+        // PR82 simulation: jump openings are -EV (opening 9 with a
+        // safe-9 hand makes ~17-23%, EV -4.8 vs +5.0 opening 7), so
+        // even an exceptional safe-10 hand opens 9, never 10. The
+        // absolute cap of 10 is reached only by overcalling a 9.
+        assertEquals(9, decision.amount)
     }
 
     @Test
@@ -764,7 +766,10 @@ class DakPureEngineTest {
             card("spades-11", Suit.SPADES, 11),
             card("hearts-14", Suit.HEARTS, 14),
         )
-        assertEquals(10, botBid(strongest, null).amount)
+        // Opening is capped at 9 by the PR82 calibration (jump
+        // openings are -EV); 10 itself is still biddable as an
+        // overcall, and nothing above 10 ever is.
+        assertEquals(9, botBid(strongest, null).amount)
         val atNine = botBid(strongest, 9)
         assertEquals(BidActionType.BID, atNine.action)
         assertEquals(10, atNine.amount)
