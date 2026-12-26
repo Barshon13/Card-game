@@ -219,6 +219,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private var pendingAckTimeoutJob: Job? = null
     private var hostWatchdogJob: Job? = null
     private var reactionCounter = 1L
+    private val lastBotReactionAtMs = mutableMapOf<SeatId, Long>()
     private var quickChatCounter = 1L
     private var swapRequestCounter = 1L
     private val ignoredQuickChatIds = java.util.Collections.synchronizedSet(HashSet<String>())
@@ -9517,6 +9518,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     mustAutoSeven = mustAutoSeven,
                 )
                 if (safeBid != null) {
+                    if (safeBid >= 9) botReaction(activeSeat, BotPersonality.Moment.HIGH_BID)
                     submitBidAction(activeSeat, BidActionType.BID, safeBid)
                 } else {
                     submitBidAction(activeSeat, BidActionType.PASS)
@@ -9532,7 +9534,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     ?: _uiState.value.hands[activeSeat]?.firstOrNull()?.id
                 if (cid != null) commitHiddenTrump(activeSeat, cid)
             }
-            is EngineAction.RevealTrump -> triggerShowTrump(activeSeat)
+            is EngineAction.RevealTrump -> {
+                botReaction(activeSeat, BotPersonality.Moment.TRUMP_REVEALED_BY_ME)
+                triggerShowTrump(activeSeat)
+            }
             is EngineAction.PlayCard -> playCard(activeSeat, action.card.id)
             else -> Unit
         }
@@ -9664,18 +9669,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         ) {
             botTurnJob = viewModelScope.launch {
                 if (!isActive || !isMatchLoopAlive()) return@launch
-                val thinkMs = when (curr.phase) {
-                    GamePhase.BIDDING -> Random.nextLong(580L, 920L)
-                    // TASK 2a: a bot that wins the bidding picks its
-                    // strongest suit after a fixed 700ms beat, so the
-                    // human sees who won the contract before the trump
-                    // card disappears. (The human winner's trump
-                    // selector shows immediately — it is phase-driven
-                    // via isHumanHideTrumpTurn, with no delay.)
-                    GamePhase.HIDE_TRUMP -> 700L
-                    GamePhase.TRICK_PLAY -> Random.nextLong(520L, 860L)
-                    else -> 500L
-                }
+                // Human-like tempo: per-seat personality, log-normal
+                // spread, longer on hard choices, near-instant when
+                // forced. See BotPersonality.
+                val legalApprox = curr.hands[activeSeat]?.size ?: 5
+                val thinkMs = BotPersonality.thinkTimeMs(
+                    phase = curr.phase,
+                    legalCount = legalApprox,
+                    seatIndex = activeSeat.seatIndex,
+                    difficulty = curr.botDifficulty,
+                )
                 delay(paceDelayMs(thinkMs))
                 val snap = _uiState.value
                 if (!isActive || !isMatchLoopAlive() || snap.activeTurnSeat != activeSeat) return@launch
@@ -9749,10 +9752,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun botReaction(seat: SeatId, moment: BotPersonality.Moment) {
+        if (!isBotControlledSeat(seat)) return
+        val now = System.currentTimeMillis()
+        val cooldownOk = now - (lastBotReactionAtMs[seat] ?: 0L) > 14_000L
+        val line = BotPersonality.reactionLine(moment, seat.seatIndex, cooldownOk) ?: return
+        lastBotReactionAtMs[seat] = now
+        showSeatReaction(seat, line)
+    }
+
     private fun maybeTriggerBotReaction(winnerSeat: SeatId) {
-        if (!isBotControlledSeat(winnerSeat) || Random.nextFloat() > 0.24f) return
-        val lines = listOf("Nice! 👏", "🔥", "😎", "😂")
-        showSeatReaction(winnerSeat, lines.random())
+        botReaction(winnerSeat, BotPersonality.Moment.WON_TRICK)
+        // Partner congratulates sometimes; a bot on the losing side
+        // reacts to a big trick now and then — sparing, cooldown-gated.
+        val partner = SeatId.entries.firstOrNull {
+            it != winnerSeat && it.team == winnerSeat.team
+        }
+        if (partner != null) botReaction(partner, BotPersonality.Moment.PARTNER_WON_TRICK)
+        val loser = SeatId.entries.firstOrNull { it.team != winnerSeat.team }
+        if (loser != null) botReaction(loser, BotPersonality.Moment.LOST_BIG_TRICK)
     }
 
     private fun showSeatReaction(seat: SeatId, text: String) {
