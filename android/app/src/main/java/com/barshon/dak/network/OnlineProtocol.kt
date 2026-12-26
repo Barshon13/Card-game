@@ -338,4 +338,240 @@ object OnlineProtocol {
     fun seatRetryOrder(occupiedSeats: Set<SeatId>): List<SeatId> =
         listOf(SeatId.WEST, SeatId.NORTH, SeatId.EAST, SeatId.SOUTH)
             .filter { it !in occupiedSeats }
+
+    // ---- Serial stream / snapshot resync / proxy (items 1-3) ----
+
+    /** Disconnected seat is proxy-played by the host after this grace. */
+    const val PROXY_DISCONNECT_GRACE_MS = 5_000L
+
+    /** Minimum spacing between guest snapshot-resync requests. */
+    const val RESYNC_MIN_INTERVAL_MS = 3_000L
+
+    /** Host answers at most one snapshot request per seat per this window. */
+    const val SNAPSHOT_RESPONSE_MIN_INTERVAL_MS = 2_000L
+
+    /** No host update for this long while waiting on another seat = stale. */
+    const val GUEST_STALE_NO_UPDATE_MS = 12_000L
+
+    /** Hard cap on proxy/bot bids; a human may still bid up to 13. */
+    const val PROXY_MAX_BID = 10
+
+    enum class MoveSeqDecision {
+        /** Exactly the next seq (or a first-seen baseline): apply now. */
+        APPLY,
+
+        /** At/below the applied floor: drop, never re-apply. */
+        DUPLICATE,
+
+        /** Ahead of the next expected seq: buffer + request a snapshot. */
+        GAP,
+
+        /** Round-deal at/below the floor: host restarted its seq; rebase. */
+        RESTART,
+
+        /** Outside the plausible seq range: drop + request a snapshot. */
+        INVALID,
+    }
+
+    /**
+     * Serial gate for the host move stream. Moves apply strictly in seq
+     * order: a duplicate is dropped, a gap is buffered (never applied
+     * out of order, never silently dropped) and healed by a snapshot,
+     * and only a round deal may rebase a restarted host sequence — a
+     * late non-deal move at/below the floor is a duplicate, not a
+     * restart. [lastAppliedSeq] 0 means no baseline yet (fresh join):
+     * the first move applies as the baseline and the join snapshot
+     * heals anything before it.
+     */
+    fun classifyMoveSeq(
+        seq: Long,
+        lastAppliedSeq: Long,
+        isRoundDeal: Boolean,
+    ): MoveSeqDecision = when {
+        seq !in 1..MAX_MOVE_SEQ -> MoveSeqDecision.INVALID
+        isRoundDeal && isMoveSeqRestart(seq, lastAppliedSeq) ->
+            MoveSeqDecision.RESTART
+        lastAppliedSeq <= 0L -> MoveSeqDecision.APPLY
+        seq <= lastAppliedSeq -> MoveSeqDecision.DUPLICATE
+        seq == lastAppliedSeq + 1L -> MoveSeqDecision.APPLY
+        // A round deal supersedes any missed end-of-round moves: it is
+        // a full round reset, so a gap before it must not stall it.
+        isRoundDeal -> MoveSeqDecision.APPLY
+        seq - lastAppliedSeq > 10_000L -> MoveSeqDecision.INVALID
+        else -> MoveSeqDecision.GAP
+    }
+
+    /**
+     * Bounded reorder buffer for gap moves. Payloads are held by seq
+     * until the missing seq arrives or a snapshot rebases the floor
+     * past them ([dropThrough]); [drainContiguous] releases them in
+     * strict seq order. Overflow drops the oldest buffered move — the
+     * snapshot that the gap triggered heals the state regardless.
+     */
+    class MoveGapBuffer(private val capacity: Int = 64) {
+        private val buffered = sortedMapOf<Long, String>()
+
+        val size: Int get() = buffered.size
+
+        fun contains(seq: Long): Boolean = buffered.containsKey(seq)
+
+        /** True when stored; false for a duplicate seq already buffered. */
+        fun offer(seq: Long, payload: String): Boolean {
+            if (seq <= 0L || buffered.containsKey(seq)) return false
+            if (buffered.size >= capacity) {
+                buffered.remove(buffered.firstKey())
+            }
+            buffered[seq] = payload
+            return true
+        }
+
+        /** Removes and returns every buffered move at/below [seq]. */
+        fun dropThrough(seq: Long): Int {
+            val stale = buffered.keys.filter { it <= seq }
+            stale.forEach { buffered.remove(it) }
+            return stale.size
+        }
+
+        /**
+         * Removes and returns the contiguous run starting at
+         * [lastAppliedSeq] + 1, in seq order. Stops at the first hole.
+         */
+        fun drainContiguous(lastAppliedSeq: Long): List<Pair<Long, String>> {
+            val out = mutableListOf<Pair<Long, String>>()
+            var next = lastAppliedSeq + 1L
+            while (true) {
+                val payload = buffered.remove(next) ?: break
+                out.add(next to payload)
+                next += 1L
+            }
+            return out
+        }
+
+        fun clear() = buffered.clear()
+    }
+
+    /**
+     * Safe proxy bid: the bot's amount only when it legally raises and
+     * stays at/below [PROXY_MAX_BID]; otherwise pass (null). The forced
+     * dealer 7 is honoured exactly — it only exists with no standing
+     * bid, and proxying it as a pass would stall bidding forever.
+     */
+    fun safeProxyBid(
+        botBidAmount: Int?,
+        highestBid: Int?,
+        mustAutoSeven: Boolean,
+    ): Int? {
+        if (mustAutoSeven && highestBid == null) return 7
+        val amount = botBidAmount ?: return null
+        if (amount !in 7..PROXY_MAX_BID) return null
+        if (highestBid != null && amount <= highestBid) return null
+        return amount
+    }
+
+    /** True when a disconnected/AFK seat should be proxy-played now. */
+    fun shouldProxySeat(
+        isRemoteHuman: Boolean,
+        isDisconnected: Boolean,
+        disconnectedForMs: Long,
+    ): Boolean =
+        isRemoteHuman && isDisconnected &&
+            disconnectedForMs >= PROXY_DISCONNECT_GRACE_MS
+
+    /**
+     * Expected size of the local seat's own hand in a snapshot, or null
+     * when the phase carries no fixed size (title/summary/match-over).
+     * The bidder's hand is one short while the trump card is hidden and
+     * unreturned; wave 2/3 private hands are the full post-deal hand
+     * even while the deal animation is still running.
+     */
+    fun expectedOwnHandSize(
+        phaseName: String,
+        trickNumber: Int,
+        playedThisTrick: Boolean,
+        isBidder: Boolean,
+        trumpHiddenUnreturned: Boolean,
+    ): Int? = when (phaseName) {
+        "DEALING_WAVE_1", "BIDDING" -> 5
+        "HIDE_TRUMP" -> if (isBidder && trumpHiddenUnreturned) 4 else 5
+        "DEALING_WAVE_2", "DEALING_WAVE_3" -> if (isBidder) 12 else 13
+        "TRICK_PLAY" -> {
+            if (trickNumber !in 1..13) {
+                null
+            } else {
+                13 - (trickNumber - 1) -
+                    (if (playedThisTrick) 1 else 0) -
+                    (if (isBidder && trumpHiddenUnreturned) 1 else 0)
+            }
+        }
+        else -> null
+    }
+
+    /**
+     * Snapshot-rebuild invariants for a guest. Returns human-readable
+     * problems; empty means the rebuilt table is consistent. A hidden
+     * trump must stay masked (no suit, no real card) for guests, the
+     * center holds at most one card per seat, and the own hand size
+     * must match the phase/trick. [ownHandSize] null skips the hand
+     * check (private hand not yet arrived).
+     */
+    fun snapshotProblems(
+        phaseName: String,
+        trickNumber: Int,
+        centerPlayCount: Int,
+        centerSeatCount: Int,
+        ownHandSize: Int?,
+        playedThisTrick: Boolean,
+        isBidder: Boolean,
+        trumpRevealed: Boolean,
+        trumpSuitKnown: Boolean,
+        trumpCardKnown: Boolean,
+        trumpHiddenUnreturned: Boolean,
+        activeTurnSeatKnown: Boolean,
+    ): List<String> {
+        val problems = mutableListOf<String>()
+        if (centerPlayCount !in 0..4 || centerSeatCount != centerPlayCount) {
+            problems.add("center trick inconsistent")
+        }
+        if (phaseName == "TRICK_PLAY" && trickNumber !in 1..13) {
+            problems.add("trick number out of range")
+        }
+        if (!trumpRevealed && (trumpSuitKnown || trumpCardKnown)) {
+            problems.add("hidden trump leaked to guest")
+        }
+        if (phaseName in setOf("BIDDING", "HIDE_TRUMP", "TRICK_PLAY") &&
+            !activeTurnSeatKnown && centerPlayCount < 4
+        ) {
+            problems.add("no active turn seat")
+        }
+        val expected = expectedOwnHandSize(
+            phaseName = phaseName,
+            trickNumber = trickNumber,
+            playedThisTrick = playedThisTrick,
+            isBidder = isBidder,
+            trumpHiddenUnreturned = trumpHiddenUnreturned,
+        )
+        if (expected != null && ownHandSize != null && ownHandSize != expected) {
+            problems.add("own hand size $ownHandSize != expected $expected")
+        }
+        return problems
+    }
+
+    /**
+     * Guest stale watchdog: waiting on another seat (or a summary /
+     * deal transition) with no host update for [GUEST_STALE_NO_UPDATE_MS],
+     * or a turn/summary deadline already passed, means request a
+     * snapshot resync instead of freezing. Never fires on the local
+     * seat's own turn — no host update is expected while thinking.
+     */
+    fun isGuestSnapshotStale(
+        waitingForHost: Boolean,
+        lastHostActivityElapsedMs: Long,
+        nowElapsedMs: Long,
+        deadlinePassed: Boolean,
+    ): Boolean {
+        if (!waitingForHost) return false
+        if (deadlinePassed) return true
+        return lastHostActivityElapsedMs > 0L &&
+            nowElapsedMs - lastHostActivityElapsedMs > GUEST_STALE_NO_UPDATE_MS
+    }
 }

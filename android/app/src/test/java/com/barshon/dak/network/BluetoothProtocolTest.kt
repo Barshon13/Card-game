@@ -33,6 +33,30 @@ class BluetoothProtocolTest {
     }
 
     @Test
+    fun resyncRequestIsGuestOnlyAndSnapshotIsHostOnly() {
+        // Guest asks for a snapshot; only the host may send one
+        // (PUBLIC_STATE checkpoint + PRIVATE_HAND own hand).
+        assertTrue(
+            BluetoothProtocol.isPacketAllowedForRole(true, "RESYNC_REQUEST"),
+        )
+        assertFalse(
+            BluetoothProtocol.isPacketAllowedForRole(false, "RESYNC_REQUEST"),
+        )
+        assertFalse(
+            BluetoothProtocol.isPacketAllowedForRole(true, "PUBLIC_STATE"),
+        )
+        assertTrue(
+            BluetoothProtocol.isPacketAllowedForRole(false, "PUBLIC_STATE"),
+        )
+        assertFalse(
+            BluetoothProtocol.isPacketAllowedForRole(true, "PRIVATE_HAND"),
+        )
+        assertTrue(
+            BluetoothProtocol.isPacketAllowedForRole(false, "PRIVATE_HAND"),
+        )
+    }
+
+    @Test
     fun reclaimTokenIsUnguessableAndHashVerified() {
         val token = BluetoothProtocol.generateReclaimToken()
         assertEquals(32, token.length)

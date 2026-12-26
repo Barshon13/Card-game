@@ -86,6 +86,7 @@ import com.barshon.dak.ui.components.AdMobBannerBar
 import com.barshon.dak.ui.components.AvatarPortrait
 import com.barshon.dak.ui.components.MiniTableThemeSwatch
 import com.barshon.dak.ui.components.SponsorAdBanner
+import com.barshon.dak.ui.components.rememberHomeBannerSlotHeightDp
 import com.barshon.dak.ui.components.drawSuitPath
 import com.barshon.dak.ui.theme.DakColors
 import com.barshon.dak.ui.theme.DakTabularStyle
@@ -160,7 +161,19 @@ fun HomeScreen(
         remoteAd.showBannerOnHome
     val showSponsorFallback = !modalOverlayOpen && !showAdMobBanner &&
         remoteAd.isDisplayable && remoteAd.showOnHome
-    val showHomeAd = showAdMobBanner || showSponsorFallback
+    // Reserve the banner slot whenever a banner MAY show (item 4):
+    // before the remote config resolves (real ads are ON, so assume a
+    // banner is coming), while consent/init/load is pending or after a
+    // load failure, and while a modal covers Home (the banner itself is
+    // not composed then). Only a resolved config that disables every
+    // Home placement releases the space, so content does not jump when
+    // the banner appears/fails or a modal opens/closes. Exactly one of
+    // AdMob / sponsor is ever composed (no double banner).
+    val reserveHomeAdSlot = !remoteConfigLoaded ||
+        (remoteAd.isBannerEnabled && remoteAd.showBannerOnHome) ||
+        (remoteAd.isDisplayable && remoteAd.showOnHome)
+    val showHomeAd = reserveHomeAdSlot
+    val homeAdSlotHeight = rememberHomeBannerSlotHeightDp()
 
     // Staggered spring entrance animations for greeting banner and mode cards
     val bannerAnim = remember { Animatable(0f) }
@@ -451,14 +464,14 @@ fun HomeScreen(
                     .align(Alignment.Center)
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(top = 58.dp, bottom = if (showHomeAd) 64.dp else 12.dp),
+                    .padding(top = 58.dp, bottom = if (showHomeAd) homeAdSlotHeight else 12.dp),
             ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = (homeMaxHeight - 70.dp - (if (showHomeAd) 64.dp else 12.dp)).coerceAtLeast(0.dp)),
+                    .heightIn(min = (homeMaxHeight - 70.dp - (if (showHomeAd) homeAdSlotHeight else 12.dp)).coerceAtLeast(0.dp)),
             ) {
                 if (playerName.isNotBlank()) {
                     Row(

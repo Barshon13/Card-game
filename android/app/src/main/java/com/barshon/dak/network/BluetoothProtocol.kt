@@ -22,6 +22,9 @@ object BluetoothProtocol {
     val GUEST_ONLY_TYPES = setOf(
         "JOIN_HELLO", "JOIN", "BID", "PASS", "HIDE_TRUMP", "PLAY_CARD",
         "SHOW_TRUMP", "REMATCH_VOTE", "MOVE_SEAT", "SWAP_RESPONSE",
+        // Gap/stale snapshot resync request (guest -> host only; the
+        // snapshot itself is the host-only PUBLIC_STATE + PRIVATE_HAND).
+        "RESYNC_REQUEST",
     )
 
     /** Either side may send these (host forwards guest quick-chat/swap). */

@@ -102,6 +102,39 @@ class DakBotSignallingTest {
     }
 
     @Test
+    fun easyBotIgnoresPartnerStrongSignal() {
+        // Same position as botReturnsSuitPartnerSignalledStrong: HARD
+        // returns partner's clubs, EASY (memory stripped to played
+        // ranks, no signals) just leads its longest suit, diamonds.
+        val hand = listOf(
+            card(Suit.CLUBS, 8), card(Suit.CLUBS, 4),
+            card(Suit.DIAMONDS, 9), card(Suit.DIAMONDS, 6), card(Suit.DIAMONDS, 3),
+            card(Suit.HEARTS, 5),
+        )
+        val memory = memoryWithPartnerLead(card(Suit.CLUBS, 13))
+        assertEquals(Suit.CLUBS, leadCard(hand, memory).suit)
+        val easyDecision = DakBotAi.computeTrickDecision(
+            seat = SeatId.SOUTH,
+            hand = hand,
+            currentTrickPlays = emptyList(),
+            leadSuit = null,
+            trump = revealedTrump(Suit.SPADES),
+            callingTeam = TeamId.X,
+            trickNumber = 6,
+            memory = memory,
+            bidAmount = 8,
+            bidderSeat = SeatId.SOUTH,
+            roundTricksWon = mapOf(TeamId.X to 2, TeamId.Y to 2),
+            difficulty = BotDifficulty.EASY,
+        )
+        assertTrue(easyDecision is DakRulesAndAi.AiTrickDecision.PlayCard)
+        assertEquals(
+            Suit.DIAMONDS,
+            (easyDecision as DakRulesAndAi.AiTrickDecision.PlayCard).card.suit,
+        )
+    }
+
+    @Test
     fun botAvoidsReturningSuitPartnerSignalledWeak() {
         val hand = listOf(
             card(Suit.CLUBS, 9), card(Suit.CLUBS, 6), card(Suit.CLUBS, 4),

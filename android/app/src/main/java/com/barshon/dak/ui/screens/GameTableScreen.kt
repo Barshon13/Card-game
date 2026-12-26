@@ -12,6 +12,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Security
@@ -68,6 +70,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -156,6 +159,10 @@ fun GameTableScreen(
     onSendQuickChat: (String) -> Unit,
     rewardedUndoEnabled: Boolean = false,
     onRewardedOfflineUndo: () -> Unit = {},
+    /** Item 9: false = deal/throw/sweep/hand animations are instant. */
+    animationsEnabled: Boolean = true,
+    /** Item 8: rewarded ads may be offered for a hint (same gate as undo). */
+    rewardedHintEnabled: Boolean = false,
 ) {
     val context = LocalContext.current
     val strings = LocalDakStrings.current
@@ -185,6 +192,55 @@ fun GameTableScreen(
         state.isHumanTrickTurn &&
             DakRulesAndAi.canTriggerShowTrump(localHand, state.leadSuit, state.trump)
     }
+
+    // Item 8 (free): suggested bid during the human's bidding turn via
+    // DakRulesAndAi.suggestedBid (HARD quality, human's own 5 cards
+    // only, no hidden information). Null amount = suggested pass.
+    // Recomputed only when the auction inputs change.
+    val showSuggestedBid = state.isHumanBiddingTurn && localHand.isNotEmpty()
+    val suggestedBidAmount = remember(
+        state.isHumanBiddingTurn,
+        localHand,
+        state.highestBid,
+        state.highestBidder,
+        state.isHumanAutoSevenMandatory,
+        state.currentBidderIndex,
+        state.cumulativePoints,
+        state.matchTargetScore,
+        bottomSeat,
+    ) {
+        if (!state.isHumanBiddingTurn || localHand.isEmpty()) {
+            null
+        } else {
+            runCatching {
+                DakRulesAndAi.suggestedBid(
+                    hand = localHand,
+                    highestBid = state.highestBid,
+                    mustAutoSeven = state.isHumanAutoSevenMandatory,
+                    mySeat = bottomSeat,
+                    highestBidderSeat = state.highestBidder,
+                    bidTurnIndex = state.currentBidderIndex,
+                    myTeamScore = state.cumulativePoints[bottomSeat.team] ?: 0,
+                    opponentTeamScore = state.cumulativePoints[bottomSeat.team.opposite()] ?: 0,
+                    targetScore = state.matchTargetScore,
+                )
+            }.getOrNull()
+        }
+    }
+
+    // Item 8 (rewarded): one hint per human trick turn, offline only
+    // (never an aid against human opponents). The hint is keyed to the
+    // exact turn so it disappears as soon as the turn moves on, and a
+    // second tap in the same turn cannot spend another ad.
+    val hintTurnKey = "${state.roundNumber}-${state.trickNumber}-" +
+        "${state.currentTrickPlays.size}-${localHand.size}"
+    var grantedHint by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var grantedHintCardId by remember { mutableStateOf<String?>(null) }
+    val activeHintText = grantedHint?.takeIf { it.first == hintTurnKey }?.second
+    val activeHintCardId = if (activeHintText != null) grantedHintCardId else null
+    // Latest state for the rewarded callback (fires after the ad).
+    val latestState by rememberUpdatedState(state)
+    val latestHintTurnKey by rememberUpdatedState(hintTurnKey)
 
     val isPrivateMode = state.matchMode == MatchMode.PRIVATE
     fun presenceFor(seat: SeatId): Boolean? {
@@ -524,6 +580,152 @@ fun GameTableScreen(
                 }
             }
 
+            // 5c. Hint (Rewarded Video Ad), offline human trick turn
+            // only. Locked chip when ads are off/consent denied (honest,
+            // like undo); hidden once this turn's hint is granted so a
+            // second ad cannot be spent on the same turn. Cooldown
+            // (900s) + daily cap (8) are enforced inside AdManager; an
+            // unavailable ad shows the specific reason and grants nothing.
+            if (
+                state.matchMode == MatchMode.OFFLINE &&
+                state.phase == GamePhase.TRICK_PLAY &&
+                state.isHumanTrickTurn &&
+                activeHintText == null
+            ) {
+                val hintInteraction = remember { MutableInteractionSource() }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .height(44.dp)
+                        .dakPressScale(hintInteraction, enabled = rewardedHintEnabled)
+                        .shadow(4.dp, RoundedCornerShape(15.dp))
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(
+                            if (rewardedHintEnabled) {
+                                Brush.horizontalGradient(
+                                    listOf(Color(0xFF92400E), Color(0xFFB45309))
+                                )
+                            } else {
+                                Brush.horizontalGradient(
+                                    listOf(Color(0xFF1A2E24), Color(0xFF1A2E24))
+                                )
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            if (rewardedHintEnabled) {
+                                DakColors.GoldBright
+                            } else {
+                                Color.White.copy(alpha = 0.25f)
+                            },
+                            RoundedCornerShape(15.dp),
+                        )
+                        .clickable(
+                            interactionSource = hintInteraction,
+                            indication = null,
+                        ) {
+                            if (!rewardedHintEnabled) {
+                                Toast.makeText(
+                                    context,
+                                    strings.adUnavailable,
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                val hostActivity = context as? Activity
+                                AdManager.showRewardedAd(
+                                    activity = hostActivity,
+                                    onRewardEarned = {
+                                        // Compute from the latest state:
+                                        // the turn may have moved while
+                                        // the ad played; only grant for
+                                        // the turn the ad was tapped on.
+                                        val s = latestState
+                                        val hand = s.hands[s.localSeat].orEmpty()
+                                        if (s.isHumanTrickTurn && hand.isNotEmpty()) {
+                                            // hintCard: null = Show Trump
+                                            // recommended first (or no card).
+                                            val hintedCard = runCatching {
+                                                DakRulesAndAi.hintCard(
+                                                    seat = s.localSeat,
+                                                    hand = hand,
+                                                    currentTrickPlays = s.currentTrickPlays,
+                                                    leadSuit = s.leadSuit,
+                                                    trump = s.trump,
+                                                    callingTeam = s.highestBidder?.team,
+                                                    trickNumber = s.trickNumber,
+                                                    bidAmount = s.highestBid,
+                                                    bidderSeat = s.highestBidder,
+                                                    roundTricksWon = s.roundTricksWon,
+                                                )
+                                            }.getOrNull()
+                                            if (hintedCard != null) {
+                                                grantedHintCardId = hintedCard.id
+                                                grantedHint = latestHintTurnKey to
+                                                    strings.hintCardLabel(hintedCard.shortName)
+                                            } else if (
+                                                DakRulesAndAi.canTriggerShowTrump(
+                                                    hand,
+                                                    s.leadSuit,
+                                                    s.trump,
+                                                )
+                                            ) {
+                                                grantedHintCardId = null
+                                                grantedHint = latestHintTurnKey to
+                                                    strings.hintShowTrumpLabel
+                                            }
+                                        }
+                                    },
+                                    onUnavailable = { reason ->
+                                        Toast.makeText(
+                                            context,
+                                            reason.userMessage(strings),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    },
+                                    onDismissedWithoutReward = {
+                                        Toast.makeText(
+                                            context,
+                                            strings.adClosedNoUnlock,
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    },
+                                )
+                            }
+                        }
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lightbulb,
+                        contentDescription = if (rewardedHintEnabled) {
+                            strings.hintLabel
+                        } else {
+                            strings.hintLockedLabel
+                        },
+                        tint = if (rewardedHintEnabled) {
+                            DakColors.GoldBright
+                        } else {
+                            Color(0xFF9FB8AA)
+                        },
+                        modifier = Modifier.size(14.dp),
+                    )
+                    // Icon-only on compact widths so the HUD row (undo +
+                    // hint + pause + settings) cannot overflow/clip.
+                    if (!isCompactWidth) {
+                        Text(
+                            text = if (rewardedHintEnabled) {
+                                strings.hintLabel
+                            } else {
+                                strings.hintLockedLabel
+                            },
+                            color = if (rewardedHintEnabled) Color.White else Color(0xFF9FB8AA),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    }
+                }
+            }
+
             // 6. Pause Icon (if offline)
             if (state.matchMode == MatchMode.OFFLINE && state.phase != GamePhase.TITLE) {
                 HudCircleButton(
@@ -732,6 +934,7 @@ fun GameTableScreen(
                         trump = state.trump,
                         trickResolution = state.trickResolution,
                         teamNames = state.teamNames,
+                        animationsEnabled = animationsEnabled,
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -763,6 +966,8 @@ fun GameTableScreen(
                             highestBid = state.highestBid,
                             highestBidderName = bidderDisplayName,
                             isAutoSevenMandatory = state.isHumanAutoSevenMandatory,
+                            suggestedBidAmount = suggestedBidAmount,
+                            suggestedPass = showSuggestedBid && suggestedBidAmount == null,
                             onBid = onBid,
                             onPass = onPass,
                         )
@@ -828,6 +1033,38 @@ fun GameTableScreen(
                 )
                 Text(
                     text = strings.selectTrumpLabel,
+                    color = panelColors.ink,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // Granted hint pill (item 8): shown only for the exact turn it
+        // was earned on; the hinted card is also lifted/glowing in hand.
+        if (activeHintText != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = selectTrumpBottomPad)
+                    .zIndex(37f)
+                    .clip(RoundedCornerShape(50))
+                    .background(panelColors.fill)
+                    .border(1.dp, DakColors.GoldBright, RoundedCornerShape(50))
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lightbulb,
+                    contentDescription = activeHintText,
+                    tint = DakColors.GoldBright,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = activeHintText,
                     color = panelColors.ink,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -983,6 +1220,8 @@ fun GameTableScreen(
             isTrickPlayPhase = state.phase == GamePhase.TRICK_PLAY,
             isHumanTrickTurn = state.isHumanTrickTurn,
             isHumanHideTrumpTurn = state.isHumanHideTrumpTurn,
+            hintCardId = activeHintCardId,
+            animationsEnabled = animationsEnabled,
             onCardTap = onCardTap,
             onCardSwipePlay = onCardSwipePlay,
             modifier = Modifier
@@ -1506,6 +1745,7 @@ private fun CenterTrickStage(
     trump: TrumpState,
     trickResolution: TrickResolution?,
     teamNames: Map<TeamId, String>,
+    animationsEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -1618,6 +1858,7 @@ private fun CenterTrickStage(
                     key(flight.id) {
                         DealFlightCard(
                             flight = flight,
+                            animationsEnabled = animationsEnabled,
                             visualSeat = relativeVisualSeat(flight.toSeat),
                             throwDx = throwDx,
                             throwDyTop = throwDyTop,
@@ -1684,29 +1925,43 @@ private fun CenterTrickStage(
                 // Smooth winning scale pop
                 val winScale by animateFloatAsState(
                     targetValue = if (isWinning) 1.07f else 1f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMedium,
-                    ),
+                    animationSpec = if (animationsEnabled) {
+                        spring(
+                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                            stiffness = Spring.StiffnessMedium,
+                        )
+                    } else {
+                        snap()
+                    },
                     label = "win_scale",
                 )
 
-                LaunchedEffect(play.card.id) {
-                    throwProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(
-                            dampingRatio = 0.76f,
-                            stiffness = Spring.StiffnessMediumLow,
-                        ),
-                    )
+                // Item 9: animations off = card lands instantly (the
+                // ViewModel still paces bot turns/trick resolution).
+                LaunchedEffect(play.card.id, animationsEnabled) {
+                    if (animationsEnabled) {
+                        throwProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = 0.76f,
+                                stiffness = Spring.StiffnessMediumLow,
+                            ),
+                        )
+                    } else {
+                        throwProgress.snapTo(1f)
+                    }
                 }
 
-                LaunchedEffect(isSweeping) {
+                LaunchedEffect(isSweeping, animationsEnabled) {
                     if (isSweeping && sweepDest != null) {
-                        sweepProgress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
-                        )
+                        if (animationsEnabled) {
+                            sweepProgress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+                            )
+                        } else {
+                            sweepProgress.snapTo(1f)
+                        }
                     }
                 }
 
@@ -1752,7 +2007,7 @@ private fun CenterTrickStage(
                                 rotationX = (1f - tp.coerceIn(0f, 1f)) * 24f
                                 cameraDistance = 14f * density.density
                                 val baseScale = 0.78f + 0.22f * tp
-                                val pulse = if (isWinning) winnerGlowPulse else 1f
+                                val pulse = if (isWinning && animationsEnabled) winnerGlowPulse else 1f
                                 scaleX = baseScale * winScale * pulse
                                 scaleY = baseScale * winScale * pulse
                                 alpha = (tp * 3.2f).coerceIn(0f, 1f)
@@ -1799,7 +2054,7 @@ private fun CenterTrickStage(
                         exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.3f),
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .offset(y = crownBobDp.dp)
+                            .offset(y = (if (animationsEnabled) crownBobDp else -12f).dp)
                             .zIndex(20f),
                     ) {
                         Box(
@@ -1838,20 +2093,36 @@ private fun CenterTrickStage(
             }
             val revX by animateFloatAsState(
                 targetValue = if (glideBack) dest.first else 0f,
-                animationSpec = tween(360, easing = FastOutSlowInEasing),
+                animationSpec = if (animationsEnabled) {
+                    tween(360, easing = FastOutSlowInEasing)
+                } else {
+                    snap()
+                },
                 label = "revX",
             )
             val revY by animateFloatAsState(
                 targetValue = if (glideBack) dest.second else 0f,
-                animationSpec = tween(360, easing = FastOutSlowInEasing),
+                animationSpec = if (animationsEnabled) {
+                    tween(360, easing = FastOutSlowInEasing)
+                } else {
+                    snap()
+                },
                 label = "revY",
             )
             val revScale by animateFloatAsState(
                 targetValue = if (glideBack) 0.56f else 1.24f,
-                animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                animationSpec = if (animationsEnabled) {
+                    spring(dampingRatio = Spring.DampingRatioMediumBouncy)
+                } else {
+                    snap()
+                },
                 label = "revS",
             )
-            val revAlpha by animateFloatAsState(if (glideBack) 0f else 1f, tween(340), label = "revA")
+            val revAlpha by animateFloatAsState(
+                if (glideBack) 0f else 1f,
+                if (animationsEnabled) tween(340) else snap(),
+                label = "revA",
+            )
             var flipped by remember(trump.hiddenCard.id) { mutableStateOf(false) }
             LaunchedEffect(trump.hiddenCard.id) { flipped = true }
 
@@ -1914,6 +2185,7 @@ private fun CenterTrickStage(
 @Composable
 private fun DealFlightCard(
     flight: DealFlight,
+    animationsEnabled: Boolean = true,
     visualSeat: SeatId = flight.toSeat,
     throwDx: Float = 235f,
     throwDyTop: Float = 125f,
@@ -1927,8 +2199,14 @@ private fun DealFlightCard(
         SeatId.EAST -> Pair(throwDx, 0f)
     }
     val progress = remember { Animatable(0f) }
-    LaunchedEffect(flight.id) {
-        progress.animateTo(1f, tween(240, easing = FastOutSlowInEasing))
+    LaunchedEffect(flight.id, animationsEnabled) {
+        if (animationsEnabled) {
+            progress.animateTo(1f, tween(240, easing = FastOutSlowInEasing))
+        } else {
+            // Instant deal: flight card is done (invisible) at once;
+            // the ViewModel's dealing-wave pacing is unchanged.
+            progress.snapTo(1f)
+        }
     }
 
     PlayingCardCanvas(
@@ -1958,6 +2236,8 @@ private fun BiddingPanel(
     highestBid: Int?,
     highestBidderName: String?,
     isAutoSevenMandatory: Boolean,
+    suggestedBidAmount: Int? = null,
+    suggestedPass: Boolean = false,
     onBid: (Int) -> Unit,
     onPass: () -> Unit,
 ) {
@@ -2020,6 +2300,23 @@ private fun BiddingPanel(
             }
         }
 
+        // Free suggested bid (item 8) from the player's own 5 cards.
+        if (suggestedBidAmount != null || suggestedPass) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = if (suggestedBidAmount != null) {
+                    strings.suggestedBidLabel(suggestedBidAmount)
+                } else {
+                    strings.suggestedPassLabel
+                },
+                color = panelColors.accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
         Spacer(modifier = Modifier.height(10.dp))
 
         // Single clean horizontal row of sleek luxury casino chips: 7..13
@@ -2030,7 +2327,10 @@ private fun BiddingPanel(
         ) {
             (7..13).forEach { value ->
                 val enabled = value >= minAllowed
-                val isRecommended = enabled && value == minAllowed
+                // Highlight the suggested bid when there is one,
+                // otherwise the minimum allowed bid as before.
+                val isRecommended = enabled &&
+                    value == (suggestedBidAmount ?: minAllowed)
                 val chipInteraction = remember(value) { MutableInteractionSource() }
                 val onChipClick = remember(value, onBid) { { onBid(value) } }
                 Box(
@@ -2213,6 +2513,8 @@ private fun BottomPlayerHand(
     isTrickPlayPhase: Boolean,
     isHumanTrickTurn: Boolean,
     isHumanHideTrumpTurn: Boolean,
+    hintCardId: String? = null,
+    animationsEnabled: Boolean = true,
     onCardTap: (Card) -> Unit,
     onCardSwipePlay: (Card) -> Unit,
     modifier: Modifier = Modifier,
@@ -2283,6 +2585,8 @@ private fun BottomPlayerHand(
                         isIllegalDimmed = isIllegalDimmed,
                         isHumanTrickTurn = isHumanTrickTurn,
                         isHumanHideTrumpTurn = isHumanHideTrumpTurn,
+                        isHinted = isHumanTrickTurn && card.id == hintCardId,
+                        animationsEnabled = animationsEnabled,
                         onCardTap = onCardTap,
                         onCardSwipePlay = onCardSwipePlay,
                         modifier = Modifier.align(Alignment.BottomStart),
@@ -2308,6 +2612,8 @@ private fun FannedHandCardItem(
     isIllegalDimmed: Boolean,
     isHumanTrickTurn: Boolean,
     isHumanHideTrumpTurn: Boolean,
+    isHinted: Boolean = false,
+    animationsEnabled: Boolean = true,
     onCardTap: (Card) -> Unit,
     onCardSwipePlay: (Card) -> Unit,
     modifier: Modifier = Modifier,
@@ -2319,15 +2625,20 @@ private fun FannedHandCardItem(
     val archY = abs(offsetFromMid) * (if (count <= 5) 1.3f else 0.65f)
 
     // Deal-in entrance spring animation when card first enters the hand
+    // (instant when animations are off, item 9).
     val entryProgress = remember(card.id) { Animatable(0f) }
-    LaunchedEffect(card.id) {
-        entryProgress.animateTo(
-            targetValue = 1f,
-            animationSpec = spring(
-                dampingRatio = 0.74f,
-                stiffness = Spring.StiffnessMediumLow,
-            ),
-        )
+    LaunchedEffect(card.id, animationsEnabled) {
+        if (animationsEnabled) {
+            entryProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.74f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+        } else {
+            entryProgress.snapTo(1f)
+        }
     }
 
     var dragY by remember(card.id) { mutableFloatStateOf(0f) }
@@ -2335,10 +2646,14 @@ private fun FannedHandCardItem(
     // Smooth horizontal glide whenever cards are added, sorted, or played
     val animatedXDp by animateDpAsState(
         targetValue = stepDp * idx,
-        animationSpec = spring(
-            dampingRatio = 0.80f,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
+        animationSpec = if (animationsEnabled) {
+            spring(
+                dampingRatio = 0.80f,
+                stiffness = Spring.StiffnessMediumLow,
+            )
+        } else {
+            snap()
+        },
         label = "card_x",
     )
 
@@ -2347,19 +2662,27 @@ private fun FannedHandCardItem(
     // playable or not — shares the exact same fan baseline (archY), so an
     // unplayable card is never shifted down and a playable one never lifted.
     val liftDp by animateDpAsState(
-        targetValue = if (isSelected) (-12).dp else archY.dp,
-        animationSpec = spring(
-            dampingRatio = 0.7f,
-            stiffness = 450f,
-        ),
+        targetValue = if (isSelected || isHinted) (-12).dp else archY.dp,
+        animationSpec = if (animationsEnabled) {
+            spring(
+                dampingRatio = 0.7f,
+                stiffness = 450f,
+            )
+        } else {
+            snap()
+        },
         label = "card_lift",
     )
     val cardScale by animateFloatAsState(
-        targetValue = if (isSelected) 1.07f else 1f,
-        animationSpec = spring(
-            dampingRatio = 0.7f,
-            stiffness = 450f,
-        ),
+        targetValue = if (isSelected || isHinted) 1.07f else 1f,
+        animationSpec = if (animationsEnabled) {
+            spring(
+                dampingRatio = 0.7f,
+                stiffness = 450f,
+            )
+        } else {
+            snap()
+        },
         label = "card_scale",
     )
     val rememberedTap = remember(card.id, isPlayable, onCardTap) {
@@ -2368,7 +2691,7 @@ private fun FannedHandCardItem(
 
     Box(
         modifier = modifier
-            .zIndex(if (isSelected || dragY < -6f) 45f else idx.toFloat())
+            .zIndex(if (isSelected || isHinted || dragY < -6f) 45f else idx.toFloat())
             .graphicsLayer {
                 val ep = entryProgress.value
                 val dealDropY = with(density) { ((-95).dp * (1f - ep)).toPx() }
@@ -2402,10 +2725,10 @@ private fun FannedHandCardItem(
     ) {
         PlayingCardCanvas(
             card = card,
-            highlightGold = isSelected || isHumanHideTrumpTurn,
+            highlightGold = isSelected || isHinted || isHumanHideTrumpTurn,
             dimmed = isIllegalDimmed,
             playable = isPlayable,
-            selected = isSelected,
+            selected = isSelected || isHinted,
             announcePlayable = true,
             width = cardWidth,
             height = cardHeight,

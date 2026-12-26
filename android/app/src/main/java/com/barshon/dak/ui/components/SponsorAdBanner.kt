@@ -76,6 +76,27 @@ import com.google.android.gms.ads.LoadAdError
  */
 private const val MAX_BANNER_LOAD_RETRIES = 4
 
+/**
+ * Height Home must reserve at the bottom for the banner slot (item 4):
+ * the adaptive banner height (coerced exactly as [AdMobBannerBar]
+ * renders it) plus its bottom padding, with a 64dp floor that also
+ * covers the sponsor fallback (42–56dp + padding). Home reserves this
+ * whenever a banner *may* show — before the remote config resolves,
+ * while consent/init is pending, while the ad loads or after it fails,
+ * and while a modal covers Home (banner not composed then) — so Home
+ * content never shifts or gets covered when the banner appears,
+ * fails, or is removed under a modal.
+ */
+@Composable
+fun rememberHomeBannerSlotHeightDp(maxWidthDp: Int = 360): androidx.compose.ui.unit.Dp {
+    val context = LocalContext.current
+    return remember(context, maxWidthDp) {
+        val adaptiveHeight = AdManager.getAdaptiveBannerAdSize(context, maxWidthDp)
+            .height.coerceIn(50, 90)
+        maxOf(64, adaptiveHeight + 8).dp
+    }
+}
+
 @Composable
 fun AdMobBannerBar(
     adUnitId: String,

@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.barshon.dak.BuildConfig
 import com.barshon.dak.audio.SoundHapticsManager
 import com.barshon.dak.data.AvatarStorage
+import com.barshon.dak.data.BotDifficultyPref
 import com.barshon.dak.data.DakPreferencesRepository
 import com.barshon.dak.network.BluetoothProtocol
 import com.barshon.dak.network.DakSyncCodec
@@ -68,6 +69,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     val remoteSponsorAdBitmap: StateFlow<Bitmap?> = _remoteSponsorAdBitmap.asStateFlow()
 
     private val roundCardMemory = RoundCardMemory()
+
+    // Item 9: when animations are off, pacing delays collapse too
+    // (visual snap alone would still feel slow). Updated from prefs.
+    @Volatile
+    private var animationsEnabledPref: Boolean = true
+
+    private fun paceDelayMs(normalMs: Long): Long =
+        if (animationsEnabledPref) normalMs else minOf(normalMs, 60L)
 
     private var localPlayerId: String = "dak_${Random.nextInt(100000, 999999)}"
 
@@ -161,6 +170,42 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     // instantly overwrote center cards mid-animation (cards left before
     // their throw/sweep finished); they drain in order once it completes.
     private val pendingGuestAnimMoves = ArrayDeque<DakSyncCodec.AuthorityMove>()
+
+    /**
+     * Single serial guest inbound queue (item 1): every host move,
+     * checkpoint, private hand and rejection applies strictly in
+     * arrival order through this one drain, paced by the throw/sweep/
+     * reveal animation, instead of each handler racing on its own
+     * launch. A move-seq gap is buffered in [gapBufferedMoves] and
+     * healed by a snapshot resync, never applied out of order.
+     */
+    private sealed interface GuestInbound {
+        data class Move(
+            val seq: Long,
+            val json: String,
+            val alreadyGated: Boolean = false,
+        ) : GuestInbound
+        data class Checkpoint(val json: String) : GuestInbound
+        data class PrivateHand(val json: String) : GuestInbound
+        data class Rejection(val json: String) : GuestInbound
+    }
+
+    private val guestInboundQueue = ArrayDeque<GuestInbound>()
+    private val guestInboundLock = Any()
+    private var guestInboundDrainJob: Job? = null
+    private val gapBufferedMoves =
+        OnlineProtocol.MoveGapBuffer(capacity = 64)
+    @Volatile private var gapDrainInProgress: Boolean = false
+    @Volatile private var lastResyncRequestElapsedMs: Long = 0L
+    @Volatile private var pendingSnapshotStateSeq: Long = 0L
+    @Volatile private var pendingSnapshotSinceElapsedMs: Long = 0L
+    @Volatile private var lastSnapshotHandVersionApplied: Long = 0L
+    private var guestStaleWatchdogJob: Job? = null
+    // Host proxy seats (item 3): disconnected remote humans the host
+    // auto-plays for until they return. AFK-connected seats are only
+    // proxy-played on their turn timeout, never added here.
+    private val proxySeats = ConcurrentHashMap.newKeySet<SeatId>()
+    private val lastSnapshotSentMsBySeat = ConcurrentHashMap<SeatId, Long>()
     // Bluetooth approval queue: simultaneous guests must not overwrite
     // each other's approval slot (orphaned guests timed out at 30s).
     private data class PendingNearbyApproval(val endpointId: String, val name: String, val digits: String)
@@ -470,10 +515,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 // this table and reclaim its seat (P1-8);
                                 // the match is NOT ended on disconnect.
                                 nearbyBluetoothManager.resumeAdvertisingForRejoin()
+                                // Proxy auto-play after the short
+                                // grace; seat reclaim stays open.
                                 schedulePeerDisconnectGrace(
                                     lostSeat,
                                     curr.playerNames[lostSeat] ?: "A player",
-                                    graceMs = 120_000L,
                                 )
                             }
                             curr.copy(
@@ -489,6 +535,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     }
                 } else {
                     nearbyHostEndpointId = null
+                    // Stale queued events must not apply after the
+                    // reconnect snapshot rebuilds the table.
+                    clearGuestInboundQueue()
                     val inMatch = _uiState.value.phase != GamePhase.TITLE &&
                         _uiState.value.phase != GamePhase.MATCH_OVER
                     _uiState.update { curr ->
@@ -500,7 +549,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                 // offered; disconnect never ends it (P1-8).
                                 nearbyReconnectAvailable = inMatch,
                                 statusMessage = if (inMatch) {
-                                    "Disconnected from host — your seat is held for 2 minutes. Tap Reconnect."
+                                    "Disconnected from host — your seat is auto-playing until you return. Tap Reconnect."
                                 } else {
                                     curr.privateRoom.statusMessage
                                 },
@@ -669,6 +718,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             prefsRepo.prefsFlow
                 .catch { e -> Log.w("DakVM", "prefs flow failed, keeping defaults: ${e.message}") }
                 .collect { prefs ->
+                animationsEnabledPref = prefs.animationsEnabled
                 sfx.soundEnabled = prefs.soundEnabled
                 sfx.vibrationEnabled = prefs.vibrationEnabled
                 sfx.audioTheme = prefs.audioTheme
@@ -750,6 +800,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         musicEnabled = prefs.musicEnabled,
                         musicVolume = prefs.musicVolume,
                         appLanguage = prefs.appLanguage,
+                        botDifficulty = when (prefs.botDifficulty) {
+                            BotDifficultyPref.EASY -> BotDifficulty.EASY
+                            BotDifficultyPref.HARD -> BotDifficulty.HARD
+                        },
                         audioTheme = prefs.audioTheme,
                         hasSavedOfflineMatch = prefs.hasSavedOfflineMatch,
                         matchesPlayed = prefs.matchesPlayed,
@@ -2268,6 +2322,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     fun disconnectPrivateRoom(keepInputs: Boolean = false) {
         hostWatchdogJob?.cancel()
         hostWatchdogJob = null
+        guestStaleWatchdogJob?.cancel()
+        guestStaleWatchdogJob = null
+        clearGuestInboundQueue()
+        proxySeats.clear()
         disconnectGraceJobs.values.forEach { it.cancel() }
         disconnectGraceJobs.clear()
         peerOfflineDebounceJobs.values.forEach { it.cancel() }
@@ -2403,11 +2461,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun schedulePeerDisconnectGrace(seat: SeatId, peerName: String, graceMs: Long = 45_000L) {
+    /**
+     * Disconnected-seat proxy (item 3): after a short grace the host
+     * auto-plays the seat with bot logic (bid/pass, hide trump, play,
+     * show trump) so the match never stalls and is never dismissed
+     * for a disconnect. The seat stays theirs: returning at any
+     * point cancels the proxy and control returns on their next turn
+     * (a proxy move already applied stands).
+     */
+    private fun schedulePeerDisconnectGrace(
+        seat: SeatId,
+        peerName: String,
+        graceMs: Long = OnlineProtocol.PROXY_DISCONNECT_GRACE_MS,
+    ) {
         val stateNow = _uiState.value
         if (!isActiveMultiplayerHost() || stateNow.phase == GamePhase.TITLE || stateNow.phase == GamePhase.MATCH_OVER) return
         if (seat in stateNow.privateRoom.botSeats) return
+        if (seat == stateNow.localSeat) return
         if (disconnectGraceJobs[seat]?.isActive == true) return
+        if (seat in proxySeats) return
         val deadlineMs = System.currentTimeMillis() + graceMs
         _uiState.update { curr ->
             curr.copy(
@@ -2419,41 +2491,96 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         disconnectGraceJobs[seat] = viewModelScope.launch {
             delay(graceMs)
             val curr = _uiState.value
-            val room = curr.privateRoom
             if (!isActiveMultiplayerHost() || curr.phase == GamePhase.TITLE || curr.phase == GamePhase.MATCH_OVER) return@launch
             if (curr.peerOnlineStatus[seat] == true) return@launch
-            val reason = "$peerName left the match (connection timed out)"
-            when (room.channel) {
-                PrivateChannel.ONLINE_ROOM -> {
-                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
-                        onlineRoomManager.dismissRoom(room.roomCode, reason)
-                    }
-                }
-                PrivateChannel.BLUETOOTH_NEARBY -> {
-                    val msg = DakSyncCodec.encodeMatchDismissed(reason)
-                    viewModelScope.launch(bgCodecDispatcher) { nearbyBluetoothManager.broadcastJson(msg) }
-                }
+            if (!OnlineProtocol.shouldProxySeat(
+                    isRemoteHuman = seat in remoteHumanSeats,
+                    isDisconnected = curr.peerOnlineStatus[seat] == false,
+                    disconnectedForMs = graceMs,
+                )
+            ) {
+                return@launch
             }
-            handleMatchDismissed(reason)
+            markProxySeat(seat, peerName)
+            if (curr.activeTurnSeat == seat &&
+                curr.phase in setOf(
+                    GamePhase.BIDDING,
+                    GamePhase.HIDE_TRUMP,
+                    GamePhase.TRICK_PLAY,
+                )
+            ) {
+                // Proxy acts now instead of burning the rest of the
+                // 20s turn; keep the remaining deadline for the UI.
+                val remainingMs = if (curr.turnDeadlineEpochMs > 0L) {
+                    (curr.turnDeadlineEpochMs - System.currentTimeMillis())
+                        .coerceIn(3_000L, 20_000L)
+                } else {
+                    20_000L
+                }
+                activateTurnTimerAndAi(durationMs = remainingMs)
+            }
+        }
+    }
+
+    /** Marks [seat] proxy-played in UI state and checkpoints it. */
+    private fun markProxySeat(seat: SeatId, peerName: String) {
+        if (!proxySeats.add(seat)) return
+        _uiState.update { curr ->
+            curr.copy(
+                peerDisconnectDeadlinesMs =
+                    curr.peerDisconnectDeadlinesMs - seat,
+                seatReactions = curr.seatReactions + (seat to SeatReaction(
+                    id = -1_000L - seat.seatIndex,
+                    text = DakSyncCodec.PROXY_REACTION_TEXT,
+                )),
+                privateRoom = curr.privateRoom.copy(
+                    statusMessage = "$peerName disconnected — " +
+                        "auto-playing their seat until they return.",
+                ),
+            )
+        }
+        broadcastAuthoritativeStateIfNeeded()
+    }
+
+    /** Player returned: proxy stops, control is theirs again. */
+    private fun clearProxySeat(seat: SeatId) {
+        if (!proxySeats.remove(seat)) return
+        _uiState.update { curr ->
+            val reaction = curr.seatReactions[seat]
+            curr.copy(
+                seatReactions = if (
+                    reaction?.text == DakSyncCodec.PROXY_REACTION_TEXT
+                ) {
+                    curr.seatReactions - seat
+                } else {
+                    curr.seatReactions
+                },
+                privateRoom = curr.privateRoom.copy(
+                    statusMessage = "${curr.playerNames[seat] ?: "Player"} " +
+                        "reconnected — back in control.",
+                ),
+            )
         }
     }
 
     private fun cancelPeerDisconnectGrace(seat: SeatId): Boolean {
         // Actually cancel: removing without cancelling left the old
         // deadline running, so a guest who rejoined and disconnected
-        // again was dismissed on the FIRST disconnect's clock, and the
+        // again was proxied on the FIRST disconnect's clock, and the
         // second schedulePeerDisconnectGrace call was skipped because
         // the stale job still looked active.
         val job = disconnectGraceJobs.remove(seat)
         job?.cancel()
         val hadJob = job != null
         val hadDeadline = seat in _uiState.value.peerDisconnectDeadlinesMs
+        val wasProxy = seat in proxySeats
         if (hadDeadline) {
             _uiState.update { curr ->
                 curr.copy(peerDisconnectDeadlinesMs = curr.peerDisconnectDeadlinesMs - seat)
             }
         }
-        return hadJob || hadDeadline
+        clearProxySeat(seat)
+        return hadJob || hadDeadline || wasProxy
     }
 
     private fun handleMatchDismissed(reason: String) {
@@ -2462,6 +2589,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             cancelActiveJobs()
             hostWatchdogJob?.cancel()
             hostWatchdogJob = null
+            guestStaleWatchdogJob?.cancel()
+            guestStaleWatchdogJob = null
+            proxySeats.clear()
             disconnectGraceJobs.values.forEach { it.cancel() }
             disconnectGraceJobs.clear()
             peerOfflineDebounceJobs.values.forEach { it.cancel() }
@@ -2591,6 +2721,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun rejoinSavedOnlineSessionFor(session: SavedOnlineSession) {
+        clearGuestInboundQueue()
         val playerName = _uiState.value.localPlayerName.ifBlank { "Friend" }
         _uiState.update { it.copy(rejoinPromptSession = null) }
 
@@ -2852,16 +2983,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                                         )
                                     }
                                     activateTurnTimerAndAi()
-                                    broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
+                                    broadcastAuthoritativeStateIfNeeded(
+                                        includeStaticMeta = true,
+                                        snapshotAll = true,
+                                    )
                                 }
                             }
                             GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY -> {
                                 activateTurnTimerAndAi()
-                                broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
+                                broadcastAuthoritativeStateIfNeeded(
+                                    includeStaticMeta = true,
+                                    snapshotAll = true,
+                                )
                             }
                             GamePhase.ROUND_SUMMARY -> {
                                 scheduleNextRoundAutoStart()
-                                broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
+                                broadcastAuthoritativeStateIfNeeded(
+                                    includeStaticMeta = true,
+                                    snapshotAll = true,
+                                )
                             }
                             else -> Unit
                         }
@@ -2869,6 +3009,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     // M11: snapshot installed + floors set — release
                     // the buffered listener replay in arrival order.
                     onlineRoomManager.markGameplayStateInstalled()
+                    if (!payload.isHost) {
+                        // Reconnect snapshot rebuild: validate the
+                        // folded table, then ask the host for a fresh
+                        // targeted snapshot covering anything that
+                        // moved during the rejoin fetch.
+                        validateSnapshotRebuild(
+                            workingState,
+                            workingState.hands[mySeat].orEmpty().size,
+                        )
+                        ensureGuestStaleWatchdog()
+                        requestSnapshotResync("online rejoin", force = true)
+                    }
                 }
             }
         }
@@ -3072,10 +3224,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         isWaitingForHostAck = false,
                         pendingActionSeq = 0L,
                         privateRoom = target.privateRoom.copy(
-                            errorMessage = "Host didn't respond — your move was not applied. Check connection and try again.",
+                            errorMessage = "Host didn't respond — resyncing with the host table.",
                         ),
                     )
                 }
+                // The host may have applied the move and only the echo
+                // was lost: a snapshot rebuild settles which table is
+                // real instead of leaving the rollback diverged.
+                requestSnapshotResync("host ack timeout", force = true)
             }
         }
     }
@@ -3132,7 +3288,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        var anyPeerReconnected = false
+        val reconnectedSeats = mutableListOf<SeatId>()
         if (amIHost) {
             remoteHumanSeats.clear()
             players.keys.forEach { seat ->
@@ -3145,7 +3301,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     val online = effectivePresence[seat] ?: true
                     if (online) {
                         if (cancelPeerDisconnectGrace(seat)) {
-                            anyPeerReconnected = true
+                            reconnectedSeats.add(seat)
                         }
                     } else {
                         schedulePeerDisconnectGrace(seat, players[seat] ?: "A player")
@@ -3206,8 +3362,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
         }
-        if (anyPeerReconnected && amIHost && _uiState.value.phase != GamePhase.TITLE) {
-            broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
+        if (reconnectedSeats.isNotEmpty() && amIHost &&
+            _uiState.value.phase != GamePhase.TITLE
+        ) {
+            // Returning player: proxy already cleared above; send the
+            // full snapshot rebuild targeted at their seat.
+            reconnectedSeats.forEach { seat ->
+                sendSnapshotToGuest(seat, force = true)
+            }
         }
     }
 
@@ -3250,6 +3412,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 handleVersionMismatch(msg)
             }
             "LOBBY_SYNC" -> {
+                lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
+                hostOfflineSinceElapsedMs = 0L
+                ensureGuestStaleWatchdog()
                 val payload = DakSyncCodec.decodeLobbySync(json) ?: return
                 if (payload.appVersionCode in 1 until 39) { // compat range, not equality: mixed v39+ pairs must join
                     val msg = if (BuildConfig.VERSION_CODE < payload.appVersionCode) {
@@ -3523,8 +3688,314 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         return remoteSeatAssigned
     }
 
+    // ---- Serial guest inbound queue / snapshot resync / stale watchdog ----
+
+    private fun enqueueGuestInbound(event: GuestInbound, front: Boolean = false) {
+        var overflowed = false
+        synchronized(guestInboundLock) {
+            if (guestInboundQueue.size >= 512) {
+                // Bounded: drop the oldest queued event; the snapshot
+                // resync below heals any state it carried.
+                guestInboundQueue.removeFirstOrNull()
+                overflowed = true
+            }
+            if (front) guestInboundQueue.addFirst(event)
+            else guestInboundQueue.addLast(event)
+            if (guestInboundDrainJob?.isActive != true) {
+                // Launch under the lock so two enqueues can never
+                // start two drains; the drain's first dequeue blocks
+                // on this lock only until enqueue returns.
+                guestInboundDrainJob =
+                    viewModelScope.launch(bgCodecDispatcher) {
+                        drainGuestInboundQueue()
+                    }
+            }
+        }
+        if (overflowed) requestSnapshotResync("inbound queue overflow")
+    }
+
+    private suspend fun drainGuestInboundQueue() {
+        while (true) {
+            val event = synchronized(guestInboundLock) {
+                val next = guestInboundQueue.removeFirstOrNull()
+                if (next == null) guestInboundDrainJob = null
+                next
+            } ?: return
+            paceGuestInbound(event)
+            when (event) {
+                is GuestInbound.Move ->
+                    handleAuthorityMoveJsonNow(
+                        event.seq, event.json, event.alreadyGated,
+                    ).join()
+                is GuestInbound.Checkpoint ->
+                    handleRemotePublicStateNow(event.json).join()
+                is GuestInbound.PrivateHand ->
+                    handleRemotePrivateHandNow(event.json).join()
+                is GuestInbound.Rejection ->
+                    handleActionRejectedJsonNow(event.json)
+            }
+        }
+    }
+
+    private fun clearGuestInboundQueue() {
+        synchronized(guestInboundLock) {
+            guestInboundQueue.clear()
+            guestInboundDrainJob?.cancel()
+            guestInboundDrainJob = null
+        }
+        gapBufferedMoves.clear()
+        pendingGuestAnimMoves.clear()
+        pendingSnapshotStateSeq = 0L
+    }
+
+    /**
+     * Animation pacing inside the serial queue: the next event applies
+     * only after the current throw (450ms), trick sweep (900+380ms)
+     * or trump reveal (620+360ms) finishes, so a checkpoint/private
+     * hand can never overtake a queued play and clear the center
+     * early. A round deal breaks through (it resets the table). The
+     * wait is bounded: an animation whose job died (e.g. a checkpoint
+     * carrying trickResolution with no local sweep job) is completed
+     * locally and healed by a snapshot instead of freezing the queue.
+     */
+    private suspend fun paceGuestInbound(event: GuestInbound) {
+        if (event is GuestInbound.Move) {
+            val moveType = runCatching {
+                JSONObject(event.json).optString("t")
+            }.getOrDefault("")
+            if (moveType == "RDEAL" || moveType == "SR") return
+        }
+        val paceStartElapsedMs = SystemClock.elapsedRealtime()
+        while (true) {
+            val curr = _uiState.value
+            val nowElapsedMs = SystemClock.elapsedRealtime()
+            val animating = curr.trickResolution != null ||
+                curr.trump.isAnimatingReveal
+            val throwPaceMs = paceDelayMs(450L)
+            val throwPacing = curr.currentTrickPlays.isNotEmpty() &&
+                lastGuestPlayAppliedAtMs > 0L &&
+                nowElapsedMs - lastGuestPlayAppliedAtMs < throwPaceMs
+            if (!animating && !throwPacing) return
+            val waitedMs = nowElapsedMs - paceStartElapsedMs
+            val animJobAlive = clientAnimJob?.isActive == true
+            val boundMs = if (animJobAlive) 6_000L else 1_600L
+            if (animating && waitedMs > boundMs) {
+                healStuckGuestAnimation()
+                requestSnapshotResync("stuck guest animation")
+                return
+            }
+            if (!animating && throwPacing) {
+                delay(throwPaceMs - (nowElapsedMs - lastGuestPlayAppliedAtMs))
+                return
+            }
+            delay(50L)
+        }
+    }
+
+    /** Completes a dead sweep/reveal locally; snapshot heals the rest. */
+    private fun healStuckGuestAnimation() {
+        clientAnimJob?.cancel()
+        clientAnimJob = null
+        _uiState.update { curr ->
+            val swept = if (curr.trickResolution != null) {
+                curr.copy(
+                    centerTrickCards = emptyMap(),
+                    currentTrickPlays = emptyList(),
+                    leadSuit = null,
+                    trickResolution = null,
+                    isTrickResolving = false,
+                    trickNumber = if (curr.trickNumber in 1..12) {
+                        curr.trickNumber + 1
+                    } else {
+                        curr.trickNumber
+                    },
+                )
+            } else {
+                curr
+            }
+            if (swept.trump.isAnimatingReveal) {
+                swept.copy(
+                    trump = swept.trump.copy(
+                        isAnimatingReveal = false,
+                        revealStage = RevealStage.RETURNED,
+                        cardInCenterSlot = false,
+                    ),
+                )
+            } else {
+                swept
+            }
+        }
+    }
+
+    /**
+     * Guest -> host snapshot resync request (gap / stale / rejoin).
+     * Rate-limited so a burst of gap moves asks once. Sent urgently
+     * (not on the serial codec dispatcher) so a paced inbound queue
+     * cannot delay the request that heals it.
+     */
+    private fun requestSnapshotResync(reason: String, force: Boolean = false) {
+        val curr = _uiState.value
+        if (!isRemoteClient()) return
+        if (curr.phase == GamePhase.TITLE || curr.phase == GamePhase.MATCH_OVER) {
+            return
+        }
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        if (!force &&
+            nowElapsedMs - lastResyncRequestElapsedMs <
+            OnlineProtocol.RESYNC_MIN_INTERVAL_MS
+        ) {
+            return
+        }
+        lastResyncRequestElapsedMs = nowElapsedMs
+        Log.w("DakVM", "snapshot resync requested: $reason")
+        val packet = DakSyncCodec.ClientPacket.ResyncRequest(
+            seat = curr.localSeat,
+            lastAppliedMoveSeq = lastAppliedMoveSeq,
+            lastAppliedStateSeq = lastAppliedStateSeq,
+        )
+        val room = curr.privateRoom
+        viewModelScope.launch(Dispatchers.Default) {
+            val json = DakSyncCodec.encodeClientPacket(
+                packet = packet,
+                sentServerTs = if (room.channel == PrivateChannel.ONLINE_ROOM) {
+                    onlineRoomManager.currentServerTimeMs()
+                } else {
+                    0L
+                },
+                senderPlayerId = if (room.channel == PrivateChannel.ONLINE_ROOM) {
+                    onlineId()
+                } else {
+                    localPlayerId
+                },
+            )
+            when (room.channel) {
+                PrivateChannel.ONLINE_ROOM -> {
+                    if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
+                        onlineRoomManager.sendPacket(room.roomCode, json)
+                    }
+                }
+                PrivateChannel.BLUETOOTH_NEARBY ->
+                    nearbyBluetoothManager.broadcastJson(json)
+            }
+        }
+        ensureGuestStaleWatchdog()
+    }
+
+    /**
+     * Stale/no-update watchdog (guest, both channels): waiting on
+     * another seat past the turn deadline, or with no host update for
+     * [OnlineProtocol.GUEST_STALE_NO_UPDATE_MS], requests a snapshot
+     * resync instead of freezing. Online host migration keeps its own
+     * watchdog; Bluetooth endpoint stall still drops to the Reconnect
+     * path in NearbyBluetoothManager.
+     */
+    private fun ensureGuestStaleWatchdog() {
+        if (guestStaleWatchdogJob?.isActive == true) return
+        guestStaleWatchdogJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1_000L)
+                val curr = _uiState.value
+                if (!isRemoteClient() ||
+                    curr.phase == GamePhase.TITLE ||
+                    curr.phase == GamePhase.MATCH_OVER
+                ) {
+                    continue
+                }
+                val nowElapsedMs = SystemClock.elapsedRealtime()
+                val nowWallMs = System.currentTimeMillis()
+                val waitingForHost = when (curr.phase) {
+                    GamePhase.BIDDING, GamePhase.HIDE_TRUMP,
+                    GamePhase.TRICK_PLAY ->
+                        curr.activeTurnSeat != null &&
+                            curr.activeTurnSeat != curr.localSeat
+                    GamePhase.DEALING_WAVE_1, GamePhase.DEALING_WAVE_2,
+                    GamePhase.DEALING_WAVE_3, GamePhase.ROUND_SUMMARY -> true
+                    else -> false
+                }
+                val deadlinePassed =
+                    (curr.turnDeadlineEpochMs > 0L &&
+                        nowWallMs > curr.turnDeadlineEpochMs + 3_000L &&
+                        curr.activeTurnSeat != curr.localSeat) ||
+                        (curr.phase == GamePhase.ROUND_SUMMARY &&
+                            curr.roundSummaryDeadlineMs > 0L &&
+                            nowWallMs > curr.roundSummaryDeadlineMs + 3_000L)
+                val snapshotHandStale = pendingSnapshotStateSeq > 0L &&
+                    pendingSnapshotSinceElapsedMs > 0L &&
+                    nowElapsedMs - pendingSnapshotSinceElapsedMs > 5_000L
+                if (snapshotHandStale) {
+                    pendingSnapshotStateSeq = 0L
+                    requestSnapshotResync("snapshot private hand missing")
+                } else if (
+                    OnlineProtocol.isGuestSnapshotStale(
+                        waitingForHost = waitingForHost,
+                        lastHostActivityElapsedMs = lastHostActivityElapsedMs,
+                        nowElapsedMs = nowElapsedMs,
+                        deadlinePassed = deadlinePassed,
+                    )
+                ) {
+                    requestSnapshotResync("stale guest table")
+                }
+            }
+        }
+    }
+
+    /** Snapshot-rebuild invariant check; problems trigger one resync. */
+    private fun validateSnapshotRebuild(state: DakUiState, ownHandSize: Int?) {
+        val localSeat = state.localSeat
+        val problems = OnlineProtocol.snapshotProblems(
+            phaseName = state.phase.name,
+            trickNumber = state.trickNumber,
+            centerPlayCount = state.currentTrickPlays.size,
+            centerSeatCount = state.currentTrickPlays.map { it.seat }.distinct().size,
+            ownHandSize = ownHandSize,
+            playedThisTrick = state.currentTrickPlays.any { it.seat == localSeat },
+            isBidder = state.highestBidder == localSeat,
+            trumpRevealed = state.trump.isRevealed,
+            trumpSuitKnown = state.trump.suit != null,
+            trumpCardKnown = state.trump.hiddenCard
+                ?.takeIf { it.id != "hidden-masked" } != null &&
+                state.trump.hiddenBy != localSeat,
+            trumpHiddenUnreturned = state.trump.hiddenCard != null &&
+                !state.trump.isRevealed,
+            activeTurnSeatKnown = state.activeTurnSeat != null ||
+                state.currentBidderSeat != null,
+        )
+        if (problems.isNotEmpty()) {
+            Log.w("DakVM", "snapshot rebuild problems: $problems")
+            requestSnapshotResync("snapshot invariants: ${problems.first()}")
+        }
+    }
+
+    /**
+     * Releases gap-buffered moves that are now contiguous, in strict
+     * seq order, each animation-paced. Called after a move applies
+     * and after a snapshot rebases the floor.
+     */
+    private suspend fun drainGapBufferedMoves() {
+        if (gapDrainInProgress) return
+        gapDrainInProgress = true
+        try {
+            while (true) {
+                val contiguous =
+                    gapBufferedMoves.drainContiguous(lastAppliedMoveSeq)
+                if (contiguous.isEmpty()) return
+                for ((seq, json) in contiguous) {
+                    val event = GuestInbound.Move(seq, json)
+                    paceGuestInbound(event)
+                    handleAuthorityMoveJsonNow(seq, json).join()
+                }
+            }
+        } finally {
+            gapDrainInProgress = false
+        }
+    }
+
     private fun handleRemotePrivateHand(handJson: String) {
-        viewModelScope.launch(bgCodecDispatcher) {
+        enqueueGuestInbound(GuestInbound.PrivateHand(handJson))
+    }
+
+    private fun handleRemotePrivateHandNow(handJson: String): Job =
+        viewModelScope.launch(Dispatchers.Default) {
             val (seat, rawCards) = DakSyncCodec.decodePrivateHand(handJson) ?: return@launch
             // Card-list cap: a hand is at most 13 distinct cards; a longer
             // or duplicated list is forged/corrupt and must not replace
@@ -3567,6 +4038,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
             val sorted = DakRulesAndAi.sortHand(cards)
+            lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
+            hostOfflineSinceElapsedMs = 0L
             // Apply on Main in arrival order (see checkpoint note):
             // bg-thread application could overtake a queued move.
             withContext(Dispatchers.Main.immediate) {
@@ -3577,11 +4050,27 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     currPure.copy(hands = currPure.hands + (localSeat.seatIndex to sorted))
                 }
             }
+            if (handVersion > 0L) {
+                lastSnapshotHandVersionApplied =
+                    maxOf(lastSnapshotHandVersionApplied, handVersion)
+            }
+            // Snapshot rebuild completes when its private hand lands:
+            // validate own hand / center / trump masking as one table.
+            if (pendingSnapshotStateSeq > 0L &&
+                handVersion >= pendingSnapshotStateSeq
+            ) {
+                pendingSnapshotStateSeq = 0L
+                validateSnapshotRebuild(_uiState.value, sorted.size)
+            }
+            ensureGuestStaleWatchdog()
         }
-    }
 
     private fun handleRemotePublicState(publicJson: String) {
-        viewModelScope.launch(bgCodecDispatcher) {
+        enqueueGuestInbound(GuestInbound.Checkpoint(publicJson))
+    }
+
+    private fun handleRemotePublicStateNow(publicJson: String): Job =
+        viewModelScope.launch(Dispatchers.Default) {
             if (!remoteStateSeatReady()) return@launch
             lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
             hostOfflineSinceElapsedMs = 0L
@@ -3599,6 +4088,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val parsedPhase = runCatching {
                 GamePhase.valueOf(JSONObject(publicJson).getString("phase"))
             }.getOrNull()
+            // Snapshot checkpoint (gap heal / reconnect rebuild) targeted
+            // at this seat: it may rebase the move floor (below), unlike
+            // an ordinary checkpoint which must never advance the gate
+            // past an in-flight PLAY.
+            val isSnapshotForMe = DakSyncCodec.isSnapshotCheckpointFor(
+                publicJson, prevSnapshot.localSeat,
+            )
 
             // If live move streaming is already equal to or ahead of this checkpoint AND it isn't a summary/match-over
             // transition, ignore redundant public-state re-application so local animations never stutter!
@@ -3621,8 +4117,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (isSeqRestartCheckpoint) {
                 lastAppliedStateSeq = 0L
                 lastAppliedPrivateHandVersion = 0L
+                gapBufferedMoves.clear()
             }
             if (incomingSeq > 0L && incomingSeq <= lastAppliedStateSeq) {
+                // Duplicate checkpoint: dropped, but a snapshot duplicate
+                // still rebases the move floor past gap-buffered moves
+                // its state already includes.
+                if (isSnapshotForMe && incomingMoveSeq > lastAppliedMoveSeq) {
+                    lastAppliedMoveSeq = incomingMoveSeq
+                    gapBufferedMoves.dropThrough(incomingMoveSeq)
+                    drainGapBufferedMoves()
+                }
                 return@launch
             }
             if (incomingSeq > 0L) {
@@ -3637,11 +4142,22 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             if (incomingMoveSeq > 0L &&
                 incomingMoveSeq <= lastAppliedMoveSeq &&
                 !isSeqRestartCheckpoint &&
+                !isSnapshotForMe &&
                 !isTrickPlayHealCheckpoint &&
                 parsedPhase !in setOf(GamePhase.ROUND_SUMMARY, GamePhase.MATCH_OVER) &&
                 prevSnapshot.phase != GamePhase.TITLE
             ) {
                 return@launch
+            }
+            if (!isSnapshotForMe && lastAppliedMoveSeq > 0L &&
+                incomingMoveSeq > lastAppliedMoveSeq + 1L &&
+                prevSnapshot.phase != GamePhase.TITLE
+            ) {
+                // Checkpoint is ahead of the move stream we applied:
+                // moves were missed. The checkpoint heals public state
+                // now; a targeted snapshot rebases the floor so the
+                // next move is not gap-buffered.
+                requestSnapshotResync("checkpoint ahead of move stream")
             }
             // A transitional checkpoint (HIDE_TRUMP / dealing waves) can
             // already carry the NEXT move's seq; advancing the move gate
@@ -3790,6 +4306,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     roundCardMemory.recordPlay(play.seat, play.card, merged.leadSuit)
                 }
             }
+            // A merge can jump over a completed trick: those plays only
+            // exist in lastCompletedTrick. Record them too (recordPlay
+            // dedupes by card id) so card counting stays complete.
+            merged.lastCompletedTrick?.plays?.let { completedPlays ->
+                val completedLeadSuit = completedPlays.firstOrNull()?.card?.suit
+                completedPlays.forEach { play ->
+                    roundCardMemory.recordPlay(play.seat, play.card, completedLeadSuit)
+                }
+            }
             if (merged.activeTurnSeat == localSeat &&
                 prevSnapshot.activeTurnSeat != localSeat &&
                 merged.phase in setOf(GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY)
@@ -3856,8 +4381,34 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     prefsRepo.clearActiveOnlineSession()
                 }
             }
+            if (isSnapshotForMe) {
+                // Snapshot rebuild: public state above (center trick,
+                // turn, phase, scores, masked trump, absolute turn
+                // deadline) plus the private hand that follows (or
+                // already landed). Rebase the move floor to the
+                // snapshot and release contiguous buffered moves.
+                if (incomingMoveSeq > lastAppliedMoveSeq) {
+                    lastAppliedMoveSeq = incomingMoveSeq
+                }
+                gapBufferedMoves.dropThrough(lastAppliedMoveSeq)
+                if (lastSnapshotHandVersionApplied >= incomingSeq &&
+                    incomingSeq > 0L
+                ) {
+                    pendingSnapshotStateSeq = 0L
+                    validateSnapshotRebuild(
+                        merged,
+                        merged.hands[localSeat].orEmpty().size,
+                    )
+                } else {
+                    pendingSnapshotStateSeq = incomingSeq
+                    pendingSnapshotSinceElapsedMs =
+                        SystemClock.elapsedRealtime()
+                    validateSnapshotRebuild(merged, ownHandSize = null)
+                }
+                drainGapBufferedMoves()
+            }
+            ensureGuestStaleWatchdog()
         }
-    }
 
     /**
      * Upgrade #5 + Pure Deterministic Engine Sync:
@@ -3865,18 +4416,76 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * feeds them directly into `DakPureEngine.reduce(...)`, and triggers animations/SFX from `DomainEvent`s.
      */
     private fun handleAuthorityMoveJson(keySeq: Long, moveJson: String) {
-        viewModelScope.launch(bgCodecDispatcher) {
+        enqueueGuestInbound(GuestInbound.Move(keySeq, moveJson))
+    }
+
+    private fun handleAuthorityMoveJsonNow(
+        keySeq: Long,
+        moveJson: String,
+        alreadyGated: Boolean = false,
+    ): Job = viewModelScope.launch(Dispatchers.Default) {
             if (isActiveMultiplayerHost()) return@launch
             if (!remoteStateSeatReady()) return@launch
             if (moveJson.length > OnlineProtocol.MAX_PACKET_BYTES) return@launch
+            val moveObj = runCatching { JSONObject(moveJson) }.getOrNull()
+            val moveType = moveObj?.optString("t").orEmpty()
+            val packetSeq = moveObj?.optLong("seq", 0L) ?: 0L
+            val effectiveSeq = if (packetSeq > 0L) packetSeq else keySeq
+            val isRoundDeal = moveType == "RDEAL" || moveType == "SR"
+
+            // Serial seq gate (item 1): duplicates drop, gaps buffer +
+            // snapshot resync (never applied out of order, never a
+            // silent freeze), only a round deal rebases a restarted
+            // host sequence.
+            if (!alreadyGated) {
+                when (
+                    OnlineProtocol.classifyMoveSeq(
+                        seq = effectiveSeq,
+                        lastAppliedSeq = lastAppliedMoveSeq,
+                        isRoundDeal = isRoundDeal,
+                    )
+                ) {
+                    OnlineProtocol.MoveSeqDecision.DUPLICATE -> return@launch
+                    OnlineProtocol.MoveSeqDecision.INVALID -> {
+                        requestSnapshotResync("invalid move seq $effectiveSeq")
+                        return@launch
+                    }
+                    OnlineProtocol.MoveSeqDecision.GAP -> {
+                        gapBufferedMoves.offer(effectiveSeq, moveJson)
+                        lastHostActivityElapsedMs =
+                            SystemClock.elapsedRealtime()
+                        requestSnapshotResync(
+                            "move seq gap: expected " +
+                                "${lastAppliedMoveSeq + 1L}, got $effectiveSeq",
+                        )
+                        return@launch
+                    }
+                    OnlineProtocol.MoveSeqDecision.RESTART -> {
+                        // Host restarted its move seq: rebase instead of
+                        // dropping the deal and the whole round.
+                        lastAppliedMoveSeq = 0L
+                        lastAppliedStateSeq = 0L
+                        lastAppliedPrivateHandVersion = 0L
+                        gapBufferedMoves.clear()
+                    }
+                    OnlineProtocol.MoveSeqDecision.APPLY -> {
+                        if (lastAppliedMoveSeq <= 0L && effectiveSeq > 1L &&
+                            _uiState.value.phase != GamePhase.TITLE
+                        ) {
+                            // First-seen baseline mid-stream: apply, and
+                            // let the snapshot heal anything before it.
+                            requestSnapshotResync("move baseline $effectiveSeq")
+                        }
+                    }
+                }
+            }
+
             // Authority packets first where the two codecs overlap: a
             // redacted SHOW carries the revealed card in "c", and decoding
             // it as an EngineAction RevealTrump silently dropped the card
             // (the guest has no seed/hidden card to derive it from).
             // RDEAL/HIDE/W23/HOST_MIG exist only as authority moves.
             // BID/PASS/PLAY/COL keep the engine path (pure-state sync).
-            val moveObj = runCatching { JSONObject(moveJson) }.getOrNull()
-            val moveType = moveObj?.optString("t").orEmpty()
             val isAuthorityPacket = moveType in setOf("RDEAL", "HIDE", "W23", "HOST_MIG") ||
                 (moveType == "SHOW" && !moveObj?.optString("c").isNullOrBlank())
             val decodedEngine = if (isAuthorityPacket) {
@@ -3885,44 +4494,34 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 DakSyncCodec.decodeEngineAction(moveJson)
             }
             if (decodedEngine != null) {
-                val (pktSeq, engineAction) = decodedEngine
-                val effectiveSeq = if (pktSeq > 0L) pktSeq else keySeq
-                if (!OnlineProtocol.isPlausibleMoveSeq(effectiveSeq, lastAppliedMoveSeq)) {
-                    return@launch
-                }
-                lastAppliedMoveSeq = effectiveSeq
+                val (_, engineAction) = decodedEngine
+                lastAppliedMoveSeq = maxOf(lastAppliedMoveSeq, effectiveSeq)
                 lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
                 hostOfflineSinceElapsedMs = 0L
 
                 withContext(Dispatchers.Main.immediate) {
                     applyRemoteEngineActionLive(engineAction)
                 }
+                drainGapBufferedMoves()
+                ensureGuestStaleWatchdog()
                 return@launch
             }
 
-            val move = DakSyncCodec.decodeAuthorityMove(moveJson) ?: return@launch
-            val effectiveSeq = if (move.seq > 0L) move.seq else keySeq
-            if (move is DakSyncCodec.AuthorityMove.RoundDeal &&
-                OnlineProtocol.isMoveSeqRestart(effectiveSeq, lastAppliedMoveSeq)
-            ) {
-                // Host restarted its move seq: rebase instead of dropping
-                // the deal and the whole round.
-                lastAppliedMoveSeq = 0L
-                lastAppliedStateSeq = 0L
-                lastAppliedPrivateHandVersion = 0L
-            }
-            if (!OnlineProtocol.isPlausibleMoveSeq(effectiveSeq, lastAppliedMoveSeq)) {
+            val move = DakSyncCodec.decodeAuthorityMove(moveJson)
+            if (move == null) {
+                requestSnapshotResync("undecodable move $moveType")
                 return@launch
             }
-            lastAppliedMoveSeq = effectiveSeq
+            lastAppliedMoveSeq = maxOf(lastAppliedMoveSeq, effectiveSeq)
             lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
             hostOfflineSinceElapsedMs = 0L
 
             withContext(Dispatchers.Main.immediate) {
                 applyAuthorityMoveLive(move)
             }
+            drainGapBufferedMoves()
+            ensureGuestStaleWatchdog()
         }
-    }
 
     private fun buildClientTurnTimer(seat: SeatId?, phase: GamePhase, tag: String): ActiveTurnTimer? {
         if (seat == null || phase !in setOf(GamePhase.BIDDING, GamePhase.HIDE_TRUMP, GamePhase.TRICK_PLAY)) return null
@@ -3937,29 +4536,22 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun drainPendingGuestAnimMoves() {
-        // Paced drain: one move per animation window. The old drain-all
-        // applied lag bursts in one synchronous pass, so Compose only
-        // composed the last state and earlier throws never rendered.
+        // Legacy animation queue now feeds the single serial inbound
+        // queue (front, already seq-gated) so no later checkpoint or
+        // private hand can overtake a deferred play/reveal. Pacing is
+        // enforced by paceGuestInbound in the drain.
         if (pendingGuestAnimMoves.isEmpty()) return
-        val curr = _uiState.value
-        if (curr.trickResolution != null || curr.trump.isAnimatingReveal) return
-        val sinceLast = SystemClock.elapsedRealtime() - lastGuestPlayAppliedAtMs
-        if (sinceLast < 450L) {
-            if (guestAnimDrainJob?.isActive != true) {
-                guestAnimDrainJob = viewModelScope.launch {
-                    delay(450L - sinceLast)
-                    drainPendingGuestAnimMoves()
-                }
-            }
-            return
-        }
-        val next = pendingGuestAnimMoves.removeFirstOrNull() ?: return
-        applyAuthorityMoveLive(next)
-        if (pendingGuestAnimMoves.isNotEmpty()) {
-            guestAnimDrainJob = viewModelScope.launch {
-                delay(450L)
-                drainPendingGuestAnimMoves()
-            }
+        val deferred = pendingGuestAnimMoves.toList()
+        pendingGuestAnimMoves.clear()
+        deferred.asReversed().forEach { move ->
+            enqueueGuestInbound(
+                GuestInbound.Move(
+                    seq = move.seq,
+                    json = DakSyncCodec.encodeAuthorityMove(move),
+                    alreadyGated = true,
+                ),
+                front = true,
+            )
         }
     }
 
@@ -3974,13 +4566,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 (animCurr.currentTrickPlays.isNotEmpty() &&
                     SystemClock.elapsedRealtime() - lastGuestPlayAppliedAtMs < 450L))
         ) {
-            pendingGuestAnimMoves.addLast(move)
-            if (guestAnimDrainJob?.isActive != true) {
-                guestAnimDrainJob = viewModelScope.launch {
-                    delay(460L)
-                    drainPendingGuestAnimMoves()
-                }
-            }
+            // Requeue at the front of the serial inbound queue: it
+            // applies after the animation, before anything that
+            // arrived after it.
+            enqueueGuestInbound(
+                GuestInbound.Move(
+                    seq = move.seq,
+                    json = DakSyncCodec.encodeAuthorityMove(move),
+                    alreadyGated = true,
+                ),
+                front = true,
+            )
             return
         }
         if (move is DakSyncCodec.AuthorityMove.PlayCard ||
@@ -5635,7 +6231,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             else -> Unit
                         }
                         if (promoted.phase != GamePhase.TITLE) {
-                            broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
+                            // Every guest rebases on the new host's
+                            // snapshot; offline seats then proxy.
+                            broadcastAuthoritativeStateIfNeeded(
+                                includeStaticMeta = true,
+                                snapshotAll = true,
+                            )
+                            remoteHumanSeats.forEach { seat ->
+                                if (_uiState.value.peerOnlineStatus[seat] == false) {
+                                    schedulePeerDisconnectGrace(
+                                        seat,
+                                        _uiState.value.playerNames[seat]
+                                            ?: "A player",
+                                    )
+                                }
+                            }
                         }
                     }
                     // M11: promoted host state installed — release
@@ -5700,9 +6310,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         if (wasHost && !iAmNewHost) {
+            // Demoted host is a guest now: no proxy seats of its own.
+            proxySeats.clear()
+            disconnectGraceJobs.values.forEach { it.cancel() }
+            disconnectGraceJobs.clear()
             // M11: demotion installed (isHost=false, floors set) —
             // release the buffered checkpoint/moves/private replay.
             onlineRoomManager.markGameplayStateInstalled()
+            ensureGuestStaleWatchdog()
+            requestSnapshotResync("host demotion", force = true)
         }
     }
 
@@ -5739,6 +6355,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     is DakSyncCodec.ClientPacket.ShowTrump -> decodedPacket.copy(seat = derivedSeat)
                     is DakSyncCodec.ClientPacket.QuickChat -> decodedPacket.copy(seat = derivedSeat)
                     is DakSyncCodec.ClientPacket.RematchVote -> decodedPacket.copy(seat = derivedSeat)
+                    is DakSyncCodec.ClientPacket.ResyncRequest -> decodedPacket.copy(seat = derivedSeat)
                     // Lobby/seat management online goes through RTDB nodes,
                     // never packets; ignore forged packet versions.
                     is DakSyncCodec.ClientPacket.JoinHello,
@@ -5761,6 +6378,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     is DakSyncCodec.ClientPacket.ShowTrump -> packet.seat
                     is DakSyncCodec.ClientPacket.QuickChat -> packet.seat
                     is DakSyncCodec.ClientPacket.RematchVote -> packet.seat
+                    is DakSyncCodec.ClientPacket.ResyncRequest -> packet.seat
                     is DakSyncCodec.ClientPacket.MoveSeat -> packet.fromSeat
                     is DakSyncCodec.ClientPacket.SwapRequest -> packet.fromSeat
                     is DakSyncCodec.ClientPacket.SwapResponse -> packet.toSeat
@@ -5985,7 +6603,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         }
                         broadcastPeerLobbySync()
                         if (_uiState.value.phase != GamePhase.TITLE) {
-                            broadcastAuthoritativeStateIfNeeded(includeStaticMeta = true)
+                            // Rejoin/reconnect snapshot rebuild for
+                            // exactly this seat (proxy already cleared
+                            // by cancelPeerDisconnectGrace above).
+                            sendSnapshotToGuest(
+                                seatToAssign,
+                                senderEndpointId,
+                                force = true,
+                            )
                         }
                     }
                     is DakSyncCodec.ClientPacket.MoveSeat -> {
@@ -6110,6 +6735,41 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             showSeatReaction(senderSeat, "Rematch! 🔥")
                             broadcastAuthoritativeStateIfNeeded()
                         }
+                    }
+                    is DakSyncCodec.ClientPacket.ResyncRequest -> {
+                        val curr = _uiState.value
+                        if (!curr.privateRoom.isHost) return@withContext
+                        if (curr.phase == GamePhase.TITLE) return@withContext
+                        // Sender seat from transport identity only:
+                        // Bluetooth endpoint map, online uid-derived
+                        // seat (packet.seat already rewritten above).
+                        val senderSeat = if (senderEndpointId != null) {
+                            nearbyEndpointBySeat.entries
+                                .firstOrNull { it.value == senderEndpointId }?.key
+                                ?: return@withContext
+                        } else {
+                            packet.seat
+                        }
+                        if (senderSeat == curr.localSeat ||
+                            senderSeat in curr.privateRoom.botSeats ||
+                            senderSeat !in remoteHumanSeats
+                        ) {
+                            return@withContext
+                        }
+                        if (curr.privateRoom.channel ==
+                            PrivateChannel.ONLINE_ROOM &&
+                            !OnlineProtocol.isPacketFromSeat(
+                                playerIdBySeat.toMap(),
+                                senderPlayerId,
+                                senderSeat,
+                            )
+                        ) {
+                            return@withContext
+                        }
+                        // A returning player regains control: proxy
+                        // stops before the snapshot is built.
+                        cancelPeerDisconnectGrace(senderSeat)
+                        sendSnapshotToGuest(senderSeat, senderEndpointId)
                     }
                 }
             }
@@ -6266,6 +6926,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * it is cleared first so a repeated identical reason still shows.
      */
     private fun handleActionRejectedJson(json: String) {
+        enqueueGuestInbound(GuestInbound.Rejection(json))
+    }
+
+    private fun handleActionRejectedJsonNow(json: String) {
+        lastHostActivityElapsedMs = SystemClock.elapsedRealtime()
         val rej = DakSyncCodec.decodeActionRejected(json) ?: return
         if (rej.seat != _uiState.value.localSeat) return
         if (rej.rejectedSeq != 0L && _uiState.value.pendingActionSeq != 0L &&
@@ -6652,7 +7317,99 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun broadcastAuthoritativeStateIfNeeded(includeStaticMeta: Boolean = false) {
+    /**
+     * Full snapshot rebuild for one guest (item 2): sanitized public
+     * checkpoint (center trick, turn, phase, scores, trump masked
+     * unless revealed, absolute turn deadline, static meta) followed
+     * by that seat's own private hand only — never another seat's
+     * hand, the hidden trump card/suit, or any seed. Bluetooth is
+     * unicast to the seat's endpoint on the serial codec dispatcher
+     * (wire order vs queued moves/checkpoints preserved); online the
+     * shared checkpoint is snapshot-targeted at the seat so only it
+     * rebases its move floor. Rate-limited per seat.
+     */
+    private fun sendSnapshotToGuest(
+        seat: SeatId,
+        senderEndpointId: String? = null,
+        force: Boolean = false,
+    ) {
+        if (!isActiveMultiplayerHost()) return
+        val curr = _uiState.value
+        if (curr.phase == GamePhase.TITLE) return
+        val btEndpointId = if (
+            curr.privateRoom.channel == PrivateChannel.BLUETOOTH_NEARBY
+        ) {
+            senderEndpointId ?: nearbyEndpointBySeat[seat] ?: return
+        } else {
+            null
+        }
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val lastSentMs = lastSnapshotSentMsBySeat[seat] ?: 0L
+        if (!force &&
+            nowElapsedMs - lastSentMs <
+            OnlineProtocol.SNAPSHOT_RESPONSE_MIN_INTERVAL_MS
+        ) {
+            return
+        }
+        lastSnapshotSentMsBySeat[seat] = nowElapsedMs
+        when (curr.privateRoom.channel) {
+            PrivateChannel.ONLINE_ROOM -> {
+                broadcastAuthoritativeStateIfNeeded(
+                    includeStaticMeta = true,
+                    snapshotSeat = seat,
+                )
+            }
+            PrivateChannel.BLUETOOTH_NEARBY -> {
+                val endpointId = btEndpointId ?: return
+                viewModelScope.launch(bgCodecDispatcher) {
+                    if (!isActiveMultiplayerHost()) return@launch
+                    val nextSeq = hostStateSeq.incrementAndGet()
+                    val humanSeatsSnapshot = remoteHumanSeats.toSet()
+                    _uiState.update {
+                        it.copy(
+                            stateSeq = nextSeq,
+                            remoteHumanSeats = humanSeatsSnapshot,
+                        )
+                    }
+                    val state = _uiState.value
+                    val publicJson = DakSyncCodec.encodeSanitizedPublicState(
+                        state = state,
+                        includeStaticMeta = true,
+                        hostClockMs = currentAuthorityTimeMs(
+                            PrivateChannel.BLUETOOTH_NEARBY,
+                        ),
+                        moveSeq = hostMoveSeq.get(),
+                        proxySeats = proxySeats.toSet(),
+                        snapshotSeat = seat,
+                    )
+                    nearbyBluetoothManager.sendJsonTo(endpointId, publicJson)
+                    if (authoritativeHandsKnown) {
+                        val cards = _pureState.value.hands[seat.seatIndex]
+                            .orEmpty()
+                        lastBroadcastHandSigBySeat[seat] =
+                            "${state.roundNumber}:" +
+                            cards.joinToString(",") { it.id }
+                        nearbyBluetoothManager.sendJsonTo(
+                            endpointId,
+                            DakSyncCodec.encodePrivateHand(
+                                seat = seat,
+                                cards = cards,
+                                round = state.roundNumber,
+                                handVersion = nextSeq,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun broadcastAuthoritativeStateIfNeeded(
+        includeStaticMeta: Boolean = false,
+        snapshotSeat: SeatId? = null,
+        snapshotAll: Boolean = false,
+        proxySeatsOverride: Set<SeatId>? = null,
+    ) {
         if (!isActiveMultiplayerHost()) return
         if (!authoritativeHandsKnown) {
             lastBroadcastHandSigBySeat.clear()
@@ -6682,6 +7439,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 includeStaticMeta = includeStaticMeta,
                 hostClockMs = hostClockMs,
                 moveSeq = currentMoveSeq,
+                proxySeats = proxySeatsOverride ?: proxySeats.toSet(),
+                snapshotSeat = snapshotSeat,
+                snapshotAll = snapshotAll,
             )
             val changedHandsBySeat = mutableMapOf<SeatId, String>()
             val changedSigBySeat = mutableMapOf<SeatId, String>()
@@ -7389,6 +8149,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         sfx.stopAllSounds()
         hostWatchdogJob?.cancel()
         hostWatchdogJob = null
+        guestStaleWatchdogJob?.cancel()
+        guestStaleWatchdogJob = null
+        proxySeats.clear()
+        disconnectGraceJobs.values.forEach { it.cancel() }
+        disconnectGraceJobs.clear()
         pendingAckTimeoutJob?.cancel()
         optimisticRollbackState = null
         offlineUndoSnapshot = null
@@ -7477,6 +8242,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         screenshotAlertJob = null
         pendingAckTimeoutJob?.cancel()
         pendingAckTimeoutJob = null
+        clearGuestInboundQueue()
     }
 
     /** True while the user is still on the game table (Home is phase TITLE). */
@@ -8071,6 +8837,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             schedulePendingAckWatchdog()
+            lastGuestPlayAppliedAtMs = SystemClock.elapsedRealtime()
             sendClientPacket(DakSyncCodec.ClientPacket.ShowTrump(triggeredBy))
             return true
         }
@@ -8240,6 +9007,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             schedulePendingAckWatchdog()
+            lastGuestPlayAppliedAtMs = SystemClock.elapsedRealtime()
             sendClientPacket(DakSyncCodec.ClientPacket.PlayCard(seat, cardId))
             return true
         }
@@ -8735,7 +9503,25 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     private fun dispatchChosenBotAction(activeSeat: SeatId, action: EngineAction?) {
         when (action) {
-            is EngineAction.PlaceBid -> submitBidAction(activeSeat, BidActionType.BID, action.bidAmount)
+            is EngineAction.PlaceBid -> {
+                // Proxy/bot bid safety (item 3): never above cap 10,
+                // never a non-raising bid; forced dealer 7 stands.
+                val curr = _uiState.value
+                val mustAutoSeven = curr.phase == GamePhase.BIDDING &&
+                    curr.highestBid == null &&
+                    activeSeat == curr.dealerSeat &&
+                    curr.currentBidderIndex == 3
+                val safeBid = OnlineProtocol.safeProxyBid(
+                    botBidAmount = action.bidAmount,
+                    highestBid = curr.highestBid,
+                    mustAutoSeven = mustAutoSeven,
+                )
+                if (safeBid != null) {
+                    submitBidAction(activeSeat, BidActionType.BID, safeBid)
+                } else {
+                    submitBidAction(activeSeat, BidActionType.PASS)
+                }
+            }
             is EngineAction.PassBid -> submitBidAction(activeSeat, BidActionType.PASS)
             is EngineAction.SelectTrump -> {
                 val cid = action.cardId
@@ -8802,6 +9588,31 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             delay(durationMs)
             val snap = _uiState.value
             if (!isActive || !isMatchLoopAlive() || snap.activeTurnSeat != activeSeat) return@launch
+            if (snap.turnTimer?.turnKey != key) return@launch
+            // AFK proxy (item 3): a connected remote human who burned
+            // the whole turn is auto-played for this turn only and
+            // marked as such; control returns next turn. Offline and
+            // bot seats are unaffected.
+            if (snap.matchMode == MatchMode.PRIVATE &&
+                snap.privateRoom.isHost &&
+                activeSeat !in snap.privateRoom.botSeats &&
+                activeSeat !in proxySeats
+            ) {
+                showSeatReaction(activeSeat, DakSyncCodec.PROXY_REACTION_TEXT)
+                _uiState.update { curr ->
+                    curr.copy(
+                        privateRoom = curr.privateRoom.copy(
+                            statusMessage = "${curr.playerNames[activeSeat] ?: "Player"} " +
+                                "timed out — auto-playing this turn.",
+                        ),
+                    )
+                }
+                // Mark the AFK proxy seat for guests too; the next
+                // ordinary checkpoint clears it (override is one-shot).
+                broadcastAuthoritativeStateIfNeeded(
+                    proxySeatsOverride = proxySeats.toSet() + activeSeat,
+                )
+            }
             val pureSnap = syncPureStateFromUiState(snap, deckQueue)
             _pureState.value = pureSnap
             val memSnap = roundCardMemory.snapshot()
@@ -8810,10 +9621,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     state = pureSnap,
                     botSeat = activeSeat.seatIndex,
                     memory = memSnap,
+                    difficulty = snap.botDifficulty,
                 )
             }
             // Bot thought while the user left for Home / paused: drop the move.
             if (!isActive || !isMatchLoopAlive()) return@launch
+            if (_uiState.value.activeTurnSeat != activeSeat ||
+                _uiState.value.turnTimer?.turnKey != key
+            ) {
+                return@launch
+            }
             if (action != null) {
                 dispatchChosenBotAction(activeSeat, action)
             } else {
@@ -8825,7 +9642,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     }
                     GamePhase.HIDE_TRUMP -> {
                         val hand = snap.hands[activeSeat].orEmpty()
-                        val chosen = DakRulesAndAi.chooseAiHiddenTrumpCard(hand) ?: hand.firstOrNull()
+                        val chosen = DakRulesAndAi.chooseAiHiddenTrumpCard(hand, snap.botDifficulty) ?: hand.firstOrNull()
                         if (chosen != null) commitHiddenTrump(activeSeat, chosen.id)
                     }
                     GamePhase.TRICK_PLAY -> {
@@ -8837,7 +9654,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        if (isBotControlledSeat(activeSeat)) {
+        // Bot seats and disconnected proxy seats act on the bot clock;
+        // a connected human seat only ever auto-plays on turn timeout.
+        // Proxy is private-host only; offline is unaffected.
+        if (isBotControlledSeat(activeSeat) ||
+            (curr.matchMode == MatchMode.PRIVATE &&
+                curr.privateRoom.isHost &&
+                activeSeat in proxySeats)
+        ) {
             botTurnJob = viewModelScope.launch {
                 if (!isActive || !isMatchLoopAlive()) return@launch
                 val thinkMs = when (curr.phase) {
@@ -8852,9 +9676,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     GamePhase.TRICK_PLAY -> Random.nextLong(520L, 860L)
                     else -> 500L
                 }
-                delay(thinkMs)
+                delay(paceDelayMs(thinkMs))
                 val snap = _uiState.value
                 if (!isActive || !isMatchLoopAlive() || snap.activeTurnSeat != activeSeat) return@launch
+                if (snap.turnTimer?.turnKey != key) return@launch
+                // Player returned during the think delay: control is
+                // theirs again, the proxy move must not fire.
+                if (!isBotControlledSeat(activeSeat) &&
+                    activeSeat !in proxySeats
+                ) {
+                    return@launch
+                }
 
                 val pureSnap = if (
                     (_pureState.value.phase == PureGamePhase.BIDDING && snap.phase == GamePhase.BIDDING && _pureState.value.biddingTurnSeat == activeSeat.seatIndex) ||
@@ -8872,10 +9704,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         state = pureSnap,
                         botSeat = activeSeat.seatIndex,
                         memory = memSnap,
+                        difficulty = snap.botDifficulty,
                     )
                 }
                 // Bot thought while the user left for Home / paused: drop the move.
                 if (!isActive || !isMatchLoopAlive()) return@launch
+                if (_uiState.value.activeTurnSeat != activeSeat ||
+                    _uiState.value.turnTimer?.turnKey != key ||
+                    (!isBotControlledSeat(activeSeat) &&
+                        activeSeat !in proxySeats)
+                ) {
+                    return@launch
+                }
                 dispatchChosenBotAction(activeSeat, chosenAction)
             }
         }
