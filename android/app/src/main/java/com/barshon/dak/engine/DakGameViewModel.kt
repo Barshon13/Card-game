@@ -564,7 +564,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     st.phase != GamePhase.TITLE &&
                     st.phase != GamePhase.MATCH_OVER &&
                     remoteHumanSeats.any { seat ->
-                        seat !in nearbyEndpointBySeat &&
+                        !nearbyEndpointBySeat.containsKey(seat) &&
                             st.playerNames[seat]?.equals(peerName, ignoreCase = true) == true
                     }
             },
