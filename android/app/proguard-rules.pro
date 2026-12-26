@@ -65,9 +65,14 @@
 -dontwarn com.google.android.gms.**
 -dontwarn com.google.android.ump.**
 -dontwarn com.google.android.play.core.**
-# AdMob mediation adapter (Unity Ads only; Meta Audience Network removed
+# AdMob mediation adapters (Unity Ads + Liftoff/Vungle; Meta removed
 # 2026-12-26 per Barshon — do not re-add its keep/dontwarn rules).
 -keep class com.unity3d.ads.** { *; }
 -keepclassmembers class com.unity3d.ads.** { *; }
 -dontwarn com.unity3d.ads.**
 -keep class com.google.ads.mediation.unity.** { *; }
+# Liftoff Monetize (Vungle) mediation adapter + SDK
+-keep class com.vungle.** { *; }
+-keepclassmembers class com.vungle.** { *; }
+-dontwarn com.vungle.**
+-keep class com.google.ads.mediation.vungle.** { *; }
