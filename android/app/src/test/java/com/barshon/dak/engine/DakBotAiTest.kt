@@ -493,17 +493,18 @@ class DakBotAiTest {
             card(Suit.SPADES, 14), card(Suit.SPADES, 13), card(Suit.SPADES, 12),
             card(Suit.SPADES, 11), card(Suit.HEARTS, 14),
         )
+        // Jump openings are -EV in simulation; exceptional opens 9.
         assertEquals(
-            10,
+            9,
             DakBotAi.computeBidDecision(exceptional, null, false, mySeat = SeatId.EAST).amount,
         )
         val strongNotExceptional = listOf(
             card(Suit.SPADES, 14), card(Suit.SPADES, 13), card(Suit.SPADES, 12),
             card(Suit.SPADES, 5), card(Suit.HEARTS, 7),
         )
-        // Opens 9 so the contract cannot be stolen at 8.
+        // Strong but not exceptional opens 8 (no -EV jump to 9).
         assertEquals(
-            9,
+            8,
             DakBotAi.computeBidDecision(strongNotExceptional, null, false, mySeat = SeatId.EAST).amount,
         )
         // Overcalls an opponent's 7 with a safety margin.
@@ -521,6 +522,26 @@ class DakBotAiTest {
                 exceptional, 10, false,
                 mySeat = SeatId.EAST, highestBidderSeat = SeatId.SOUTH,
             ).action,
+        )
+    }
+    @Test
+    fun botCompetesForContractInsteadOfPassingPlayableHand() {
+        // Playable hand (KQJ spades + side ace) must contest an
+        // opponent's 7 rather than pass (old calibration passed ~95%).
+        val playable = listOf(
+            card(Suit.SPADES, 13), card(Suit.SPADES, 12), card(Suit.SPADES, 11),
+            card(Suit.HEARTS, 14), card(Suit.CLUBS, 4),
+        )
+        assertEquals(
+            BidActionType.BID,
+            DakBotAi.computeBidDecision(
+                playable, 7, false,
+                mySeat = SeatId.EAST, highestBidderSeat = SeatId.SOUTH,
+            ).action,
+        )
+        assertEquals(
+            BidActionType.BID,
+            DakBotAi.computeBidDecision(playable, null, false, mySeat = SeatId.EAST).action,
         )
     }
 }

@@ -375,11 +375,15 @@ object DakBotAi {
             sideHonorBonus + shortnessBonus + controlBonus
 
         // Base bid from score, hard-capped at 10 — a bot never bids 11+.
+        // Recalibrated 2026-12-26 from 6,000-deal simulation: the old
+        // 5.0 floor passed 95% of hands, yet those "pass" hands still
+        // made 7 tricks 59% of the time (fair-deal guards + partner).
+        // Bands now match measured make-rates.
         val maxSafeBid = when {
-            totalScore < 5.0 -> 0
-            totalScore < 5.5 -> 7
-            totalScore < 6.0 -> 8
-            totalScore < 6.5 -> 9
+            totalScore < 2.6 -> 0
+            totalScore < 4.0 -> 7
+            totalScore < 5.2 -> 8
+            totalScore < 6.2 -> 9
             else -> 10
         }.coerceAtMost(10)
 
@@ -537,11 +541,12 @@ object DakBotAi {
             if (safe < 7 && !mustBidSevenFloor(hand)) {
                 return DakRulesAndAi.AiBidDecision(BidActionType.PASS)
             }
+            // Simulation: jump openings are -EV (safe-9 opening 9 makes
+            // ~17-23%, EV -4.8 vs +5.0 opening 7). Never jump past 8;
+            // only an exceptional safe-10 hand opens 9.
             val opening = when {
-                // Last to act after three passes: cheapest contract wins.
                 bidTurnIndex >= 3 -> 7
-                exceptional && safe >= 10 -> 10
-                safe >= 9 -> 9
+                exceptional && safe >= 10 -> 9
                 isVeryStrong(hand, bestEval) -> 8
                 else -> 7
             }.coerceAtMost(10)
@@ -559,8 +564,11 @@ object DakBotAi {
         }
 
         val marginOk = safe >= currentMinBid + 1
-        val exactOk = safe >= currentMinBid &&
-            (exceptional || bidTurnIndex >= 3 || stretch)
+        // Compete: simulation showed opponents stole the contract at 7
+        // in ~95% of auctions because bots demanded a margin. At our
+        // safe level we contest; stretch/exceptional allow one above.
+        val exactOk = safe >= currentMinBid ||
+            (safe >= currentMinBid - 1 && (exceptional || stretch))
         return if (marginOk || exactOk) {
             DakRulesAndAi.AiBidDecision(BidActionType.BID, currentMinBid)
         } else {
@@ -704,7 +712,14 @@ object DakBotAi {
         )
         if (legal.isEmpty()) return DakRulesAndAi.AiTrickDecision.PlayCard(hand.first())
 
-        val activeTrumpSuit = if (trump.isRevealed) (trump.suit ?: trump.hiddenCard?.suit) else null
+        val activeTrumpSuit = if (trump.isRevealed) {
+            trump.suit ?: trump.hiddenCard?.suit
+        } else if (trump.hiddenBy == seat) {
+            // Bidder bot legitimately knows its own hidden trump suit.
+            trump.suit ?: trump.hiddenCard?.suit
+        } else {
+            null
+        }
         val ownKnownHidden = if (!trump.isRevealed && trump.hiddenBy == seat) trump.hiddenCard else null
 
         // Contract urgency, from the full round state (bid + tricks already
@@ -782,7 +797,7 @@ object DakBotAi {
         // It returns null when the played-card memory is incomplete, in
         // which case the tactical choice stands. The tactical card is the
         // tie-breaker so equal-value lines keep the human-like play.
-        val solverChosen = if (activeTrumpSuit != null && hand.size in 2..5) {
+        val solverChosen = if (activeTrumpSuit != null && hand.size in 2..6) {
             EndgameSolver.findBestMove(
                 mySeat = seat,
                 myHand = hand,
@@ -1405,11 +1420,11 @@ object DakBotAi {
      * - Equivalent-card reduction counts cards already on the table.
      */
     internal object EndgameSolver {
-        private const val TIME_BUDGET_NS = 12_000_000L // 12ms hard cap, sampling included
-        private const val MAX_WORLDS = 32
-        private const val MIN_WORLDS = 4
-        private const val MAX_SAMPLE_NODES = 4_000
-        private const val MAX_SEARCH_NODES = 60_000
+        private const val TIME_BUDGET_NS = 180_000_000L // 180ms: UI already waits 520-860ms per bot move
+        private const val MAX_WORLDS = 160
+        private const val MIN_WORLDS = 16
+        private const val MAX_SAMPLE_NODES = 60_000
+        private const val MAX_SEARCH_NODES = 900_000
 
         private fun Card.toCode(): Int = suit.ordinal * 13 + (rank - 2)
         private fun codeSuit(code: Int): Int = code / 13
