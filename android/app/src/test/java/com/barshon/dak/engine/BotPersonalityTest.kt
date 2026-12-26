@@ -15,11 +15,11 @@ class BotPersonalityTest {
         val times = (1..4000).map {
             BotPersonality.thinkTimeMs(GamePhase.TRICK_PLAY, 8, it % 4, random = rng)
         }
-        assertTrue(times.all { it in 300L..3_400L })
-        // Not robotic: wide spread, most brisk, some genuinely long.
-        assertTrue(times.distinct().size > 500)
-        assertTrue(times.count { it < 700L } > times.size / 4)
-        assertTrue(times.count { it > 1_500L } > 40)
+        assertTrue(times.all { it in 480L..1_800L })
+        // v46 consistent tempo: varied but narrow — no snaps, no stalls.
+        assertTrue(times.distinct().size > 300)
+        assertTrue(times.count { it in 550L..1_100L } > times.size * 3 / 4)
+        assertTrue(times.count { it > 1_500L } < times.size / 20)
     }
 
     @Test
@@ -28,8 +28,8 @@ class BotPersonalityTest {
         val times = (1..500).map {
             BotPersonality.thinkTimeMs(GamePhase.TRICK_PLAY, 1, it % 4, random = rng)
         }
-        assertTrue(times.all { it in 180L..900L })
-        assertTrue(times.average() < 550.0)
+        assertTrue(times.all { it in 400L..720L })
+        assertTrue(times.average() in 450.0..620.0)
     }
 
     @Test
