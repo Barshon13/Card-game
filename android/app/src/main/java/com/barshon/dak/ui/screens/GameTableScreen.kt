@@ -74,6 +74,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -643,9 +645,10 @@ fun GameTableScreen(
                                         val s = latestState
                                         val hand = s.hands[s.localSeat].orEmpty()
                                         if (s.isHumanTrickTurn && hand.isNotEmpty()) {
-                                            // hintCard: null = Show Trump
-                                            // recommended first (or no card).
-                                            val hintedCard = runCatching {
+                                          // Solver off the main thread (was jank).
+                                          bidExpiryScope.launch {
+                                            val hintedCard = withContext(Dispatchers.Default) {
+                                              runCatching {
                                                 DakRulesAndAi.hintCard(
                                                     seat = s.localSeat,
                                                     hand = hand,
@@ -658,7 +661,8 @@ fun GameTableScreen(
                                                     bidderSeat = s.highestBidder,
                                                     roundTricksWon = s.roundTricksWon,
                                                 )
-                                            }.getOrNull()
+                                              }.getOrNull()
+                                            }
                                             if (hintedCard != null) {
                                                 grantedHintCardId = hintedCard.id
                                                 grantedHint = latestHintTurnKey to
@@ -674,6 +678,7 @@ fun GameTableScreen(
                                                 grantedHint = latestHintTurnKey to
                                                     strings.hintShowTrumpLabel
                                             }
+                                          }
                                         }
                                     },
                                     onUnavailable = { reason ->

@@ -979,4 +979,57 @@ class DakBotAiTest {
             ),
         )
     }
+
+    @Test
+    fun thirdSeatPlaysBiggestWinningCard() {
+        // Opponent East winning with 10H; partner South played low.
+        // Bot North is 3rd: biggest winning card (Ace), not cheapest (King).
+        val hand = listOf(
+            card(Suit.HEARTS, 13), card(Suit.HEARTS, 14), card(Suit.HEARTS, 2),
+            card(Suit.DIAMONDS, 3), card(Suit.DIAMONDS, 4),
+            card(Suit.CLUBS, 5), card(Suit.CLUBS, 6),
+        )
+        val plays = listOf(
+            TrickPlay(SeatId.EAST, card(Suit.HEARTS, 10)),
+            TrickPlay(SeatId.SOUTH, card(Suit.HEARTS, 4)),
+        )
+        val chosen = playedCard(
+            decide(SeatId.NORTH, hand, plays, Suit.HEARTS, revealedTrump(Suit.CLUBS))
+        )
+        assertEquals(card(Suit.HEARTS, 14), chosen)
+    }
+
+    @Test
+    fun thirdSeatVoidPlaysBiggestWinningTrump() {
+        val hand = listOf(
+            card(Suit.CLUBS, 12), card(Suit.CLUBS, 13), card(Suit.CLUBS, 2),
+            card(Suit.DIAMONDS, 3), card(Suit.DIAMONDS, 4),
+            card(Suit.SPADES, 5), card(Suit.SPADES, 6),
+        )
+        val plays = listOf(
+            TrickPlay(SeatId.EAST, card(Suit.HEARTS, 10)),
+            TrickPlay(SeatId.SOUTH, card(Suit.HEARTS, 4)),
+        )
+        val chosen = playedCard(
+            decide(SeatId.NORTH, hand, plays, Suit.HEARTS, revealedTrump(Suit.CLUBS))
+        )
+        assertEquals(card(Suit.CLUBS, 13), chosen)
+    }
+
+    @Test
+    fun thirdSeatDoesNotWasteBigCardOnPartnersWinningTrick() {
+        val hand = listOf(
+            card(Suit.HEARTS, 13), card(Suit.HEARTS, 14), card(Suit.HEARTS, 2),
+            card(Suit.DIAMONDS, 3), card(Suit.DIAMONDS, 4),
+            card(Suit.CLUBS, 5), card(Suit.CLUBS, 6),
+        )
+        val plays = listOf(
+            TrickPlay(SeatId.EAST, card(Suit.HEARTS, 10)),
+            TrickPlay(SeatId.SOUTH, card(Suit.HEARTS, 12)),
+        )
+        val chosen = playedCard(
+            decide(SeatId.NORTH, hand, plays, Suit.HEARTS, revealedTrump(Suit.CLUBS))
+        )
+        assertEquals(card(Suit.HEARTS, 2), chosen)
+    }
 }

@@ -1138,6 +1138,30 @@ object DakBotAi {
             null
         }
         var finalChosen = solverChosen ?: chosen
+        // Third-player biggest-card rule must survive the endgame
+        // solver: 3rd to act, opponent currently winning, HARD only —
+        // strongest legal card that overtakes the current winner
+        // (follow-suit winner, or biggest winning trump when void).
+        // Partner winning is untouched: never waste a big card there.
+        if (!easy && currentTrickPlays.size == 2 && leadSuit != null) {
+            val winnerNow = DakRulesAndAi.determineTrickWinner(currentTrickPlays, activeTrumpSuit)
+            val partnerSeatNow = SeatId.fromIndex((seat.seatIndex + 2) % 4)
+            if (winnerNow != null && winnerNow.seat != partnerSeatNow) {
+                val overtaking = legal.filter { card ->
+                    when {
+                        winnerNow.card.suit == activeTrumpSuit && activeTrumpSuit != null ->
+                            card.suit == activeTrumpSuit && card.rank > winnerNow.card.rank
+                        card.suit == leadSuit -> card.rank > winnerNow.card.rank
+                        activeTrumpSuit != null && card.suit == activeTrumpSuit -> true
+                        else -> false
+                    }
+                }
+                // Prefer following suit when possible; trump only when void.
+                val followWinners = overtaking.filter { it.suit == leadSuit }
+                val pool = followWinners.ifEmpty { overtaking }
+                pool.maxByOrNull { it.rank }?.let { finalChosen = it }
+            }
+        }
         if (easy && legal.size > 1) {
             // Occasional suboptimal card, deterministic in the position
             // (same position -> same mistake, so tests and replays are
@@ -1515,23 +1539,11 @@ object DakBotAi {
                 return asc.first()
             }
 
-            // 3rd to act: if safe Ace is available against opponent's high card (Q/K) and nobody behind can ruff,
-            // cash the Ace safely; otherwise play the lowest winning card.
-            val safeAce = beatingCards.firstOrNull { it.rank == 14 }
-            val oppBehindCanRuff = activeTrumpSuit != null &&
-                leadSuit != activeTrumpSuit &&
-                memory.canOpponentBehindOverRuff(
-                    mySeat = seat,
-                    currentTrickPlays = currentTrickPlays,
-                    leadSuit = leadSuit,
-                    activeTrumpSuit = activeTrumpSuit,
-                    myHand = hand,
-                    knownHiddenCard = ownKnownHidden,
-                )
-            if (safeAce != null && highestTableRank >= 12 && !oppBehindCanRuff) {
-                return safeAce
-            }
-            return beatingCards.first()
+            // 3rd to act (Callbridge rule Barshon asked for): partner is
+            // not winning and an opponent holds the trick, so play the
+            // STRONGEST winning card — biggest card wins the trick now
+            // and leaves only one opponent behind to beat it.
+            return beatingCards.last()
         }
 
         // ============================================================
@@ -1598,6 +1610,8 @@ object DakBotAi {
                 .maxOfOrNull { it.card.rank } ?: 0
             val winningTrumps = myTrumps.filter { it.rank > highestTableTrumpRank }
             if (winningTrumps.isNotEmpty()) {
+                // 3rd to act, opponent winning: biggest winning trump.
+                if (seatPosition == 3) return winningTrumps.last()
                 val cheapestWinner = winningTrumps.first()
                 val partnerYetToAct = currentTrickPlays.none { it.seat == partnerSeat }
                 val lowTrick = (currentWinner?.card?.suit != activeTrumpSuit) &&
@@ -1884,8 +1898,8 @@ object DakBotAi {
      * - Equivalent-card reduction counts cards already on the table.
      */
     internal object EndgameSolver {
-        private const val TIME_BUDGET_NS = 180_000_000L // 180ms: UI already waits 520-860ms per bot move
-        private const val MAX_WORLDS = 160
+        private const val TIME_BUDGET_NS = 90_000_000L // 90ms: runs concurrently with think delay; keeps frame budget on low-end phones
+        private const val MAX_WORLDS = 96
         private const val MIN_WORLDS = 16
         private const val MAX_SAMPLE_NODES = 60_000
         private const val MAX_SEARCH_NODES = 900_000

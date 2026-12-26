@@ -88,7 +88,7 @@ data class AdminConfig(
     val interstitialAdUnitId: String = "ca-app-pub-5199665754619722/3287853631",
     val rewardedAdUnitId: String = "ca-app-pub-5199665754619722/1280637398",
     val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 43,
+    val latestVersionCode: Int = 44,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
@@ -96,6 +96,8 @@ data class AdminConfig(
     val announcementText: String = "",
     val maintenanceEnabled: Boolean = false,
     val maintenanceMessage: String = "",
+    val title: String = "DAK 2v2 Card Game",
+    val subtitle: String = "Play Solo, Online Room & Offline Bluetooth",
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "enabled" to enabled,
@@ -114,8 +116,8 @@ data class AdminConfig(
         "latestVersionCode" to latestVersionCode,
         "updateTitle" to updateTitle.trim().take(80),
         "updateMessage" to updateMessage.trim().take(240),
-        "title" to "",
-        "subtitle" to "",
+        "title" to title,
+        "subtitle" to subtitle,
         "imageUrl" to "",
         "clickUrl" to "",
         "showOnHome" to false,
@@ -167,6 +169,8 @@ data class AdminConfig(
                 maintenanceEnabled =
                     maint.child("enabled").getValue(Boolean::class.java) ?: false,
                 maintenanceMessage = maint.child("message").getValue(String::class.java) ?: "",
+                title = str("title", d.title).ifBlank { d.title },
+                subtitle = str("subtitle", d.subtitle).ifBlank { d.subtitle },
             )
         }
     }
@@ -418,17 +422,32 @@ private fun AdminHome(auth: FirebaseAuth) {
     var matchEvents by remember { mutableStateOf<List<MatchEventInfo>>(emptyList()) }
     var matchEventsError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
+    var configLoadAttempt by remember { mutableStateOf(0) }
+    var configLoadError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(configLoadAttempt) {
+        configLoaded = false; configLoadError = null
+        var settled = false
         db.getReference("adminConfig").get()
             .addOnSuccessListener { snap ->
+                if (settled) return@addOnSuccessListener
+                settled = true
                 config = AdminConfig.fromSnapshot(snap); configLoaded = true
                 if (!snap.exists()) status = "Config এখনো নেই — Save করলেই তৈরি হবে।"
             }
             .addOnFailureListener { e ->
-                // Keep Save disabled: saving defaults would overwrite
-                // the real config after a failed load.
-                configLoaded = false; status = "Config পড়া যায়নি: ${e.message} — Save বন্ধ, আবার খুলো"
+                if (settled) return@addOnFailureListener
+                settled = true
+                configLoaded = false
+                configLoadError = "Config পড়া যায়নি: ${e.message}"
+                status = configLoadError
             }
+        kotlinx.coroutines.delay(10_000)
+        if (!settled) {
+            settled = true
+            configLoaded = false
+            configLoadError = "Config লোডে সময় শেষ — internet দেখে আবার চেষ্টা করো"
+            status = configLoadError
+        }
     }
 
     DisposableEffect(Unit) {
@@ -563,6 +582,10 @@ private fun AdminHome(auth: FirebaseAuth) {
     }
 
     fun save() {
+        if (config.minRequiredVersionCode < 1 || config.latestVersionCode < 1) {
+            status = "✗ Force/latest খালি বা 0 — ঠিক সংখ্যা বসিয়ে Save করো"
+            return
+        }
         // Save goes to BOTH places: Firebase RTDB /adminConfig (live)
         // and GitHub remote-ads.json (fallback Dak reads if Firebase
         // is unreachable). Each result is shown separately.
@@ -626,7 +649,7 @@ private fun AdminHome(auth: FirebaseAuth) {
             Column(Modifier.weight(1f)) {
                 Text("♠ DAK ADMIN", fontSize = 21.sp, fontWeight = FontWeight.Black, color = Gold, letterSpacing = 2.sp)
                 Text(
-                    (if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে") + " · Admin v3",
+                    (if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে") + " · Admin v4",
                     fontSize = 12.sp,
                     color = if (config.maintenanceEnabled) Danger else Color(0xFF4ADE80),
                 )
@@ -666,7 +689,10 @@ private fun AdminHome(auth: FirebaseAuth) {
                     )
                     Tab.CONTROL -> ControlTab(
                         config = config, configLoaded = configLoaded,
-                        saving = saving, status = status,
+                        saving = saving,
+                        configLoadError = configLoadError,
+                        onRetryConfigLoad = { configLoadAttempt++ },
+                        status = status,
                         firebaseStatus = firebaseStatus, githubStatus = githubStatus,
                         githubTokenSaved = githubTokenSaved,
                         onSaveGithubToken = { token ->
@@ -934,7 +960,8 @@ private fun NumberField(label: String, value: Int, onChange: (Int) -> Unit) {
         value = text,
         onValueChange = { raw ->
             text = raw.filter { it.isDigit() }.take(9)
-            text.toIntOrNull()?.let(onChange)
+            // Clearing must update config too (was silent old value).
+            onChange(text.toIntOrNull() ?: 0)
         },
         label = { Text(label) }, singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -953,6 +980,7 @@ private fun TextField(label: String, value: String, onChange: (String) -> Unit) 
 @Composable
 private fun ControlTab(
     config: AdminConfig, configLoaded: Boolean, saving: Boolean,
+    configLoadError: String? = null, onRetryConfigLoad: () -> Unit = {},
     status: String?,
     firebaseStatus: String?, githubStatus: String?,
     githubTokenSaved: Boolean,
@@ -960,7 +988,14 @@ private fun ControlTab(
     onChange: (AdminConfig) -> Unit, onSave: () -> Unit,
 ) {
     var githubTokenInput by remember { mutableStateOf("") }
-    if (!configLoaded) Text("লোড হচ্ছে…", color = Muted)
+    if (!configLoaded) {
+        if (configLoadError != null) {
+            Text(configLoadError, color = Danger)
+            OutlinedButton(onClick = onRetryConfigLoad) { Text("আবার চেষ্টা করো") }
+        } else {
+            Text("লোড হচ্ছে…", color = Muted)
+        }
+    }
 
     GlassCard(Modifier.fillMaxWidth()) {
         SectionTitle("📺", "বিজ্ঞাপন")
@@ -993,12 +1028,12 @@ private fun ControlTab(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Column(Modifier.weight(1f)) {
                 NumberField("Force update (min)", config.minRequiredVersionCode) {
-                    onChange(config.copy(minRequiredVersionCode = it.coerceAtLeast(1)))
+                    onChange(config.copy(minRequiredVersionCode = it))
                 }
             }
             Column(Modifier.weight(1f)) {
                 NumberField("সর্বশেষ (latest)", config.latestVersionCode) {
-                    onChange(config.copy(latestVersionCode = it.coerceAtLeast(1)))
+                    onChange(config.copy(latestVersionCode = it))
                 }
             }
         }

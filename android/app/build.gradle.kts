@@ -59,8 +59,8 @@ android {
         applicationId = "com.barshon.dak"
         minSdk = 26
         targetSdk = 36
-        versionCode = 43
-        versionName = "1.3.2"
+        versionCode = 44
+        versionName = "1.3.3"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -85,6 +85,12 @@ android {
             }
             isMinifyEnabled = true
             isShrinkResources = true
+            // Play Console native debug symbols (Unity libs): symbols
+            // ride inside the AAB, no separate upload, no size cost
+            // for users. Barshon's next-update request 2026-12-26.
+            ndk {
+                debugSymbolLevel = "FULL"
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
