@@ -499,6 +499,7 @@ fun ProfileModal(
     averageTricksPerRound: Float = 0f,
     favoritePartner: String = "",
     favoritePartnerMatches: Int = 0,
+    playerUid: String = "",
     isMandatorySetup: Boolean = false,
     onSave: (String, Int, Bitmap?, Boolean) -> Unit,
     onDismiss: () -> Unit,
@@ -751,6 +752,10 @@ fun ProfileModal(
                         }
                     }
                 }
+            }
+
+            if (!isMandatorySetup) {
+                PlayerUidRow(playerUid = playerUid)
             }
 
             // Custom Photo Hero Avatar (tap to pick from Gallery) + Remove Photo button
@@ -1118,6 +1123,97 @@ private fun PrivacyAdSettingsRow(onClick: () -> Unit) {
 }
 
 /**
+ * Player UID row (v46): stable local player ID (dak_…) with copy.
+ * Shown in Profile and Settings so it can be shared for support /
+ * friend lookup. Copy only — never editable.
+ */
+@Composable
+private fun PlayerUidRow(playerUid: String) {
+    val context = LocalContext.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF061B12))
+            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Player UID",
+                color = Color(0xFF9FB8AA),
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+            )
+            Text(
+                text = playerUid.ifBlank { "—" },
+                color = Color(0xFFE5F2EB),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (playerUid.isNotBlank()) {
+            Icon(
+                imageVector = Icons.Rounded.ContentCopy,
+                contentDescription = "Copy Player UID",
+                tint = DakColors.GoldSoft,
+                modifier = Modifier
+                    .size(18.dp)
+                    .clickable {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                            as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("Player UID", playerUid))
+                        Toast.makeText(context, "UID copied", Toast.LENGTH_SHORT).show()
+                    },
+            )
+        }
+    }
+}
+
+/**
+ * Ads diagnostics (v46): last AdMob load error code/message per
+ * placement, so a no-fill/limited-serving failure can be reported
+ * exactly instead of "ads don't show". Read-only, no identifiers.
+ */
+@Composable
+private fun AdsDiagnosticsRow() {
+    val errors by AdManager.lastAdLoadErrors.collectAsStateWithLifecycle()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF061B12))
+            .border(1.dp, DakColors.GoldWarm.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        Text(
+            text = "Ads status",
+            color = Color(0xFFE5F2EB),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            text = if (errors.isEmpty()) {
+                "No ad load error yet"
+            } else {
+                errors.values.joinToString("\n") {
+                    "${it.placement.label}: code ${it.code} — ${it.message}"
+                }
+            },
+            color = Color(0xFF9FB8AA),
+            fontSize = 10.sp,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
  * User report / feedback entry (Settings). Category + message, with an
  * optional contact left blank by default — nothing identifying is
  * attached automatically. Sends go to RTDB /feedback via
@@ -1271,6 +1367,7 @@ fun SettingsModal(
     rewardedThemeEnabled: Boolean = false,
     adConsentEnabled: Boolean = false,
     animationsEnabled: Boolean = true,
+    playerUid: String = "",
     botDifficulty: BotDifficultyPref = BotDifficultyPref.HARD,
     onAnimationsChange: (Boolean) -> Unit = {},
     onBotDifficultyChange: (BotDifficultyPref) -> Unit = {},
@@ -1916,6 +2013,10 @@ fun SettingsModal(
             }
 
             PrivacyPolicyLinkRow(onClick = { openPrivacyPolicyUrl(context) })
+
+            AdsDiagnosticsRow()
+
+            PlayerUidRow(playerUid = playerUid)
 
             FeedbackSection(language = appLanguage)
 
@@ -5607,6 +5708,16 @@ fun DailyChallengeModal(
                         .background(DakColors.GoldBright),
                 )
             }
+            Text(
+                text = if (dailyChallenge.isRewardClaimed) {
+                    "🎁 Reward claimed: +1 hour all premium themes"
+                } else {
+                    "🎁 Reward: +1 hour all premium themes"
+                },
+                color = DakColors.GoldSoft,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
             if (dailyChallenge.isCompleted) {
                 Text(
                     text = "✓ ${strings.dailyCompletedBadge}",

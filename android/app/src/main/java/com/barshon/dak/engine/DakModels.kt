@@ -327,10 +327,13 @@ data class DailyChallengeState(
     val progress: Int = 0,
     val completedStreak: Int = 0,
     val totalCompletedDays: Int = 0,
+    /** Day key whose completion reward was granted (once/day, v46). */
+    val rewardClaimedDayKey: String = "",
 ) {
     val target: Int get() = challenge.targetCount
     val clampedProgress: Int get() = progress.coerceIn(0, target)
     val isCompleted: Boolean get() = progress >= target
+    val isRewardClaimed: Boolean get() = isCompleted && rewardClaimedDayKey == dayKey
 }
 
 @Immutable

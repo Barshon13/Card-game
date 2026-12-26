@@ -533,6 +533,16 @@ class RemoteAdsManagerTest {
     }
 
     @Test
+    fun `ad retry delay backs off then caps and never stops`() {
+        assertEquals(30_000L, adRetryDelayMs(0))
+        assertEquals(60_000L, adRetryDelayMs(1))
+        assertEquals(120_000L, adRetryDelayMs(2))
+        // Beyond 3 attempts the delay stays capped (retries continue).
+        assertEquals(120_000L, adRetryDelayMs(3))
+        assertEquals(120_000L, adRetryDelayMs(50))
+    }
+
+    @Test
     fun `soft update snooze holds for same release and yields to newer`() {
         val now = 1_700_000_000_000L
         val until = now + 3L * 24 * 60 * 60 * 1000

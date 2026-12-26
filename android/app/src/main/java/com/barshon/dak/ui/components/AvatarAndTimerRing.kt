@@ -384,6 +384,25 @@ fun DealerBadge(modifier: Modifier = Modifier) {
     }
 }
 
+/** Partner (emerald) vs Opponent (rose) identity chip (v46). */
+@Composable
+private fun TeamIdentityChip(isPartner: Boolean) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (isPartner) Color(0xFF065F46) else Color(0xFF881337))
+            .padding(horizontal = 5.dp, vertical = 1.dp),
+    ) {
+        Text(
+            text = if (isPartner) "Partner" else "Opponent",
+            color = if (isPartner) Color(0xFFA7F3D0) else Color(0xFFFECDD3),
+            fontSize = 8.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+        )
+    }
+}
+
 @Composable
 fun OpponentSeatBadge(
     seat: SeatId,
@@ -402,6 +421,8 @@ fun OpponentSeatBadge(
     pingMs: Int? = null,
     isPaused: Boolean = false,
     showPlusOneBadge: Boolean = false,
+    /** v46 team identity: true = Partner (emerald), false = Opponent (rose). */
+    isPartner: Boolean = false,
     isTopSeat: Boolean = seat == SeatId.NORTH,
     isLeftSeat: Boolean = seat == SeatId.WEST,
     panelColors: ThemePanelColors = tableThemePanelColors(TableTheme.LIQUID_GLASS),
@@ -449,6 +470,7 @@ fun OpponentSeatBadge(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = 96.dp),
                     )
+                    TeamIdentityChip(isPartner = isPartner)
                     if (teamTarget != null) {
                         TrickTargetChip(won = teamTricksWon, target = teamTarget)
                     }
@@ -509,6 +531,7 @@ fun OpponentSeatBadge(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = 60.dp),
                     )
+                    TeamIdentityChip(isPartner = isPartner)
                     if (teamTarget != null) {
                         Spacer(modifier = Modifier.height(2.dp))
                         TrickTargetChip(won = teamTricksWon, target = teamTarget)

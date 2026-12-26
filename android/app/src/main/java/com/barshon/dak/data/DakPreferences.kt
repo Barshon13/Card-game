@@ -112,6 +112,9 @@ data class DakUserPrefs(
         get() = if (matchesPlayed <= 0) 0 else kotlin.math.round((matchesWon * 100f) / matchesPlayed).toInt().coerceIn(0, 100)
 }
 
+/** Daily-mission completion reward: +1h premium theme time (v46). */
+const val DAILY_REWARD_THEME_MS: Long = 60L * 60L * 1000L
+
 class DakPreferencesRepository(private val context: Context) {
 
     private val syncSessionPrefs: SharedPreferences by lazy {
@@ -189,6 +192,7 @@ class DakPreferencesRepository(private val context: Context) {
         val DAILY_CHALLENGE_STREAK = intPreferencesKey("daily_challenge_streak")
         val DAILY_CHALLENGE_LAST_COMPLETED_DAY = stringPreferencesKey("daily_challenge_last_completed_day")
         val DAILY_CHALLENGE_TOTAL_COMPLETED = intPreferencesKey("daily_challenge_total_completed")
+        val DAILY_REWARD_CLAIMED_DAY = stringPreferencesKey("daily_reward_claimed_day")
         val SELECTED_TABLE_THEME = stringPreferencesKey("selected_table_theme")
         val V21_THEME_MIGRATED = booleanPreferencesKey("v21_theme_migrated")
         val TIMED_THEME_UNLOCKS_JSON = stringPreferencesKey("timed_theme_unlocks_json")
@@ -299,6 +303,7 @@ class DakPreferencesRepository(private val context: Context) {
             progress = todayProgress,
             completedStreak = activeDailyStreak,
             totalCompletedDays = p.safe(Keys.DAILY_CHALLENGE_TOTAL_COMPLETED) ?: 0,
+            rewardClaimedDayKey = p.safe(Keys.DAILY_REWARD_CLAIMED_DAY).orEmpty(),
         )
 
         return DakUserPrefs(
@@ -757,6 +762,26 @@ class DakPreferencesRepository(private val context: Context) {
                 prefs[Keys.DAILY_CHALLENGE_STREAK] = nextStreak
                 prefs[Keys.DAILY_CHALLENGE_LAST_COMPLETED_DAY] = todayKey
                 prefs[Keys.DAILY_CHALLENGE_TOTAL_COMPLETED] = (prefs.safe(Keys.DAILY_CHALLENGE_TOTAL_COMPLETED) ?: 0) + 1
+
+                // Completion reward (v46), once per day: +1 hour on
+                // every premium table theme (same timed-unlock economy
+                // as rewarded ads). Guarded by the claimed-day key in
+                // the same edit, so it can never double-grant.
+                if (prefs.safe(Keys.DAILY_REWARD_CLAIMED_DAY).orEmpty() != todayKey) {
+                    prefs[Keys.DAILY_REWARD_CLAIMED_DAY] = todayKey
+                    val nowMs = System.currentTimeMillis()
+                    val existing = parseTimedThemeUnlocksJson(
+                        prefs.safe(Keys.TIMED_THEME_UNLOCKS_JSON),
+                    )
+                    val extended = existing.toMutableMap()
+                    TableTheme.entries.filter { it.isPremium }.forEach { theme ->
+                        val from = maxOf(nowMs, existing[theme] ?: 0L)
+                        extended[theme] = from + DAILY_REWARD_THEME_MS
+                    }
+                    prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = JSONObject().apply {
+                        extended.forEach { (t, exp) -> put(t.name, exp) }
+                    }.toString()
+                }
             }
         }
     }

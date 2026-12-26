@@ -50,6 +50,44 @@ fun RewardedUnavailableReason.userMessage(
     -> strings.adLoadFailToast
     RewardedUnavailableReason.COOLDOWN -> strings.adCooldownToast
     RewardedUnavailableReason.DAILY_CAP -> strings.adDailyCapToast
+}.let { base ->
+    // Diagnostics (v46): a load/show failure toast carries the exact
+    // AdMob error code (e.g. 3 = no fill) so it can be reported as-is.
+    if (this == RewardedUnavailableReason.LOAD_FAILED ||
+        this == RewardedUnavailableReason.SHOW_FAILED
+    ) {
+        AdManager.lastAdLoadErrors.value[AdPlacement.REWARDED]
+            ?.let { "$base (code ${it.code})" } ?: base
+    } else {
+        base
+    }
+}
+
+/** Ad placement a load error belongs to (diagnostics, v46). */
+enum class AdPlacement(val label: String) {
+    BANNER("banner"),
+    INTERSTITIAL("interstitial"),
+    REWARDED("rewarded"),
+}
+
+/** Last AdMob load/show error for one placement (diagnostics, v46). */
+data class AdLoadErrorInfo(
+    val placement: AdPlacement,
+    val code: Int,
+    val message: String,
+)
+
+/**
+ * Retry delay after the [attempt]-th consecutive fullscreen load failure
+ * (0-based): 30s -> 60s -> 120s, then capped at 120s. Retries do NOT
+ * stop after a fixed number of attempts — a no-fill streak (new
+ * mediation, limited serving) must recover on its own while the app is
+ * in use, at most one request every two minutes per placement.
+ */
+fun adRetryDelayMs(attempt: Int): Long = when {
+    attempt <= 0 -> 30_000L
+    attempt == 1 -> 60_000L
+    else -> 120_000L
 }
 
 /**
@@ -285,6 +323,39 @@ object AdManager {
 
     @Volatile
     private var rewardedRetryAttempt: Int = 0
+
+    private val _lastAdLoadErrors =
+        MutableStateFlow<Map<AdPlacement, AdLoadErrorInfo>>(emptyMap())
+
+    /**
+     * Last AdMob load/show error per placement (v46 diagnostics), shown
+     * in Settings and as a toast suffix. Cleared per placement on the
+     * next successful load. Empty map = no failure seen this process.
+     */
+    val lastAdLoadErrors: StateFlow<Map<AdPlacement, AdLoadErrorInfo>> =
+        _lastAdLoadErrors.asStateFlow()
+
+    /** Records a load/show failure for [placement] (banner calls this too). */
+    fun recordAdLoadError(placement: AdPlacement, code: Int, message: String) {
+        _lastAdLoadErrors.value = _lastAdLoadErrors.value +
+            (placement to AdLoadErrorInfo(placement, code, message.take(160)))
+    }
+
+    /** Clears [placement]'s recorded error after a successful load. */
+    fun recordAdLoadSuccess(placement: AdPlacement) {
+        if (placement in _lastAdLoadErrors.value) {
+            _lastAdLoadErrors.value = _lastAdLoadErrors.value - placement
+        }
+    }
+
+    @Volatile
+    private var interstitialRetryAttempt: Int = 0
+
+    @Volatile
+    private var interstitialRetryRunnable: Runnable? = null
+
+    @Volatile
+    private var rewardedRetryRunnable: Runnable? = null
 
     /**
      * Initializes `MobileAds` ONLY when both `ConsentManager.canRequestAds(context)` and `cfg.admobEnabled` are true.
@@ -528,16 +599,24 @@ object AdManager {
                         override fun onAdLoaded(ad: InterstitialAd) {
                             interstitialAd = ad
                             isLoadingInterstitial = false
+                            interstitialRetryAttempt = 0
+                            recordAdLoadSuccess(AdPlacement.INTERSTITIAL)
                             Log.d(TAG, "Interstitial ad preloaded for $adUnitId")
                         }
 
                         override fun onAdFailedToLoad(loadAdError: LoadAdError) {
                             interstitialAd = null
                             isLoadingInterstitial = false
+                            recordAdLoadError(
+                                AdPlacement.INTERSTITIAL,
+                                loadAdError.code,
+                                loadAdError.message,
+                            )
                             Log.w(
                                 TAG,
                                 "Interstitial failed to load: code=${loadAdError.code}, msg=${loadAdError.message}",
                             )
+                            scheduleInterstitialRetry()
                         }
                     },
                 )
@@ -549,6 +628,31 @@ object AdManager {
         } else {
             mainHandler.post(loadBlock)
         }
+    }
+
+    /**
+     * Backoff retry after an interstitial load failure (v46; previously
+     * a failed preload stayed dead until the next match-over tap).
+     * Same schedule as rewarded: 30s -> 60s -> 120s capped, continuing
+     * while the app is in use. One pending retry at a time; every gate
+     * is re-checked at fire time by [preloadInterstitial].
+     */
+    private fun scheduleInterstitialRetry() {
+        val context = appContextRef ?: return
+        interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        val delayMs = adRetryDelayMs(interstitialRetryAttempt)
+        interstitialRetryAttempt++
+        val retry = Runnable {
+            interstitialRetryRunnable = null
+            val cfg = RemoteAdsManager.config.value
+            if (RemoteAdsManager.configLoaded.value && cfg.isInterstitialEnabled &&
+                ConsentManager.canRequestAds(context)
+            ) {
+                preloadInterstitial(context, cfg.interstitialAdUnitId)
+            }
+        }
+        interstitialRetryRunnable = retry
+        mainHandler.postDelayed(retry, delayMs)
     }
 
     /**
@@ -629,6 +733,7 @@ object AdManager {
             }
 
             override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                recordAdLoadError(AdPlacement.INTERSTITIAL, adError.code, adError.message)
                 Log.w(TAG, "Interstitial failed to show: code=${adError.code}, msg=${adError.message}")
                 _isFullscreenAdShowing.value = false
                 finishOnce()
@@ -703,6 +808,7 @@ object AdManager {
                             isLoadingRewarded = false
                             rewardedLoadFailed = false
                             rewardedRetryAttempt = 0
+                            recordAdLoadSuccess(AdPlacement.REWARDED)
                             _isRewardedAdReady.value = true
                             Log.d(TAG, "Rewarded video ad preloaded for $adUnitId")
                         }
@@ -712,6 +818,11 @@ object AdManager {
                             isLoadingRewarded = false
                             rewardedLoadFailed = true
                             _isRewardedAdReady.value = false
+                            recordAdLoadError(
+                                AdPlacement.REWARDED,
+                                loadAdError.code,
+                                loadAdError.message,
+                            )
                             Log.w(
                                 TAG,
                                 "Rewarded ad failed to load: code=${loadAdError.code}, msg=${loadAdError.message}",
@@ -730,23 +841,28 @@ object AdManager {
         }
     }
 
-    /** Bounded backoff retry after a rewarded load failure (30s → 60s → 120s). */
+    /**
+     * Backoff retry after a rewarded load failure: 30s -> 60s -> 120s
+     * capped, continuing beyond 3 attempts while the app is in use
+     * (v46 — a no-fill streak must recover by itself, not stay dead
+     * until the next tap). One pending retry at a time.
+     */
     private fun scheduleRewardedRetry() {
         val context = appContextRef ?: return
-        val delayMs = when (rewardedRetryAttempt) {
-            0 -> 30_000L
-            1 -> 60_000L
-            else -> 120_000L
-        }
-        rewardedRetryAttempt = (rewardedRetryAttempt + 1).coerceAtMost(3)
-        mainHandler.postDelayed({
+        rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        val delayMs = adRetryDelayMs(rewardedRetryAttempt)
+        rewardedRetryAttempt++
+        val retry = Runnable {
+            rewardedRetryRunnable = null
             val cfg = RemoteAdsManager.config.value
             if (RemoteAdsManager.configLoaded.value && cfg.isRewardedEnabled &&
                 ConsentManager.canRequestAds(context)
             ) {
                 preloadRewardedAd(context, cfg.rewardedAdUnitId)
             }
-        }, delayMs)
+        }
+        rewardedRetryRunnable = retry
+        mainHandler.postDelayed(retry, delayMs)
     }
 
     /**
@@ -827,6 +943,8 @@ object AdManager {
                 cfg.isRewardedEnabled && ConsentManager.canRequestAds(activity)
             ) {
                 rewardedRetryAttempt = 0
+                rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                rewardedRetryRunnable = null
                 preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
             }
             onUnavailable(reason ?: RewardedUnavailableReason.NOT_LOADED_YET)
@@ -863,6 +981,7 @@ object AdManager {
             }
 
             override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                recordAdLoadError(AdPlacement.REWARDED, adError.code, adError.message)
                 Log.w(TAG, "Rewarded ad failed to show: code=${adError.code}, msg=${adError.message}")
                 _isFullscreenAdShowing.value = false
                 preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)

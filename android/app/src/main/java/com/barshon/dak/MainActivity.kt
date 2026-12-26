@@ -823,6 +823,7 @@ fun DakGameRoot(
                     rewardedThemeEnabled = rewardedAdsEnabled,
                     adConsentEnabled = adConsentEnabled,
                     animationsEnabled = animationsEnabled,
+                    playerUid = userPrefs.playerId,
                     botDifficulty = botDifficulty,
                     onAnimationsChange = { enabled ->
                         animationsOverride = enabled
@@ -1079,6 +1080,7 @@ fun DakGameRoot(
                 averageTricksPerRound = state.averageTricksPerRound,
                 favoritePartner = state.favoritePartner,
                 favoritePartnerMatches = state.favoritePartnerMatchCount,
+                playerUid = userPrefs.playerId,
                 isMandatorySetup = false,
                 onSave = { name, avatar, customBmp, removePhoto ->
                     viewModel.updateProfile(name, avatar, customBmp, removePhoto)

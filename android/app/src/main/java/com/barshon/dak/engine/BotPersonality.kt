@@ -21,11 +21,14 @@ object BotPersonality {
         val hesitation: Float,   // chance of a long think on hard spots
     )
 
+    // v46: tempos clustered tightly (was 0.82-1.15) — per-seat flavour
+    // stays, but the table pace feels consistent instead of one bot
+    // snapping and the next stalling.
     private val personalities = listOf(
-        Personality(tempo = 0.82f, chattiness = 0.5f, hesitation = 0.06f),  // brisk, quiet
-        Personality(tempo = 1.15f, chattiness = 1.0f, hesitation = 0.16f),  // chatty, deliberate
-        Personality(tempo = 1.0f, chattiness = 0.75f, hesitation = 0.10f),  // steady
-        Personality(tempo = 0.92f, chattiness = 0.35f, hesitation = 0.20f), // quiet, sometimes deep in thought
+        Personality(tempo = 0.95f, chattiness = 0.5f, hesitation = 0.03f),
+        Personality(tempo = 1.05f, chattiness = 1.0f, hesitation = 0.06f),
+        Personality(tempo = 1.0f, chattiness = 0.75f, hesitation = 0.04f),
+        Personality(tempo = 0.98f, chattiness = 0.35f, hesitation = 0.07f),
     )
 
     fun forSeat(seatIndex: Int): Personality =
@@ -47,24 +50,29 @@ object BotPersonality {
     ): Long {
         val p = forSeat(seatIndex)
         if (legalCount <= 1 && phase == GamePhase.TRICK_PLAY) {
-            return (random.nextLong(240L, 520L) * p.tempo).toLong().coerceIn(180L, 900L)
+            // Forced move: still paced to the card-throw animation
+            // (~450ms) so it never feels like an instant snap.
+            return (random.nextLong(420L, 640L) * p.tempo).toLong().coerceIn(400L, 720L)
         }
         val base = when (phase) {
-            GamePhase.BIDDING -> 780.0
-            GamePhase.HIDE_TRUMP -> 850.0
-            GamePhase.TRICK_PLAY -> 640.0
-            else -> 500.0
+            GamePhase.BIDDING -> 760.0
+            GamePhase.HIDE_TRUMP -> 820.0
+            GamePhase.TRICK_PLAY -> 700.0
+            else -> 600.0
         }
-        val choiceFactor = 1.0 + (legalCount.coerceIn(2, 13) - 2) * 0.045
+        val choiceFactor = 1.0 + (legalCount.coerceIn(2, 13) - 2) * 0.018
         // Box-Muller gaussian -> log-normal multiplier, median 1.
         val u1 = random.nextDouble(1e-9, 1.0)
         val u2 = random.nextDouble(0.0, 1.0)
         val gauss = kotlin.math.sqrt(-2.0 * ln(u1)) *
             kotlin.math.cos(2.0 * Math.PI * u2)
-        var ms = base * choiceFactor * p.tempo * exp(gauss * 0.38)
-        if (random.nextFloat() < p.hesitation) ms *= random.nextDouble(1.7, 2.6)
-        if (difficulty == BotDifficulty.EASY) ms *= 1.12 // thinks a bit longer, still errs
-        return ms.toLong().coerceIn(300L, 3_400L)
+        // v46: narrow log-normal spread (sigma 0.38 -> 0.15) and a mild
+        // hesitation bump — consistent smooth tempo, no 300ms snaps
+        // next to 3.4s stalls.
+        var ms = base * choiceFactor * p.tempo * exp(gauss * 0.15)
+        if (random.nextFloat() < p.hesitation) ms *= random.nextDouble(1.3, 1.6)
+        if (difficulty == BotDifficulty.EASY) ms *= 1.06
+        return ms.toLong().coerceIn(480L, 1_800L)
     }
 
     enum class Moment {

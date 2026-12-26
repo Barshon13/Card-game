@@ -262,6 +262,11 @@ fun GameTableScreen(
     val visibleBidBubbles = remember(state.roundNumber) { mutableStateMapOf<SeatId, BidEntry>() }
     val shownBidKeys = remember(state.roundNumber) { mutableSetOf<String>() }
     val bidExpiryScope = rememberCoroutineScope()
+    // Overlay clear (v46): bid bubbles never linger into trick play
+    // overlapping reactions/badges.
+    LaunchedEffect(state.phase) {
+        if (state.phase != GamePhase.BIDDING) visibleBidBubbles.clear()
+    }
     LaunchedEffect(state.roundNumber, state.bids) {
         state.bids.forEach { (seat, entry) ->
             val bidKey = "${state.roundNumber}-${seat.name}-${entry.action.name}-${entry.amount}-${entry.isAutoSeven}"
@@ -376,10 +381,12 @@ fun GameTableScreen(
                 )
             }
 
-            // 2. Scoreboard Pill (X | Y • Target N)
+            // 2. Scoreboard Pill (You+Partner | Opponents • Target N) —
+            // v46: never bare X/Y, own team first in emerald, opponents
+            // in rose, whichever seat/team the local player holds.
             val scoreboardInteraction = remember { MutableInteractionSource() }
-            val scoreX = state.cumulativePoints[TeamId.X] ?: 0
-            val scoreY = state.cumulativePoints[TeamId.Y] ?: 0
+            val scoreOwn = state.cumulativePoints[bottomSeat.team] ?: 0
+            val scoreOpp = state.cumulativePoints[bottomSeat.team.opposite()] ?: 0
             val targetPts = state.matchTargetScore.coerceIn(15, 500)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -405,13 +412,20 @@ fun GameTableScreen(
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
-                    text = "${strings.num(scoreX)} | ${strings.num(scoreY)}",
-                    color = panelColors.ink,
+                    text = "You+Partner ${strings.num(scoreOwn)}",
+                    color = Color(0xFF34D399),
                     style = DakTabularStyle,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "| Opp ${strings.num(scoreOpp)}",
+                    color = Color(0xFFFB7185),
+                    style = DakTabularStyle,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
+                    maxLines = 1,
                 )
                 Text(
                     text = "(${strings.targetShortLabel} ${strings.num(targetPts)})",
@@ -865,6 +879,7 @@ fun GameTableScreen(
                         pingMs = pingFor(topSeat),
                         isPaused = state.isPaused,
                         showPlusOneBadge = state.trickResolution?.sweeping == true && state.trickResolution.winnerSeat == topSeat,
+                        isPartner = true,
                         isTopSeat = true,
                         isLeftSeat = false,
                         panelColors = panelColors,
@@ -892,6 +907,7 @@ fun GameTableScreen(
                         pingMs = pingFor(leftSeat),
                         isPaused = state.isPaused,
                         showPlusOneBadge = state.trickResolution?.sweeping == true && state.trickResolution.winnerSeat == leftSeat,
+                        isPartner = false,
                         isTopSeat = false,
                         isLeftSeat = true,
                         panelColors = panelColors,
@@ -919,6 +935,7 @@ fun GameTableScreen(
                         pingMs = pingFor(rightSeat),
                         isPaused = state.isPaused,
                         showPlusOneBadge = state.trickResolution?.sweeping == true && state.trickResolution.winnerSeat == rightSeat,
+                        isPartner = false,
                         isTopSeat = false,
                         isLeftSeat = false,
                         panelColors = panelColors,
@@ -939,6 +956,7 @@ fun GameTableScreen(
                         trump = state.trump,
                         trickResolution = state.trickResolution,
                         teamNames = state.teamNames,
+                        localTeam = bottomSeat.team,
                         animationsEnabled = animationsEnabled,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -1159,9 +1177,14 @@ fun GameTableScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.widthIn(max = 78.dp),
                         )
-                        teamTargetFor(bottomSeat.team)?.let { target ->
+                        run {
+                            val target = teamTargetFor(bottomSeat.team)
                             Text(
-                                text = "${strings.num(state.roundTricksWon[bottomSeat.team] ?: 0)}/${strings.num(target)}",
+                                text = if (target != null) {
+                                    "You • ${strings.num(state.roundTricksWon[bottomSeat.team] ?: 0)}/${strings.num(target)}"
+                                } else {
+                                    "You"
+                                },
                                 color = Color(0xFF9ED0B6),
                                 style = DakTabularStyle,
                                 fontSize = 9.5.sp,
@@ -1750,6 +1773,7 @@ private fun CenterTrickStage(
     trump: TrumpState,
     trickResolution: TrickResolution?,
     teamNames: Map<TeamId, String>,
+    localTeam: TeamId = TeamId.X,
     animationsEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
@@ -1824,15 +1848,22 @@ private fun CenterTrickStage(
         val throwDyTop = (maxHeight.value * 0.44f).coerceIn(105f, 140f)
         val throwDyBottom = (maxHeight.value * 0.54f).coerceIn(130f, 170f)
 
-        // Subtle center felt Q K A watermark
-        Text(
-            text = "Q  K  A",
-            color = Color(0xFFE9FFF3).copy(alpha = 0.08f),
-            fontSize = 36.sp,
-            fontWeight = FontWeight.Black,
-            letterSpacing = 6.sp,
-            maxLines = 1,
-        )
+        // Subtle center felt Q K A watermark — ONLY on an empty felt
+        // (v46): it used to ghost through trick cards and the +1 badge.
+        AnimatedVisibility(
+            visible = deduplicatedPlays.isEmpty() && trickResolution == null && !isDealing,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(120)),
+        ) {
+            Text(
+                text = "Q  K  A",
+                color = Color(0xFFE9FFF3).copy(alpha = 0.07f),
+                fontSize = 36.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 6.sp,
+                maxLines = 1,
+            )
+        }
 
         // Central 3D stacked dealing deck + curved GPU flying deal cards
         if (isDealing && remainingDeckCount > 0) {
@@ -2149,7 +2180,10 @@ private fun CenterTrickStage(
             )
         }
 
-        // "+1 [Winning Team]" badge dead-center during hold before sweep
+        // "+1 [Winning Team]" badge dead-center during hold before sweep.
+        // Keyed by the winning card (v46) so a previous trick's badge
+        // can never ghost into the next one.
+        key(trickResolution?.winningCardId ?: "none") {
         AnimatedVisibility(
             visible = trickResolution != null && !trickResolution.sweeping,
             enter = fadeIn(tween(150)) + scaleIn(
@@ -2163,14 +2197,19 @@ private fun CenterTrickStage(
             modifier = Modifier.zIndex(36f),
         ) {
             if (trickResolution != null) {
-                val teamLabel = teamNames[trickResolution.winningTeam] ?: "Team ${trickResolution.winningTeam.name}"
+                val ownTeamWon = trickResolution.winningTeam == localTeam
+                val teamLabel = if (ownTeamWon) "You+Partner" else "Opponents"
                 Box(
                     modifier = Modifier
                         .widthIn(max = 200.dp)
                         .shadow(12.dp, RoundedCornerShape(50))
                         .clip(RoundedCornerShape(50))
                         .background(Color.White)
-                        .border(2.dp, Color(0xFF10B981), RoundedCornerShape(50))
+                        .border(
+                            2.dp,
+                            if (ownTeamWon) Color(0xFF10B981) else Color(0xFFF43F5E),
+                            RoundedCornerShape(50),
+                        )
                         .padding(horizontal = 14.dp, vertical = 4.dp),
                 ) {
                     Text(
@@ -2183,6 +2222,7 @@ private fun CenterTrickStage(
                     )
                 }
             }
+        }
         }
     }
 }
