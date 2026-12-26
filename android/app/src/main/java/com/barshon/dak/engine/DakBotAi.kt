@@ -496,11 +496,11 @@ object DakBotAi {
 
     /**
      * Bot bid evaluation (cap 10 and trump rules unchanged):
-     * - Opening (no bid yet): a truly strong hand opens at its strength —
-     *   safe-9 opens 9, exceptional safe-10 opens 10 — so in this
-     *   one-cycle auction the contract cannot be stolen cheaply. Ordinary
-     *   playable hands still open 7 (8 when very strong), and the
-     *   mandatory-7 floor still applies.
+     * - Opening (no bid yet): jump openings are -EV in simulation, so
+     *   openings stay sane — ordinary playable hands open 7, very strong
+     *   hands open 8, and only an exceptional safe-10 hand opens 9.
+     *   The mandatory-7 floor still applies, and 10 is reached only by
+     *   overcalling, never by a jump opening.
      * - Overcalling an opponent: allowed with a one-trick safety margin
      *   (maxSafeBid >= min+1), or exactly at the minimum when the hand is
      *   exceptional, when acting last with full information, or when the
