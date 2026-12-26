@@ -49,7 +49,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -63,6 +65,7 @@ import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
+import kotlinx.coroutines.launch
 
 /** Dak Admin — Barshon's private control app. NOT for Play Store, never share. */
 const val ADMIN_UID = "mtdNbsRRNSTqEArYNyGWZd6SQS82"
@@ -393,6 +396,11 @@ private enum class Tab(val icon: String, val label: String) {
 @Composable
 private fun AdminHome(auth: FirebaseAuth) {
     val db = remember { FirebaseDatabase.getInstance(DATABASE_URL) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var githubTokenSaved by remember { mutableStateOf(GithubTokenStore.hasToken(context)) }
+    var firebaseStatus by remember { mutableStateOf<String?>(null) }
+    var githubStatus by remember { mutableStateOf<String?>(null) }
     var tab by remember { mutableStateOf(Tab.DASH) }
     var config by remember { mutableStateOf(AdminConfig()) }
     var configLoaded by remember { mutableStateOf(false) }
@@ -555,10 +563,51 @@ private fun AdminHome(auth: FirebaseAuth) {
     }
 
     fun save() {
+        // Save goes to BOTH places: Firebase RTDB /adminConfig (live)
+        // and GitHub remote-ads.json (fallback Dak reads if Firebase
+        // is unreachable). Each result is shown separately.
         saving = true; status = null
+        firebaseStatus = "Firebase: সংরক্ষণ হচ্ছে…"
+        githubStatus = "GitHub: সংরক্ষণ হচ্ছে…"
+        var firebaseDone = false
+        var githubDone = false
+        var firebaseOk = false
+        var githubOk = false
+        fun maybeFinish() {
+            if (!firebaseDone || !githubDone) return
+            saving = false
+            status = when {
+                firebaseOk && githubOk -> "✓ দুই জায়গাতেই সংরক্ষিত — Firebase + GitHub"
+                firebaseOk -> "⚠ Firebase-এ হয়েছে, GitHub-এ হয়নি — নিচে দেখো"
+                githubOk -> "⚠ GitHub-এ হয়েছে, Firebase-এ হয়নি — নিচে দেখো"
+                else -> "✗ Save হয়নি — নিচে দেখো"
+            }
+        }
         db.getReference("adminConfig").setValue(config.toMap())
-            .addOnSuccessListener { saving = false; status = "✓ সংরক্ষিত — app-এ সঙ্গে সঙ্গে চালু" }
-            .addOnFailureListener { e -> saving = false; status = "Save হয়নি: ${e.message}" }
+            .addOnSuccessListener {
+                firebaseDone = true; firebaseOk = true
+                firebaseStatus = "✓ Firebase: সংরক্ষিত — app-এ সঙ্গে সঙ্গে চালু"
+                maybeFinish()
+            }
+            .addOnFailureListener { e ->
+                firebaseDone = true; firebaseOk = false
+                firebaseStatus = "Firebase: Save হয়নি: ${e.message}"
+                maybeFinish()
+            }
+        val token = GithubTokenStore.loadToken(context)
+        if (token.isNullOrBlank()) {
+            githubDone = true; githubOk = false
+            githubStatus = "GitHub: token দেওয়া নেই — Control-এ token বসালে remote-ads.json-ও আপডেট হবে"
+            maybeFinish()
+        } else {
+            val snapshot = config
+            scope.launch {
+                val result = syncRemoteAdsToGithub(token, snapshot)
+                githubDone = true; githubOk = result.success
+                githubStatus = result.message
+                maybeFinish()
+            }
+        }
     }
 
     val now = System.currentTimeMillis()
@@ -577,7 +626,7 @@ private fun AdminHome(auth: FirebaseAuth) {
             Column(Modifier.weight(1f)) {
                 Text("♠ DAK ADMIN", fontSize = 21.sp, fontWeight = FontWeight.Black, color = Gold, letterSpacing = 2.sp)
                 Text(
-                    (if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে") + " · Admin v2",
+                    (if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে") + " · Admin v3",
                     fontSize = 12.sp,
                     color = if (config.maintenanceEnabled) Danger else Color(0xFF4ADE80),
                 )
@@ -593,7 +642,17 @@ private fun AdminHome(auth: FirebaseAuth) {
             ) {
                 status?.let { msg ->
                     GlassCard(Modifier.fillMaxWidth()) {
-                        Text(msg, color = if (msg.startsWith("✓")) Color(0xFF4ADE80) else Danger, fontSize = 13.sp)
+                        Text(
+                            msg,
+                            color = when {
+                                msg.startsWith("✓") -> Color(0xFF4ADE80)
+                                msg.startsWith("⚠") -> GoldSoft
+                                else -> Danger
+                            },
+                            fontSize = 13.sp,
+                        )
+                        firebaseStatus?.let { Text(it, color = Muted, fontSize = 12.sp) }
+                        githubStatus?.let { Text(it, color = Muted, fontSize = 12.sp) }
                     }
                 }
                 when (tab) {
@@ -608,6 +667,18 @@ private fun AdminHome(auth: FirebaseAuth) {
                     Tab.CONTROL -> ControlTab(
                         config = config, configLoaded = configLoaded,
                         saving = saving, status = status,
+                        firebaseStatus = firebaseStatus, githubStatus = githubStatus,
+                        githubTokenSaved = githubTokenSaved,
+                        onSaveGithubToken = { token ->
+                            GithubTokenStore.saveToken(context, token)
+                            githubTokenSaved = true
+                            githubStatus = "✓ GitHub token এই ফোনে সংরক্ষিত — পরের Save থেকে remote-ads.json-ও যাবে"
+                        },
+                        onClearGithubToken = {
+                            GithubTokenStore.clearToken(context)
+                            githubTokenSaved = false
+                            githubStatus = "GitHub token মুছে ফেলা হয়েছে"
+                        },
                         onChange = { config = it }, onSave = { save() },
                     )
                     Tab.INBOX -> InboxTab(
@@ -882,8 +953,13 @@ private fun TextField(label: String, value: String, onChange: (String) -> Unit) 
 @Composable
 private fun ControlTab(
     config: AdminConfig, configLoaded: Boolean, saving: Boolean,
-    status: String?, onChange: (AdminConfig) -> Unit, onSave: () -> Unit,
+    status: String?,
+    firebaseStatus: String?, githubStatus: String?,
+    githubTokenSaved: Boolean,
+    onSaveGithubToken: (String) -> Unit, onClearGithubToken: () -> Unit,
+    onChange: (AdminConfig) -> Unit, onSave: () -> Unit,
 ) {
+    var githubTokenInput by remember { mutableStateOf("") }
     if (!configLoaded) Text("লোড হচ্ছে…", color = Muted)
 
     GlassCard(Modifier.fillMaxWidth()) {
@@ -958,14 +1034,50 @@ private fun ControlTab(
         TextField("Rewarded", config.rewardedAdUnitId) { onChange(config.copy(rewardedAdUnitId = it)) }
     }
 
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🐙", "GitHub sync")
+        Text(
+            "Save করলে Firebase-এর সঙ্গে GitHub-এর remote-ads.json-ও আপডেট হবে। " +
+                "Token শুধু এই ফোনে encrypted থাকে, কোথাও পাঠানো হয় না। " +
+                "Fine-grained token-এ শুধু Card-game repo-র Contents read/write দিলেই চলবে।",
+            color = Muted, fontSize = 13.sp,
+        )
+        if (githubTokenSaved) {
+            Text("✓ Token এই ফোনে আছে", color = Color(0xFF4ADE80), fontSize = 14.sp)
+            OutlinedButton(onClick = onClearGithubToken) {
+                Text("Token মুছে ফেলো", color = Danger)
+            }
+        } else {
+            OutlinedTextField(
+                value = githubTokenInput,
+                onValueChange = { githubTokenInput = it },
+                label = { Text("GitHub token") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(
+                enabled = githubTokenInput.isNotBlank(),
+                onClick = {
+                    onSaveGithubToken(githubTokenInput.trim())
+                    githubTokenInput = ""
+                },
+            ) {
+                Text("Token এই ফোনে রাখো", color = GoldSoft)
+            }
+        }
+    }
+
     Button(
         enabled = !saving && configLoaded, onClick = onSave,
         modifier = Modifier.fillMaxWidth().height(54.dp),
         shape = RoundedCornerShape(16.dp),
     ) {
-        Text(if (saving) "সংরক্ষণ হচ্ছে…" else "💾 সংরক্ষণ করো", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+        Text(if (saving) "সংরক্ষণ হচ্ছে…" else "💾 সংরক্ষণ করো (Firebase + GitHub)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
     }
     status?.let { Text(it, color = GoldSoft, fontSize = 14.sp) }
+    firebaseStatus?.let { Text(it, color = Muted, fontSize = 13.sp) }
+    githubStatus?.let { Text(it, color = Muted, fontSize = 13.sp) }
 }
 
 // ── Inbox: feedback + crashes ───────────────────────────────────
