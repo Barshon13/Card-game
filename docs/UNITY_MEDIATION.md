@@ -68,3 +68,38 @@ inert and AdMob serves exactly as before. Real ads stay ON.
   etc. like AdMob — add Unity as a data-sharing partner in the Play
   Data safety form and privacy page before the mediated build ships
   to Production.
+
+---
+
+# Meta Audience Network mediation (via AdMob) — setup
+
+Also approved 2026-12-26. App side done: Google's Meta adapter
+6.19.0.0 (built/tested against play-services-ads 23.6.0, bundles the
+Audience Network SDK) is in `android/app/build.gradle.kts`. Bidding
+only, no app code/manifest/test IDs needed; inert until the mapping
+below exists.
+
+## Barshon's steps
+1. **Meta Business Manager** (business.facebook.com): create/use a
+   business account → **Monetization Manager** → create a property
+   for Dak (Android, package `com.barshon.dak`, Play Store link).
+2. Set up the **payment account** (payout method + tax) when prompted.
+3. Choose mediation platform **Google AdMob** (not LevelPlay).
+4. Create placements, one per format: Banner, Interstitial, Rewarded.
+   Note each **Placement ID** (looks like `1234567890_1234567890`).
+5. **AdMob** → Mediation → open each mediation group (same 3 groups
+   as Unity) → **Ad Sources → Bidding → Add ad source → Meta Audience
+   Network** → sign the bidding partnership → **Add mapping** → enter
+   that format's Meta **Placement ID** → Save.
+6. AdMob → **Privacy & messaging**: add **Meta** to the European and
+   US state regulations ad partners lists (Meta uses Additional
+   Consent, not the IAB vendor list).
+7. Add Meta's line to https://barshon.me/app-ads.txt (Monetization
+   Manager shows it), keeping the AdMob + Unity lines.
+8. Testing: add your phone as a test device in Monetization Manager
+   and in AdMob; verify with Ad Inspector single ad source testing →
+   **Meta Audience Network (Bidding)**. Never click your own real ads.
+
+Note: Meta reviews the property/app before live ads serve, and
+Audience Network has its own payout threshold — earnings are paid by
+Meta separately from AdMob and Unity.
