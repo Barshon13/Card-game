@@ -211,16 +211,7 @@ fun HomeScreen(
         }
     }
 
-    val shimmerTransition = rememberInfiniteTransition(label = "welcome_shimmer")
-    val shimmerOffset by shimmerTransition.animateFloat(
-        initialValue = -0.4f,
-        targetValue = 1.4f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "welcome_shimmer_x",
-    )
+    // Static welcome gradient: infinite shimmer recomposed Home every frame (lag).
 
     Box(
         modifier = Modifier
@@ -488,8 +479,8 @@ fun HomeScreen(
                                 Brush.horizontalGradient(
                                     colorStops = arrayOf(
                                         0f to Color(0xCC062114),
-                                        shimmerOffset.coerceIn(0.05f, 0.90f) to Color(0xCC13472B),
-                                        (shimmerOffset + 0.14f).coerceIn(0.10f, 0.98f) to Color(0xCC062114),
+                                        0.45f to Color(0xCC13472B),
+                                        0.59f to Color(0xCC062114),
                                         1f to Color(0xCC062114),
                                     )
                                 )
@@ -499,8 +490,8 @@ fun HomeScreen(
                                 brush = Brush.horizontalGradient(
                                     colorStops = arrayOf(
                                         0f to DakColors.GoldWarm.copy(alpha = 0.45f),
-                                        shimmerOffset.coerceIn(0.05f, 0.90f) to DakColors.GoldBright.copy(alpha = 0.95f),
-                                        (shimmerOffset + 0.18f).coerceIn(0.12f, 0.98f) to DakColors.GoldWarm.copy(alpha = 0.45f),
+                                        0.45f to DakColors.GoldBright.copy(alpha = 0.95f),
+                                        0.63f to DakColors.GoldWarm.copy(alpha = 0.45f),
                                         1f to DakColors.GoldWarm.copy(alpha = 0.45f),
                                     )
                                 ),

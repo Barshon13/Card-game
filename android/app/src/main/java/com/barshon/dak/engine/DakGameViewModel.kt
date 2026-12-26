@@ -27,6 +27,7 @@ import com.google.firebase.analytics.FirebaseAnalytics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -9679,6 +9680,27 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     seatIndex = activeSeat.seatIndex,
                     difficulty = curr.botDifficulty,
                 )
+                // Compute concurrently with the human-like think delay
+                // (was serial: delay THEN up to 180ms solver = felt lag).
+                val preSnap = _uiState.value
+                val prePure = if (
+                    (_pureState.value.phase == PureGamePhase.BIDDING && preSnap.phase == GamePhase.BIDDING && _pureState.value.biddingTurnSeat == activeSeat.seatIndex) ||
+                    (_pureState.value.phase == PureGamePhase.SELECT_TRUMP && preSnap.phase == GamePhase.HIDE_TRUMP && _pureState.value.highestBidderSeat == activeSeat.seatIndex) ||
+                    (_pureState.value.phase == PureGamePhase.PLAYING && preSnap.phase == GamePhase.TRICK_PLAY && _pureState.value.currentTurnSeat == activeSeat.seatIndex)
+                ) {
+                    _pureState.value
+                } else {
+                    syncPureStateFromUiState(preSnap, deckQueue).also { _pureState.value = it }
+                }
+                val preMem = roundCardMemory.snapshot()
+                val computeDeferred = async(Dispatchers.Default) {
+                    DakBotAi.chooseEngineAction(
+                        state = prePure,
+                        botSeat = activeSeat.seatIndex,
+                        memory = preMem,
+                        difficulty = preSnap.botDifficulty,
+                    )
+                }
                 delay(paceDelayMs(thinkMs))
                 val snap = _uiState.value
                 if (!isActive || !isMatchLoopAlive() || snap.activeTurnSeat != activeSeat) return@launch
@@ -9701,14 +9723,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     syncPureStateFromUiState(snap, deckQueue).also { _pureState.value = it }
                 }
 
-                val memSnap = roundCardMemory.snapshot()
-                val chosenAction = withContext(Dispatchers.Default) {
-                    DakBotAi.chooseEngineAction(
-                        state = pureSnap,
-                        botSeat = activeSeat.seatIndex,
-                        memory = memSnap,
-                        difficulty = snap.botDifficulty,
-                    )
+                // Await the concurrently-computed move; if state moved
+                // on during the think delay, recompute from fresh state.
+                val chosenAction = if (pureSnap === prePure) {
+                    computeDeferred.await()
+                } else {
+                    computeDeferred.cancel()
+                    val memSnap = roundCardMemory.snapshot()
+                    withContext(Dispatchers.Default) {
+                        DakBotAi.chooseEngineAction(
+                            state = pureSnap,
+                            botSeat = activeSeat.seatIndex,
+                            memory = memSnap,
+                            difficulty = snap.botDifficulty,
+                        )
+                    }
                 }
                 // Bot thought while the user left for Home / paused: drop the move.
                 if (!isActive || !isMatchLoopAlive()) return@launch
