@@ -12,6 +12,15 @@ Private control app for Barshon (`com.barshon.dak.admin`, module
 3. Last-known-good cache (3-day TTL), then fail-closed defaults.
    **Ads are OFF by default** in both sources until turned on here.
 
+**Save writes both sources** (Admin v3): Firebase RTDB
+`/adminConfig` and GitHub `remote-ads.json` on `main`, via the GitHub
+Contents API. The Control tab shows each result separately. For the
+GitHub half, paste a fine-grained personal access token (only
+`Barshon13/Card-game`, Contents read/write) into Control → GitHub
+sync once; it is stored encrypted on the phone only (AndroidKeyStore
+AES-GCM), never in the repo, Firebase, or the APK. Without a token,
+Save still writes Firebase and says GitHub was skipped.
+
 Controls: ads master/per-placement toggles, cooldowns, rewarded daily
 cap, ad unit IDs, min/latest versionCode (force/soft update),
 announcement dialog, maintenance mode (blocks online create/join;
