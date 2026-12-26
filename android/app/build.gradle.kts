@@ -59,8 +59,8 @@ android {
         applicationId = "com.barshon.dak"
         minSdk = 26
         targetSdk = 36
-        versionCode = 44
-        versionName = "1.3.3"
+        versionCode = 45
+        versionName = "1.3.4"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -181,6 +181,14 @@ dependencies {
     // Setup steps: docs/UNITY_MEDIATION.md
     implementation("com.unity3d.ads:unity-ads:4.13.1")
     implementation("com.google.ads.mediation:unity:4.13.1.0")
+
+    // Liftoff Monetize (Vungle) via AdMob mediation (Barshon approved
+    // 2026-12-26). Adapter 7.4.3.0 is the version Google built/tested
+    // against play-services-ads 23.6.0 (Vungle SDK 7.4.3, pulled
+    // transitively); do not bump without the matching GMA SDK. No code
+    // or manifest entry needed: initializes from App ID + Placement
+    // Reference ID mapping in AdMob. Inert until mapping exists.
+    implementation("com.google.ads.mediation:vungle:7.4.3.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

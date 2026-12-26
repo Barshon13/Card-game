@@ -77,7 +77,7 @@ inert and AdMob serves exactly as before. Real ads stay ON. Meta Audience Networ
 Per Barshon 2026-12-26, Meta Audience Network mediation is **OFF**.
 The `com.google.ads.mediation:facebook` adapter dependency and its
 R8/ProGuard keep/dontwarn rules were removed from the app; Unity Ads
-(above) is the only mediation partner. A Meta property may exist in
+(above) and Liftoff Monetize/Vungle are the mediation partners. A Meta property may exist in
 Meta Business Manager / Monetization Manager, but it is unused: do
 not add a Meta mapping to the AdMob mediation groups, do not add
 Meta to the Privacy & messaging ad-partner lists for this build, and
@@ -86,3 +86,25 @@ Re-enabling Meta would require re-adding the adapter dependency
 (matching the then-current play-services-ads), its R8 rules, the
 AdMob mediation mapping, consent-partner entry, app-ads.txt line,
 and Play Data safety / privacy updates — a separate decision.
+
+---
+
+# Liftoff Monetize (Vungle) mediation — added 2026-12-26
+
+Barshon opened a Vungle account and created placements. App side:
+`com.google.ads.mediation:vungle:7.4.3.0` in
+`android/app/build.gradle.kts` (built/tested by Google against
+play-services-ads 23.6.0, Vungle SDK 7.4.3) + R8 keep rules.
+No code/manifest entry; inert until AdMob mapping exists.
+
+AdMob mapping (bidding source in each existing mediation group):
+- App ID: `6b2feed39f50059c6e7f4ab8`
+- Banner placement: `DAK_BANNER-2382960`
+- Interstitial placement: `DAK_INTERSTITIAL-8998352`
+- Rewarded placement: `DAK_REWARDED-8122290`
+
+Also: add Liftoff to AdMob Privacy & messaging European + US state
+partner lists; app-ads.txt vungle.com/liftoff.ai lines; Play Data
+safety + privacy page declare Liftoff as ads data-sharing partner
+before this build ships to Production. Payout/tax in Liftoff
+dashboard is Barshon's personal step. Never click own real ads.
