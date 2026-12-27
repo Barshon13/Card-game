@@ -57,10 +57,10 @@ android {
 
     defaultConfig {
         applicationId = "com.barshon.dak"
-        minSdk = 26
+        minSdk = 21 // Android 5.0+ (was 26/Android 8: below-Android-10 players were cut off)
         targetSdk = 36
-        versionCode = 46
-        versionName = "1.3.5"
+        versionCode = 47
+        versionName = "1.3.6"
 
         vectorDrawables {
             useSupportLibrary = true
