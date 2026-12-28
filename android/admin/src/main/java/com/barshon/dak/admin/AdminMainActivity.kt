@@ -73,7 +73,7 @@ const val ADMIN_UID = "mtdNbsRRNSTqEArYNyGWZd6SQS82"
 private const val DATABASE_URL =
     "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
 
-/** Full /adminConfig shape. Real ads ON by default; minRequired 39, latest 46 (v46 ads diagnostics). */
+/** Full /adminConfig shape. Real ads ON by default (v48: Unity+Vungle direct; admobEnabled = direct-ads master, legacy name). minRequired 39, latest 48. */
 data class AdminConfig(
     val enabled: Boolean = true,
     val admobEnabled: Boolean = true,
@@ -84,11 +84,11 @@ data class AdminConfig(
     val rewardedThemeEnabled: Boolean = true,
     val rewardedCooldownSec: Int = 900,
     val rewardedDailyCap: Int = 8,
-    val bannerAdUnitId: String = "ca-app-pub-5199665754619722/6076513556",
-    val interstitialAdUnitId: String = "ca-app-pub-5199665754619722/3287853631",
-    val rewardedAdUnitId: String = "ca-app-pub-5199665754619722/1280637398",
+    val bannerAdUnitId: String = "", // legacy AdMob, blank since v48
+    val interstitialAdUnitId: String = "", // legacy AdMob, blank since v48
+    val rewardedAdUnitId: String = "", // legacy AdMob, blank since v48
     val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 46,
+    val latestVersionCode: Int = 48,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
@@ -1000,7 +1000,7 @@ private fun ControlTab(
     GlassCard(Modifier.fillMaxWidth()) {
         SectionTitle("📺", "বিজ্ঞাপন")
         ToggleRow("🔌", "সব ads", config.enabled) { onChange(config.copy(enabled = it)) }
-        ToggleRow("🎯", "AdMob", config.admobEnabled) { onChange(config.copy(admobEnabled = it)) }
+        ToggleRow("🎯", "Ads (Unity+Vungle)", config.admobEnabled) { onChange(config.copy(admobEnabled = it)) }
         ToggleRow("🖼️", "Banner", config.bannerEnabled) { onChange(config.copy(bannerEnabled = it)) }
         ToggleRow("🏠", "Home-এ banner", config.showBannerOnHome) { onChange(config.copy(showBannerOnHome = it)) }
         ToggleRow("🎬", "Match শেষে interstitial", config.showInterstitialAfterMatch) {
@@ -1063,7 +1063,7 @@ private fun ControlTab(
     }
 
     GlassCard(Modifier.fillMaxWidth()) {
-        SectionTitle("🆔", "Ad unit ID")
+        SectionTitle("🆔", "Ad unit ID (legacy AdMob, v48-এ লাগে না)")
         TextField("Banner", config.bannerAdUnitId) { onChange(config.copy(bannerAdUnitId = it)) }
         TextField("Interstitial", config.interstitialAdUnitId) { onChange(config.copy(interstitialAdUnitId = it)) }
         TextField("Rewarded", config.rewardedAdUnitId) { onChange(config.copy(rewardedAdUnitId = it)) }

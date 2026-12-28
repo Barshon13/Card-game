@@ -214,17 +214,19 @@ class RemoteAdsManagerTest {
     }
 
     @Test
-    fun `blank unit id disables only that placement`() {
+    fun `blank legacy unit id does not disable direct placements`() {
+        // v48: Unity/Vungle placements are compiled in; the legacy
+        // AdMob unit-ID fields must not gate direct ads.
         val cfg = RemoteAdConfig(
             enabled = true,
             admobEnabled = true,
             bannerEnabled = true,
             rewardedThemeEnabled = true,
-            bannerAdUnitId = "ca-app-pub-1/2",
+            bannerAdUnitId = "",
             rewardedAdUnitId = "",
         )
         assertTrue(cfg.isBannerEnabled)
-        assertFalse(cfg.isRewardedEnabled)
+        assertTrue(cfg.isRewardedEnabled)
         assertTrue(cfg.anyAdMobPlacementEnabled)
     }
 
@@ -474,7 +476,9 @@ class RemoteAdsManagerTest {
                "rewardedAdUnitId":"ca-app-pub-5199665754619722/not-digits"}""",
         )
         assertEquals("", cfg.bannerAdUnitId)
-        assertFalse(cfg.isBannerEnabled)
+        // v48: foreign/blank legacy unit IDs are dropped, but direct
+        // Unity/Vungle placements stay enabled by the flags alone.
+        assertTrue(cfg.isBannerEnabled)
         assertEquals("ca-app-pub-5199665754619722/3287853631", cfg.interstitialAdUnitId)
         assertEquals("", cfg.rewardedAdUnitId)
         assertEquals(

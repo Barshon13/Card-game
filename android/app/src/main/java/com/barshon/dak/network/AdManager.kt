@@ -6,21 +6,24 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import com.google.android.gms.ads.AdError
-import com.google.android.gms.ads.AdRequest
-import com.google.android.gms.ads.AdSize
-import com.google.android.gms.ads.FullScreenContentCallback
-import com.google.android.gms.ads.LoadAdError
-import com.google.android.gms.ads.MobileAds
-import com.google.android.gms.ads.OnUserEarnedRewardListener
-import com.google.android.gms.ads.interstitial.InterstitialAd
-import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
-import com.google.android.gms.ads.rewarded.RewardedAd
-import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
+import com.unity3d.ads.IUnityAdsInitializationListener
+import com.unity3d.ads.IUnityAdsLoadListener
+import com.unity3d.ads.IUnityAdsShowListener
+import com.unity3d.ads.UnityAds
+import com.unity3d.ads.UnityAdsShowOptions
+import com.vungle.ads.AdConfig
+import com.vungle.ads.BaseAd
+import com.vungle.ads.InitializationListener
+import com.vungle.ads.InterstitialAdListener
+import com.vungle.ads.RewardedAdListener
+import com.vungle.ads.VungleAds
+import com.vungle.ads.VungleError
+import com.vungle.ads.InterstitialAd as VungleInterstitialAd
+import com.vungle.ads.RewardedAd as VungleRewardedAd
 
 /** Why a rewarded ad cannot be shown right now (honest UI, no eternal "loading"). */
 enum class RewardedUnavailableReason {
@@ -52,7 +55,7 @@ fun RewardedUnavailableReason.userMessage(
     RewardedUnavailableReason.DAILY_CAP -> strings.adDailyCapToast
 }.let { base ->
     // Diagnostics (v46): a load/show failure toast carries the exact
-    // AdMob error code (e.g. 3 = no fill) so it can be reported as-is.
+    // network error code (Unity/Vungle) so it can be reported as-is.
     if (this == RewardedUnavailableReason.LOAD_FAILED ||
         this == RewardedUnavailableReason.SHOW_FAILED
     ) {
@@ -70,7 +73,7 @@ enum class AdPlacement(val label: String) {
     REWARDED("rewarded"),
 }
 
-/** Last AdMob load/show error for one placement (diagnostics, v46). */
+/** Last Unity/Vungle load/show error for one placement (diagnostics, v46/v48). */
 data class AdLoadErrorInfo(
     val placement: AdPlacement,
     val code: Int,
@@ -188,89 +191,83 @@ fun effectiveRewardedNowMs(
     }
 
 /**
- * AdMob Manager (`AdManager`):
- * - Initializes `MobileAds` ONLY when the remote config has loaded
- *   (`RemoteAdsManager.configLoaded`, cache or fetch — P0-5 fail-closed),
- *   `ConsentManager.canRequestAds(context)` and `admobEnabled` are all true.
- * - Adaptive Banner helper (`getAdaptiveBannerAdSize`) used ONLY at the bottom of the Home Screen
- *   (banner is Home-only: never in the lobby, strictly hidden on `GameTableScreen`, and
- *   disposed while any modal overlay covers Home so it cannot impress obscured).
- * - Preloaded Interstitial ONLY at `MATCH_OVER` ("Play Again" / "Home") respecting the 180s (`interstitialCooldownSec`) cooldown.
- * - Preloaded Rewarded Video Ad (`RewardedAd`) to unlock premium Table Themes and background songs
- *   for 1 hour (max 2 ads per hour per item) and 1-time Offline single-player "Undo".
+ * Direct-network ads manager (v48). AdMob's application was rejected
+ * (load error code 3, no fill), so the Google Mobile Ads SDK, UMP and
+ * both AdMob mediation adapters are gone. Unity Ads and Liftoff/Vungle
+ * now run DIRECT with a code-level waterfall per placement:
+ * Unity first; on Unity load failure, Vungle; on both failing, the
+ * error (network + code) is recorded for Settings/toast/placeholder
+ * diagnostics and a backoff retry is scheduled (30s/60s/120s cap).
+ *
+ * Placement rules are unchanged: banner Home-only (SponsorAdBanner),
+ * interstitial ONLY at match-over (armed by [noteMatchOver], 180s
+ * cooldown), rewarded for theme/song/hint (900s cooldown, daily cap 8).
+ * Remote config still gates everything fail-closed: no init/load until
+ * [RemoteAdsManager.configLoaded] and the master/per-placement flags
+ * are explicitly on. The legacy `admobEnabled` JSON field is now the
+ * direct-networks master switch (name kept for Admin/RTDB compat).
+ * Real ads only: Unity testMode=false, no test placements.
  */
 object AdManager {
 
     private const val TAG = "DakAdManager"
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile
-    private var isInitialized = false
+    // Unity Ads (direct). Placements created for AdMob bidding may need
+    // switching to waterfall/regular in the Unity dashboard to fill
+    // direct requests — see docs/DIRECT_ADS_V48.md.
+    const val UNITY_GAME_ID = "800560219"
+    const val UNITY_BANNER_PLACEMENT = "BP_Banner_Android"
+    const val UNITY_INTERSTITIAL_PLACEMENT = "BP_Interstitial_Android"
+    const val UNITY_REWARDED_PLACEMENT = "BP_Rewarded_Android"
+
+    // Liftoff Monetize / Vungle (direct). Same bidding caveat: turn
+    // In-App Bidding OFF for these placements or direct loads fail.
+    const val VUNGLE_APP_ID = "6b2feed39f50059c6e7f4ab8"
+    const val VUNGLE_BANNER_PLACEMENT = "DAK_BANNER-2382960"
+    const val VUNGLE_INTERSTITIAL_PLACEMENT = "DAK_INTERSTITIAL-8998352"
+    const val VUNGLE_REWARDED_PLACEMENT = "DAK_REWARDED-8122290"
+
+    @Volatile private var unityInitialized = false
+    @Volatile private var vungleInitialized = false
+    @Volatile private var unityInitializing = false
+    @Volatile private var vungleInitializing = false
 
     private val _isInitializedState = MutableStateFlow(false)
 
-    /** True only after the `MobileAds.initialize` callback has completed. Banner loads gate on this. */
+    /** True once at least one network initialized. Banner loads gate on this. */
     val isInitializedState: StateFlow<Boolean> = _isInitializedState.asStateFlow()
 
-    /**
-     * True from the moment an interstitial show is claimed until its
-     * dismiss/failure callback fires `onContinue`. A second match-over tap
-     * in that window must be dropped, not treated as "no ad ready" (which
-     * would start the rematch/home transition under the rising ad and then
-     * fire `onContinue` a second time on dismiss).
-     */
+    val isUnityInitialized: Boolean get() = unityInitialized
+    val isVungleInitialized: Boolean get() = vungleInitialized
+
     private val interstitialShowInFlight = AtomicBoolean(false)
 
-    /**
-     * Placement gate (item 4): an interstitial may only show after a
-     * match has actually ended in this process. [noteMatchOver] arms
-     * exactly one show opportunity; [showInterstitialIfReady] consumes
-     * it whether or not an ad is ready. This makes "never on first
-     * open, never mid-match/lobby" a code invariant instead of relying
-     * on call sites alone — a stray call from Home/lobby/gameplay just
-     * continues without an ad.
-     */
-    @Volatile
-    private var matchOverArmed: Boolean = false
+    /** One interstitial opportunity per finished match; see v46 notes. */
+    @Volatile private var matchOverArmed: Boolean = false
 
-    /** Call when the match-over screen is reached (once per match). */
-    fun noteMatchOver() {
-        matchOverArmed = true
-    }
+    fun noteMatchOver() { matchOverArmed = true }
+    fun clearMatchOverArm() { matchOverArmed = false }
 
-    /** Call when leaving match-over without the interstitial path. */
-    fun clearMatchOverArm() {
-        matchOverArmed = false
-    }
+    @Volatile private var appContextRef: Context? = null
 
-    @Volatile
-    private var isInitializing = false
+    // Loaded fullscreen ads: at most one network holds each placement.
+    @Volatile private var unityInterstitialReady = false
+    @Volatile private var vungleInterstitial: VungleInterstitialAd? = null
+    @Volatile private var isLoadingInterstitial = false
+    @Volatile private var unityRewardedReady = false
+    @Volatile private var vungleRewarded: VungleRewardedAd? = null
+    @Volatile private var isLoadingRewarded = false
 
-    /** Generation of the current MobileAds init attempt (timeout guard). */
-    @Volatile
-    private var initAttempt: Int = 0
-
-    private var initTimeoutRunnable: Runnable? = null
-
-    private const val MOBILE_ADS_INIT_TIMEOUT_MS = 10_000L
-
-    @Volatile
-    private var interstitialAd: InterstitialAd? = null
-
-    @Volatile
-    private var isLoadingInterstitial = false
-
-    @Volatile
-    private var lastInterstitialShownElapsedMs: Long = 0L
-
-    @Volatile
-    private var lastInterstitialShownWallMs: Long = 0L
-
-    @Volatile
-    private var cooldownLoadedFromPrefs: Boolean = false
-
-    @Volatile
-    private var appContextRef: Context? = null
+    @Volatile private var lastInterstitialShownElapsedMs: Long = 0L
+    @Volatile private var lastInterstitialShownWallMs: Long = 0L
+    @Volatile private var cooldownLoadedFromPrefs: Boolean = false
+    @Volatile private var pendingRewardEarnedThisProcess: Boolean = false
+    @Volatile private var lastRewardedShownWallMs: Long = 0L
+    @Volatile private var lastRewardedShownElapsedMs: Long = 0L
+    @Volatile private var rewardedDayKeyStored: String? = null
+    @Volatile private var rewardedDayCount: Int = 0
+    @Volatile private var rewardedStateLoadedFromPrefs: Boolean = false
 
     private const val PREFS_NAME = "dak_ad_state"
     private const val PREF_KEY_LAST_INTERSTITIAL_WALL_MS = "last_interstitial_shown_wall_ms"
@@ -281,152 +278,126 @@ object AdManager {
     private const val PREF_KEY_REWARDED_DAY_COUNT = "rewarded_shown_day_count"
     private const val PREF_KEY_PENDING_REWARD = "pending_reward_key"
 
-    /**
-     * Reward earned in THIS process whose dismiss callback has not run
-     * yet. The persisted pending reward is only consumed on a later
-     * process start; in-process, the dismiss callback owns the grant.
-     */
-    @Volatile
-    private var pendingRewardEarnedThisProcess: Boolean = false
-
-    @Volatile
-    private var lastRewardedShownWallMs: Long = 0L
-
-    @Volatile
-    private var lastRewardedShownElapsedMs: Long = 0L
-
-    @Volatile
-    private var rewardedDayKeyStored: String? = null
-
-    @Volatile
-    private var rewardedDayCount: Int = 0
-
-    @Volatile
-    private var rewardedStateLoadedFromPrefs: Boolean = false
-
-    @Volatile
-    private var rewardedAd: RewardedAd? = null
-
-    @Volatile
-    private var isLoadingRewarded = false
-
     private val _isRewardedAdReady = MutableStateFlow(false)
     val isRewardedAdReady: StateFlow<Boolean> = _isRewardedAdReady.asStateFlow()
 
-    /** True while a fullscreen ad (rewarded/interstitial) is on screen. */
     private val _isFullscreenAdShowing = MutableStateFlow(false)
     val isFullscreenAdShowing: StateFlow<Boolean> = _isFullscreenAdShowing.asStateFlow()
 
-    /** True after a rewarded load failure until a load succeeds again. */
-    @Volatile
-    private var rewardedLoadFailed: Boolean = false
-
-    @Volatile
-    private var rewardedRetryAttempt: Int = 0
+    @Volatile private var rewardedLoadFailed: Boolean = false
+    @Volatile private var rewardedRetryAttempt: Int = 0
+    @Volatile private var interstitialRetryAttempt: Int = 0
+    @Volatile private var interstitialRetryRunnable: Runnable? = null
+    @Volatile private var rewardedRetryRunnable: Runnable? = null
 
     private val _lastAdLoadErrors =
         MutableStateFlow<Map<AdPlacement, AdLoadErrorInfo>>(emptyMap())
 
     /**
-     * Last AdMob load/show error per placement (v46 diagnostics), shown
-     * in Settings and as a toast suffix. Cleared per placement on the
-     * next successful load. Empty map = no failure seen this process.
+     * Last load/show error per placement (message is network-prefixed,
+     * e.g. "Vungle: ..."), shown in Settings and as a toast suffix.
+     * Cleared per placement on the next successful load.
      */
     val lastAdLoadErrors: StateFlow<Map<AdPlacement, AdLoadErrorInfo>> =
         _lastAdLoadErrors.asStateFlow()
 
-    /** Records a load/show failure for [placement] (banner calls this too). */
     fun recordAdLoadError(placement: AdPlacement, code: Int, message: String) {
         _lastAdLoadErrors.value = _lastAdLoadErrors.value +
             (placement to AdLoadErrorInfo(placement, code, message.take(160)))
     }
 
-    /** Clears [placement]'s recorded error after a successful load. */
     fun recordAdLoadSuccess(placement: AdPlacement) {
         if (placement in _lastAdLoadErrors.value) {
             _lastAdLoadErrors.value = _lastAdLoadErrors.value - placement
         }
     }
 
-    @Volatile
-    private var interstitialRetryAttempt: Int = 0
-
-    @Volatile
-    private var interstitialRetryRunnable: Runnable? = null
-
-    @Volatile
-    private var rewardedRetryRunnable: Runnable? = null
+    private fun adsAllowed(): Boolean =
+        RemoteAdsManager.configLoaded.value &&
+            RemoteAdsManager.config.value.anyAdMobPlacementEnabled
 
     /**
-     * Initializes `MobileAds` ONLY when both `ConsentManager.canRequestAds(context)` and `cfg.admobEnabled` are true.
+     * Initializes Unity + Vungle ONLY when the remote config has loaded
+     * and enables at least one placement (fail-closed, as before).
+     * Each network initializes independently; one failing never blocks
+     * the other, and preloads start as soon as either is ready.
      */
     fun initializeIfAllowed(context: Context) {
         val appContext = context.applicationContext
-        val cfg = RemoteAdsManager.config.value
         appContextRef = appContext
         loadPersistedInterstitialCooldown(appContext)
         loadPersistedRewardedState(appContext)
-        if (!RemoteAdsManager.configLoaded.value ||
-            !cfg.anyAdMobPlacementEnabled || !ConsentManager.canRequestAds(appContext)
-        ) {
-            return
+        if (!adsAllowed()) return
+        if (unityInitialized || vungleInitialized) {
+            preloadInterstitial(appContext)
+            preloadRewardedAd(appContext)
         }
-        if (isInitialized) {
-            preloadInterstitial(appContext, cfg.interstitialAdUnitId)
-            preloadRewardedAd(appContext, cfg.rewardedAdUnitId)
-            return
-        }
-        if (isInitializing) return
-        isInitializing = true
-        val attempt = ++initAttempt
-        // Init-hang guard: if the SDK callback never fires, reset
-        // isInitializing after a bounded wait so a later trigger can
-        // retry instead of ads being dead for the whole process. A late
-        // callback from the timed-out attempt still marks init complete
-        // (the SDK did initialize); preloads are idempotent.
-        val timeout = Runnable {
-            if (attempt == initAttempt && isInitializing && !isInitialized) {
-                isInitializing = false
-                Log.w(TAG, "MobileAds init callback timed out; will retry on next trigger")
+        if (!unityInitialized && !unityInitializing) {
+            unityInitializing = true
+            runCatching {
+                UnityAds.initialize(
+                    appContext, UNITY_GAME_ID, false,
+                    object : IUnityAdsInitializationListener {
+                        override fun onInitializationComplete() {
+                            unityInitializing = false
+                            unityInitialized = true
+                            _isInitializedState.value = true
+                            Log.d(TAG, "Unity Ads initialized (direct, real ads)")
+                            preloadInterstitial(appContext)
+                            preloadRewardedAd(appContext)
+                        }
+
+                        override fun onInitializationFailed(
+                            error: UnityAds.UnityAdsInitializationError,
+                            message: String,
+                        ) {
+                            unityInitializing = false
+                            Log.w(TAG, "Unity init failed: $error $message")
+                            recordAdLoadError(
+                                AdPlacement.INTERSTITIAL, error.ordinal,
+                                "Unity init $error: $message",
+                            )
+                            // Waterfall: Vungle may already be up.
+                            preloadInterstitial(appContext)
+                            preloadRewardedAd(appContext)
+                        }
+                    },
+                )
+            }.onFailure {
+                unityInitializing = false
+                Log.w(TAG, "Unity init exception: ${it.message}")
             }
         }
-        initTimeoutRunnable = timeout
-        mainHandler.postDelayed(timeout, MOBILE_ADS_INIT_TIMEOUT_MS)
+        if (!vungleInitialized && !vungleInitializing) {
+            vungleInitializing = true
+            runCatching {
+                VungleAds.init(appContext, VUNGLE_APP_ID, object : InitializationListener {
+                    override fun onSuccess() {
+                        vungleInitializing = false
+                        vungleInitialized = true
+                        _isInitializedState.value = true
+                        Log.d(TAG, "Vungle initialized (direct, real ads)")
+                        preloadInterstitial(appContext)
+                        preloadRewardedAd(appContext)
+                    }
 
-        runCatching {
-            MobileAds.initialize(appContext) {
-                initTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                initTimeoutRunnable = null
-                isInitializing = false
-                isInitialized = true
-                _isInitializedState.value = true
-                Log.d(TAG, "MobileAds initialized with UMP consent & mediation")
-                preloadInterstitial(appContext, RemoteAdsManager.config.value.interstitialAdUnitId)
-                preloadRewardedAd(appContext, RemoteAdsManager.config.value.rewardedAdUnitId)
+                    override fun onError(vungleError: VungleError) {
+                        vungleInitializing = false
+                        Log.w(TAG, "Vungle init failed: ${vungleError.localizedMessage}")
+                        recordAdLoadError(
+                            AdPlacement.INTERSTITIAL, vungleError.code,
+                            "Vungle init: ${vungleError.localizedMessage}",
+                        )
+                    }
+                })
+            }.onFailure {
+                vungleInitializing = false
+                Log.w(TAG, "Vungle init exception: ${it.message}")
             }
-        }.onFailure { err ->
-            initTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-            initTimeoutRunnable = null
-            isInitializing = false
-            Log.w(TAG, "MobileAds initialization error: ${err.message}")
         }
     }
 
-    fun initialize(context: Context) {
-        initializeIfAllowed(context)
-    }
-
-    /**
-     * Computes an anchored Adaptive Banner `AdSize` for the bottom of the Home Screen (Home-only).
-     */
-    fun getAdaptiveBannerAdSize(context: Context, maxWidthDp: Int = 360): AdSize {
-        val displayMetrics = context.resources.displayMetrics
-        val screenWidthDp = (displayMetrics.widthPixels / displayMetrics.density).toInt()
-        val targetWidthDp = minOf(screenWidthDp, maxWidthDp).coerceIn(280, 520)
-        return runCatching {
-            AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(context, targetWidthDp)
-        }.getOrDefault(AdSize.BANNER)
-    }
+    fun initialize(context: Context) = initializeIfAllowed(context)
 
     fun isInterstitialCooldownElapsed(
         cooldownSec: Int = RemoteAdsManager.config.value.interstitialCooldownSec,
@@ -438,17 +409,14 @@ object AdManager {
         cooldownSec = cooldownSec,
     ) == 0L
 
-    /** Restores the persisted cooldown once, so restarting the app cannot skip it. */
     private fun loadPersistedInterstitialCooldown(context: Context) {
         if (cooldownLoadedFromPrefs) return
         cooldownLoadedFromPrefs = true
         runCatching {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            lastInterstitialShownWallMs =
-                prefs.getLong(PREF_KEY_LAST_INTERSTITIAL_WALL_MS, 0L)
-            lastInterstitialShownElapsedMs =
-                prefs.getLong(PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS, 0L)
+            lastInterstitialShownWallMs = prefs.getLong(PREF_KEY_LAST_INTERSTITIAL_WALL_MS, 0L)
+            lastInterstitialShownElapsedMs = prefs.getLong(PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS, 0L)
         }
     }
 
@@ -456,17 +424,14 @@ object AdManager {
         lastInterstitialShownWallMs = System.currentTimeMillis()
         lastInterstitialShownElapsedMs = SystemClock.elapsedRealtime()
         runCatching {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putLong(PREF_KEY_LAST_INTERSTITIAL_WALL_MS, lastInterstitialShownWallMs)
                 .putLong(PREF_KEY_LAST_INTERSTITIAL_ELAPSED_MS, lastInterstitialShownElapsedMs)
-                // commit: the spent cooldown must survive process death.
                 .commit()
         }
     }
 
-    /** Restores persisted rewarded cooldown/cap state once (restart-proof). */
     private fun loadPersistedRewardedState(context: Context) {
         if (rewardedStateLoadedFromPrefs) return
         rewardedStateLoadedFromPrefs = true
@@ -480,14 +445,7 @@ object AdManager {
         }
     }
 
-    /**
-     * Records one actually-shown rewarded ad (called from
-     * `onAdShowedFullScreenContent`, never on tap or load failure):
-     * starts the cooldown and increments today's daily-cap count.
-     */
     private fun persistRewardedShown(context: Context) {
-        // Anchor on the clock-jump-resistant effective now, so winding
-        // the wall clock forward cannot move the daily-cap day.
         val nowWallMs = effectiveRewardedNowMs(
             lastShownWallMs = lastRewardedShownWallMs,
             lastShownElapsedMs = lastRewardedShownElapsedMs,
@@ -504,55 +462,32 @@ object AdManager {
         rewardedDayKeyStored = dayKey
         rewardedDayCount = count
         runCatching {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putLong(PREF_KEY_LAST_REWARDED_WALL_MS, lastRewardedShownWallMs)
                 .putLong(PREF_KEY_LAST_REWARDED_ELAPSED_MS, lastRewardedShownElapsedMs)
                 .putString(PREF_KEY_REWARDED_DAY_KEY, dayKey)
                 .putInt(PREF_KEY_REWARDED_DAY_COUNT, count)
-                // commit: cap/cooldown spent must survive process death
-                // (apply() could lose the increment if the process dies
-                // while the fullscreen ad is up).
                 .commit()
         }
     }
 
-    /**
-     * Persists an earned-but-not-yet-dismissed reward (theme/song key,
-     * e.g. `theme:NEON_NIGHT`) with commit(), so if the process dies
-     * while the fullscreen ad is still up the grant is not lost even
-     * though the daily cap/cooldown were already spent at show time.
-     */
     private fun persistPendingReward(context: Context, rewardKey: String) {
         pendingRewardEarnedThisProcess = true
         runCatching {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(PREF_KEY_PENDING_REWARD, rewardKey)
-                .commit()
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putString(PREF_KEY_PENDING_REWARD, rewardKey).commit()
         }
     }
 
     private fun clearPendingReward(context: Context) {
         runCatching {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .remove(PREF_KEY_PENDING_REWARD)
-                .commit()
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().remove(PREF_KEY_PENDING_REWARD).commit()
         }
     }
 
-    /**
-     * Consumes a pending reward left by a previous process (earned, then
-     * the process died before dismiss). Returns its key exactly once —
-     * cleared with commit() before the caller grants it, so it can
-     * neither double-grant nor double-spend the cap (the cap was counted
-     * at show time and is not counted again). Returns null when the
-     * reward was earned in this process (dismiss callback owns it).
-     */
+    /** See v46: consumes a reward earned before process death, exactly once. */
     fun consumePendingReward(context: Context): String? {
         if (pendingRewardEarnedThisProcess) return null
         return runCatching {
@@ -565,78 +500,105 @@ object AdManager {
         }.getOrNull()
     }
 
+    private fun interstitialReady(): Boolean =
+        unityInterstitialReady || (vungleInterstitial?.canPlayAd() == true)
+
+    private fun rewardedReady(): Boolean =
+        unityRewardedReady || (vungleRewarded?.canPlayAd() == true)
+
+    /**
+     * Waterfall preload: Unity first, Vungle on Unity failure (or when
+     * Unity is not initialized). [adUnitId] is the legacy AdMob unit ID
+     * from remote config and is ignored — placements are compiled in.
+     */
     fun preloadInterstitial(
         context: Context,
-        adUnitId: String = RemoteAdsManager.config.value.interstitialAdUnitId,
+        @Suppress("UNUSED_PARAMETER") adUnitId: String = "",
     ) {
         val appContext = context.applicationContext
-        val cfg = RemoteAdsManager.config.value
         appContextRef = appContext
         loadPersistedInterstitialCooldown(appContext)
-        if (!RemoteAdsManager.configLoaded.value || !cfg.isInterstitialEnabled) {
-            return
-        }
-        if (!ConsentManager.canRequestAds(appContext)) {
-            return
-        }
-        if (!isInitialized) {
+        if (!RemoteAdsManager.configLoaded.value ||
+            !RemoteAdsManager.config.value.isInterstitialEnabled
+        ) return
+        if (!unityInitialized && !vungleInitialized) {
             initializeIfAllowed(appContext)
             return
         }
-        if (interstitialAd != null || isLoadingInterstitial) {
-            return
-        }
+        if (interstitialReady() || isLoadingInterstitial) return
+        isLoadingInterstitial = true
+        if (unityInitialized) {
+            runCatching {
+                UnityAds.load(UNITY_INTERSTITIAL_PLACEMENT, object : IUnityAdsLoadListener {
+                    override fun onUnityAdsAdLoaded(placementId: String) {
+                        unityInterstitialReady = true
+                        isLoadingInterstitial = false
+                        interstitialRetryAttempt = 0
+                        recordAdLoadSuccess(AdPlacement.INTERSTITIAL)
+                        Log.d(TAG, "Unity interstitial loaded")
+                    }
 
-        val loadBlock = {
-            if (interstitialAd == null && !isLoadingInterstitial) {
-                isLoadingInterstitial = true
-                val adRequest = AdRequest.Builder().build()
-                InterstitialAd.load(
-                    appContext,
-                    adUnitId,
-                    adRequest,
-                    object : InterstitialAdLoadCallback() {
-                        override fun onAdLoaded(ad: InterstitialAd) {
-                            interstitialAd = ad
-                            isLoadingInterstitial = false
-                            interstitialRetryAttempt = 0
-                            recordAdLoadSuccess(AdPlacement.INTERSTITIAL)
-                            Log.d(TAG, "Interstitial ad preloaded for $adUnitId")
-                        }
-
-                        override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                            interstitialAd = null
-                            isLoadingInterstitial = false
-                            recordAdLoadError(
-                                AdPlacement.INTERSTITIAL,
-                                loadAdError.code,
-                                loadAdError.message,
-                            )
-                            Log.w(
-                                TAG,
-                                "Interstitial failed to load: code=${loadAdError.code}, msg=${loadAdError.message}",
-                            )
-                            scheduleInterstitialRetry()
-                        }
-                    },
-                )
+                    override fun onUnityAdsFailedToLoad(
+                        placementId: String,
+                        error: UnityAds.UnityAdsLoadError,
+                        message: String,
+                    ) {
+                        Log.w(TAG, "Unity interstitial failed: $error $message; trying Vungle")
+                        loadVungleInterstitial(appContext, error.ordinal, "Unity $error: $message")
+                    }
+                })
+            }.onFailure {
+                loadVungleInterstitial(appContext, -1, "Unity exception: ${it.message}")
             }
-        }
-
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            loadBlock()
         } else {
-            mainHandler.post(loadBlock)
+            loadVungleInterstitial(appContext, -1, "Unity not initialized")
         }
     }
 
-    /**
-     * Backoff retry after an interstitial load failure (v46; previously
-     * a failed preload stayed dead until the next match-over tap).
-     * Same schedule as rewarded: 30s -> 60s -> 120s capped, continuing
-     * while the app is in use. One pending retry at a time; every gate
-     * is re-checked at fire time by [preloadInterstitial].
-     */
+    private fun loadVungleInterstitial(context: Context, unityCode: Int, unityMsg: String) {
+        if (!vungleInitialized) {
+            isLoadingInterstitial = false
+            recordAdLoadError(AdPlacement.INTERSTITIAL, unityCode, unityMsg)
+            scheduleInterstitialRetry()
+            return
+        }
+        runCatching {
+            val ad = VungleInterstitialAd(context, VUNGLE_INTERSTITIAL_PLACEMENT, AdConfig())
+            ad.adListener = object : InterstitialAdListener {
+                override fun onAdLoaded(baseAd: BaseAd) {
+                    vungleInterstitial = ad
+                    isLoadingInterstitial = false
+                    interstitialRetryAttempt = 0
+                    recordAdLoadSuccess(AdPlacement.INTERSTITIAL)
+                    Log.d(TAG, "Vungle interstitial loaded")
+                }
+
+                override fun onAdFailedToLoad(baseAd: BaseAd, adError: VungleError) {
+                    vungleInterstitial = null
+                    isLoadingInterstitial = false
+                    recordAdLoadError(
+                        AdPlacement.INTERSTITIAL, adError.code,
+                        "Vungle: ${adError.localizedMessage} (after $unityMsg)",
+                    )
+                    Log.w(TAG, "Vungle interstitial failed: ${adError.code} ${adError.localizedMessage}")
+                    scheduleInterstitialRetry()
+                }
+
+                override fun onAdStart(baseAd: BaseAd) {}
+                override fun onAdImpression(baseAd: BaseAd) {}
+                override fun onAdEnd(baseAd: BaseAd) {}
+                override fun onAdClicked(baseAd: BaseAd) {}
+                override fun onAdLeftApplication(baseAd: BaseAd) {}
+                override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) {}
+            }
+            ad.load()
+        }.onFailure {
+            isLoadingInterstitial = false
+            recordAdLoadError(AdPlacement.INTERSTITIAL, unityCode, "$unityMsg; Vungle exception: ${it.message}")
+            scheduleInterstitialRetry()
+        }
+    }
+
     private fun scheduleInterstitialRetry() {
         val context = appContextRef ?: return
         interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -644,209 +606,235 @@ object AdManager {
         interstitialRetryAttempt++
         val retry = Runnable {
             interstitialRetryRunnable = null
-            val cfg = RemoteAdsManager.config.value
-            if (RemoteAdsManager.configLoaded.value && cfg.isInterstitialEnabled &&
-                ConsentManager.canRequestAds(context)
-            ) {
-                preloadInterstitial(context, cfg.interstitialAdUnitId)
-            }
+            if (RemoteAdsManager.configLoaded.value &&
+                RemoteAdsManager.config.value.isInterstitialEnabled
+            ) preloadInterstitial(context)
         }
         interstitialRetryRunnable = retry
         mainHandler.postDelayed(retry, delayMs)
     }
 
     /**
-     * Shows the preloaded Interstitial ONLY at `MATCH_OVER` ("Play Again" / "Home")
-     * if UMP consent is granted, `admobEnabled` is true, and the 180s (`interstitialCooldownSec`) cooldown has elapsed.
+     * Shows the preloaded interstitial ONLY at match-over, respecting
+     * the remote cooldown. Exactly one [onContinue] fires.
      */
-    fun showInterstitialIfReady(
-        activity: Activity?,
-        onContinue: () -> Unit,
-    ) {
-        // Double-tap race: a show is already claimed and its ad has been
-        // consumed, so a later call would see `ad == null` and continue
-        // immediately under the fullscreen ad. Drop it instead — the first
-        // call's dismiss/failure fires the single `onContinue`.
-        if (interstitialShowInFlight.get()) {
-            Log.d(TAG, "Interstitial show already in flight; dropping duplicate continue")
-            return
-        }
+    fun showInterstitialIfReady(activity: Activity?, onContinue: () -> Unit) {
+        if (interstitialShowInFlight.get()) return
         if (!matchOverArmed) {
-            // Not a post-match transition (first open / mid-match /
-            // lobby): never show, just continue.
-            Log.d(TAG, "Interstitial not armed (no match just ended); continuing without ad")
             onContinue()
             return
         }
-        // One opportunity per finished match, consumed even when no ad
-        // is ready / cooldown blocks the show.
         matchOverArmed = false
         val cfg = RemoteAdsManager.config.value
-        val ad = interstitialAd
         if (activity != null) {
             loadPersistedInterstitialCooldown(activity)
-            // Kill-switch recheck: bounded background refresh if stale.
             RemoteAdsManager.refreshIfStaleAsync(activity.applicationContext)
         }
         if (activity == null || activity.isFinishing || activity.isDestroyed ||
-            !RemoteAdsManager.configLoaded.value ||
-            !cfg.isInterstitialEnabled ||
-            !ConsentManager.canRequestAds(activity) ||
+            !RemoteAdsManager.configLoaded.value || !cfg.isInterstitialEnabled ||
             !isInterstitialCooldownElapsed(cfg.interstitialCooldownSec) ||
-            ad == null
+            !interstitialReady()
         ) {
-            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.isInterstitialEnabled && ConsentManager.canRequestAds(activity)) {
-                preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
+            if (activity != null && RemoteAdsManager.configLoaded.value && cfg.isInterstitialEnabled) {
+                preloadInterstitial(activity.applicationContext)
             }
             onContinue()
             return
         }
-
-        // Claim the show BEFORE consuming the ad, so any concurrent/later
-        // call observes the in-flight flag rather than a null ad. If the
-        // claim fails, another call already owns the single onContinue.
-        if (!interstitialShowInFlight.compareAndSet(false, true)) {
-            Log.d(TAG, "Interstitial show already claimed; dropping duplicate continue")
-            return
-        }
-        interstitialAd = null
+        if (!interstitialShowInFlight.compareAndSet(false, true)) return
         var handled = false
         fun finishOnce() {
             if (!handled) {
                 handled = true
                 interstitialShowInFlight.set(false)
+                _isFullscreenAdShowing.value = false
                 onContinue()
+                preloadInterstitial(activity.applicationContext)
             }
         }
+        if (unityInterstitialReady) {
+            unityInterstitialReady = false
+            runCatching {
+                UnityAds.show(
+                    activity, UNITY_INTERSTITIAL_PLACEMENT, UnityAdsShowOptions(),
+                    object : IUnityAdsShowListener {
+                        override fun onUnityAdsShowStart(placementId: String) {
+                            _isFullscreenAdShowing.value = true
+                            persistInterstitialShown(activity.applicationContext)
+                        }
 
-        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
-            override fun onAdShowedFullScreenContent() {
-                _isFullscreenAdShowing.value = true
-                persistInterstitialShown(activity.applicationContext)
-            }
+                        override fun onUnityAdsShowClick(placementId: String) {}
 
-            override fun onAdDismissedFullScreenContent() {
-                Log.d(TAG, "Interstitial dismissed")
-                _isFullscreenAdShowing.value = false
+                        override fun onUnityAdsShowComplete(
+                            placementId: String,
+                            state: UnityAds.UnityAdsShowCompletionState,
+                        ) = finishOnce()
+
+                        override fun onUnityAdsShowFailure(
+                            placementId: String,
+                            error: UnityAds.UnityAdsShowError,
+                            message: String,
+                        ) {
+                            recordAdLoadError(
+                                AdPlacement.INTERSTITIAL, error.ordinal,
+                                "Unity show $error: $message",
+                            )
+                            finishOnce()
+                        }
+                    },
+                )
+            }.onFailure {
+                recordAdLoadError(AdPlacement.INTERSTITIAL, -1, "Unity show exception: ${it.message}")
                 finishOnce()
-                preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
             }
-
-            override fun onAdFailedToShowFullScreenContent(adError: AdError) {
-                recordAdLoadError(AdPlacement.INTERSTITIAL, adError.code, adError.message)
-                Log.w(TAG, "Interstitial failed to show: code=${adError.code}, msg=${adError.message}")
-                _isFullscreenAdShowing.value = false
+        } else {
+            val ad = vungleInterstitial
+            vungleInterstitial = null
+            if (ad == null) {
                 finishOnce()
-                preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
+                return
             }
-        }
-        runCatching {
-            ad.show(activity)
-        }.onFailure { err ->
-            Log.w(TAG, "Exception showing Interstitial: ${err.message}")
-            finishOnce()
-            preloadInterstitial(activity.applicationContext, cfg.interstitialAdUnitId)
+            ad.adListener = object : InterstitialAdListener {
+                override fun onAdLoaded(baseAd: BaseAd) {}
+                override fun onAdStart(baseAd: BaseAd) {
+                    _isFullscreenAdShowing.value = true
+                    persistInterstitialShown(activity.applicationContext)
+                }
+
+                override fun onAdImpression(baseAd: BaseAd) {}
+                override fun onAdEnd(baseAd: BaseAd) = finishOnce()
+                override fun onAdClicked(baseAd: BaseAd) {}
+                override fun onAdLeftApplication(baseAd: BaseAd) {}
+                override fun onAdFailedToLoad(baseAd: BaseAd, adError: VungleError) {}
+                override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) {
+                    recordAdLoadError(
+                        AdPlacement.INTERSTITIAL, adError.code,
+                        "Vungle show: ${adError.localizedMessage}",
+                    )
+                    finishOnce()
+                }
+            }
+            runCatching { ad.play() }.onFailure {
+                recordAdLoadError(AdPlacement.INTERSTITIAL, -1, "Vungle show exception: ${it.message}")
+                finishOnce()
+            }
         }
     }
 
-    /**
-     * Preloads a Rewarded Video Ad (`RewardedAd`) for 24-hour Table Theme unlocks
-     * and 1-time Offline single-player "Undo".
-     */
+    /** Waterfall rewarded preload; [adUnitId] legacy/ignored, see above. */
     fun preloadRewardedAd(
         context: Context,
-        adUnitId: String = RemoteAdsManager.config.value.rewardedAdUnitId,
+        @Suppress("UNUSED_PARAMETER") adUnitId: String = "",
     ) {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
         appContextRef = appContext
         loadPersistedRewardedState(appContext)
         RemoteAdsManager.refreshIfStaleAsync(appContext)
-        if (!RemoteAdsManager.configLoaded.value || !cfg.isRewardedEnabled) {
-            return
-        }
-        // Preload cap gate: never load an ad the daily cap would refuse
-        // to show (wasted request, and it would sit expiring).
+        if (!RemoteAdsManager.configLoaded.value || !cfg.isRewardedEnabled) return
         if (rewardedDailyCapReached(
                 storedDayKey = rewardedDayKeyStored,
                 storedCount = rewardedDayCount,
                 todayKey = rewardedDayKey(
                     effectiveRewardedNowMs(
-                        lastRewardedShownWallMs,
-                        lastRewardedShownElapsedMs,
-                        System.currentTimeMillis(),
-                        SystemClock.elapsedRealtime(),
+                        lastRewardedShownWallMs, lastRewardedShownElapsedMs,
+                        System.currentTimeMillis(), SystemClock.elapsedRealtime(),
                     ),
                 ),
                 dailyCap = cfg.rewardedDailyCap,
             )
-        ) {
-            return
-        }
-        if (!ConsentManager.canRequestAds(appContext)) {
-            return
-        }
-        if (!isInitialized) {
+        ) return
+        if (!unityInitialized && !vungleInitialized) {
             initializeIfAllowed(appContext)
             return
         }
-        if (rewardedAd != null || isLoadingRewarded) {
+        if (rewardedReady() || isLoadingRewarded) {
+            _isRewardedAdReady.value = rewardedReady()
             return
         }
+        isLoadingRewarded = true
+        if (unityInitialized) {
+            runCatching {
+                UnityAds.load(UNITY_REWARDED_PLACEMENT, object : IUnityAdsLoadListener {
+                    override fun onUnityAdsAdLoaded(placementId: String) {
+                        unityRewardedReady = true
+                        isLoadingRewarded = false
+                        rewardedLoadFailed = false
+                        rewardedRetryAttempt = 0
+                        recordAdLoadSuccess(AdPlacement.REWARDED)
+                        _isRewardedAdReady.value = true
+                        Log.d(TAG, "Unity rewarded loaded")
+                    }
 
-        val loadBlock = {
-            if (rewardedAd == null && !isLoadingRewarded) {
-                isLoadingRewarded = true
-                val adRequest = AdRequest.Builder().build()
-                RewardedAd.load(
-                    appContext,
-                    adUnitId,
-                    adRequest,
-                    object : RewardedAdLoadCallback() {
-                        override fun onAdLoaded(ad: RewardedAd) {
-                            rewardedAd = ad
-                            isLoadingRewarded = false
-                            rewardedLoadFailed = false
-                            rewardedRetryAttempt = 0
-                            recordAdLoadSuccess(AdPlacement.REWARDED)
-                            _isRewardedAdReady.value = true
-                            Log.d(TAG, "Rewarded video ad preloaded for $adUnitId")
-                        }
-
-                        override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                            rewardedAd = null
-                            isLoadingRewarded = false
-                            rewardedLoadFailed = true
-                            _isRewardedAdReady.value = false
-                            recordAdLoadError(
-                                AdPlacement.REWARDED,
-                                loadAdError.code,
-                                loadAdError.message,
-                            )
-                            Log.w(
-                                TAG,
-                                "Rewarded ad failed to load: code=${loadAdError.code}, msg=${loadAdError.message}",
-                            )
-                            scheduleRewardedRetry()
-                        }
-                    },
-                )
+                    override fun onUnityAdsFailedToLoad(
+                        placementId: String,
+                        error: UnityAds.UnityAdsLoadError,
+                        message: String,
+                    ) {
+                        Log.w(TAG, "Unity rewarded failed: $error $message; trying Vungle")
+                        loadVungleRewarded(appContext, error.ordinal, "Unity $error: $message")
+                    }
+                })
+            }.onFailure {
+                loadVungleRewarded(appContext, -1, "Unity exception: ${it.message}")
             }
-        }
-
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            loadBlock()
         } else {
-            mainHandler.post(loadBlock)
+            loadVungleRewarded(appContext, -1, "Unity not initialized")
         }
     }
 
-    /**
-     * Backoff retry after a rewarded load failure: 30s -> 60s -> 120s
-     * capped, continuing beyond 3 attempts while the app is in use
-     * (v46 — a no-fill streak must recover by itself, not stay dead
-     * until the next tap). One pending retry at a time.
-     */
+    private fun loadVungleRewarded(context: Context, unityCode: Int, unityMsg: String) {
+        if (!vungleInitialized) {
+            isLoadingRewarded = false
+            rewardedLoadFailed = true
+            _isRewardedAdReady.value = false
+            recordAdLoadError(AdPlacement.REWARDED, unityCode, unityMsg)
+            scheduleRewardedRetry()
+            return
+        }
+        runCatching {
+            val ad = VungleRewardedAd(context, VUNGLE_REWARDED_PLACEMENT, AdConfig())
+            ad.adListener = object : RewardedAdListener {
+                override fun onAdLoaded(baseAd: BaseAd) {
+                    vungleRewarded = ad
+                    isLoadingRewarded = false
+                    rewardedLoadFailed = false
+                    rewardedRetryAttempt = 0
+                    recordAdLoadSuccess(AdPlacement.REWARDED)
+                    _isRewardedAdReady.value = true
+                    Log.d(TAG, "Vungle rewarded loaded")
+                }
+
+                override fun onAdFailedToLoad(baseAd: BaseAd, adError: VungleError) {
+                    vungleRewarded = null
+                    isLoadingRewarded = false
+                    rewardedLoadFailed = true
+                    _isRewardedAdReady.value = false
+                    recordAdLoadError(
+                        AdPlacement.REWARDED, adError.code,
+                        "Vungle: ${adError.localizedMessage} (after $unityMsg)",
+                    )
+                    Log.w(TAG, "Vungle rewarded failed: ${adError.code} ${adError.localizedMessage}")
+                    scheduleRewardedRetry()
+                }
+
+                override fun onAdStart(baseAd: BaseAd) {}
+                override fun onAdImpression(baseAd: BaseAd) {}
+                override fun onAdEnd(baseAd: BaseAd) {}
+                override fun onAdClicked(baseAd: BaseAd) {}
+                override fun onAdLeftApplication(baseAd: BaseAd) {}
+                override fun onAdRewarded(baseAd: BaseAd) {}
+                override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) {}
+            }
+            ad.load()
+        }.onFailure {
+            isLoadingRewarded = false
+            rewardedLoadFailed = true
+            recordAdLoadError(AdPlacement.REWARDED, unityCode, "$unityMsg; Vungle exception: ${it.message}")
+            scheduleRewardedRetry()
+        }
+    }
+
     private fun scheduleRewardedRetry() {
         val context = appContextRef ?: return
         rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -854,22 +842,14 @@ object AdManager {
         rewardedRetryAttempt++
         val retry = Runnable {
             rewardedRetryRunnable = null
-            val cfg = RemoteAdsManager.config.value
-            if (RemoteAdsManager.configLoaded.value && cfg.isRewardedEnabled &&
-                ConsentManager.canRequestAds(context)
-            ) {
-                preloadRewardedAd(context, cfg.rewardedAdUnitId)
-            }
+            if (RemoteAdsManager.configLoaded.value &&
+                RemoteAdsManager.config.value.isRewardedEnabled
+            ) preloadRewardedAd(context)
         }
         rewardedRetryRunnable = retry
         mainHandler.postDelayed(retry, delayMs)
     }
 
-    /**
-     * Why a rewarded ad cannot show right now, or null when one is ready.
-     * Lets the UI say "ads unavailable" / "consent needed" / "couldn't load,
-     * tap to retry" instead of promising a watch that can never happen.
-     */
     fun rewardedUnavailableReason(context: Context?): RewardedUnavailableReason? {
         val cfg = RemoteAdsManager.config.value
         if (context != null) loadPersistedRewardedState(context)
@@ -882,11 +862,6 @@ object AdManager {
         return when {
             !RemoteAdsManager.configLoaded.value || !cfg.isAdMobEnabled ||
                 !cfg.rewardedThemeEnabled -> RewardedUnavailableReason.ADS_DISABLED
-            cfg.rewardedAdUnitId.isBlank() -> RewardedUnavailableReason.BLANK_UNIT_ID
-            context != null && !ConsentManager.canRequestAds(context) ->
-                RewardedUnavailableReason.CONSENT_DENIED
-            // IVT safety: daily cap first (longer wait), then the minimum
-            // gap between shown rewarded ads. Both block even a loaded ad.
             rewardedDailyCapReached(
                 storedDayKey = rewardedDayKeyStored,
                 storedCount = rewardedDayCount,
@@ -900,32 +875,20 @@ object AdManager {
                 nowElapsedMs = SystemClock.elapsedRealtime(),
                 cooldownSec = cfg.rewardedCooldownSec,
             ) > 0L -> RewardedUnavailableReason.COOLDOWN
-            rewardedAd != null -> null
+            rewardedReady() -> null
             rewardedLoadFailed -> RewardedUnavailableReason.LOAD_FAILED
             else -> RewardedUnavailableReason.NOT_LOADED_YET
         }
     }
 
-    /**
-     * Displays the preloaded Rewarded Video Ad to unlock a premium Table Theme / background song for 1 hour
-     * or trigger the 1-time Offline single-player "Undo".
-     */
     fun showRewardedAd(
         activity: Activity?,
         onRewardEarned: () -> Unit,
         onUnavailable: (RewardedUnavailableReason) -> Unit = {},
         onDismissedWithoutReward: () -> Unit = {},
-        /**
-         * Stable key for a grant that must survive process death between
-         * earn and dismiss (`theme:<name>` / `song:<name>`), consumed on
-         * next start via [consumePendingReward]. Null for grants tied to
-         * process-local state (offline undo snapshot), which cannot be
-         * meaningfully replayed after a restart.
-         */
         rewardKey: String? = null,
     ) {
         val cfg = RemoteAdsManager.config.value
-        val ad = rewardedAd
         if (activity != null) {
             RemoteAdsManager.refreshIfStaleAsync(activity.applicationContext)
         }
@@ -934,81 +897,100 @@ object AdManager {
             return
         }
         val reason = rewardedUnavailableReason(activity)
-        if (reason != null || ad == null) {
-            // A tap after a load failure (or before the first load lands)
-            // kicks an immediate retry instead of only saying "loading".
-            // Cooldown / daily-cap taps must NOT spin a preload-retry loop.
+        if (reason != null || !rewardedReady()) {
             if (reason != RewardedUnavailableReason.COOLDOWN &&
                 reason != RewardedUnavailableReason.DAILY_CAP &&
-                cfg.isRewardedEnabled && ConsentManager.canRequestAds(activity)
+                cfg.isRewardedEnabled
             ) {
                 rewardedRetryAttempt = 0
                 rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                 rewardedRetryRunnable = null
-                preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
+                preloadRewardedAd(activity.applicationContext)
             }
             onUnavailable(reason ?: RewardedUnavailableReason.NOT_LOADED_YET)
             return
         }
 
-        rewardedAd = null
-        _isRewardedAdReady.value = false
         var rewardGranted = false
         var settled = false
-
-        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
-            override fun onAdShowedFullScreenContent() {
-                _isFullscreenAdShowing.value = true
-                // Counts toward cooldown + daily cap only once actually shown.
-                persistRewardedShown(activity.applicationContext)
-            }
-
-            override fun onAdDismissedFullScreenContent() {
-                _isFullscreenAdShowing.value = false
-                preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
-                if (settled) return
-                settled = true
-                if (rewardGranted) {
-                    // Clear before granting: exactly one grant, whether
-                    // it happens here or via consumePendingReward after
-                    // a process death.
-                    if (rewardKey != null) clearPendingReward(activity.applicationContext)
-                    onRewardEarned()
-                } else {
-                    // Closed early: say so instead of silent nothing.
-                    onDismissedWithoutReward()
-                }
-            }
-
-            override fun onAdFailedToShowFullScreenContent(adError: AdError) {
-                recordAdLoadError(AdPlacement.REWARDED, adError.code, adError.message)
-                Log.w(TAG, "Rewarded ad failed to show: code=${adError.code}, msg=${adError.message}")
-                _isFullscreenAdShowing.value = false
-                preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
-                if (settled) return
-                settled = true
-                onUnavailable(RewardedUnavailableReason.SHOW_FAILED)
+        fun onShown() {
+            _isFullscreenAdShowing.value = true
+            persistRewardedShown(activity.applicationContext)
+        }
+        fun onClosed() {
+            _isFullscreenAdShowing.value = false
+            _isRewardedAdReady.value = false
+            preloadRewardedAd(activity.applicationContext)
+            if (settled) return
+            settled = true
+            if (rewardGranted) {
+                if (rewardKey != null) clearPendingReward(activity.applicationContext)
+                onRewardEarned()
+            } else {
+                onDismissedWithoutReward()
             }
         }
-
-        runCatching {
-            ad.show(
-                activity,
-                OnUserEarnedRewardListener {
-                    rewardGranted = true
-                    if (rewardKey != null) {
-                        persistPendingReward(activity.applicationContext, rewardKey)
-                    }
-                },
-            )
-        }.onFailure { err ->
-            Log.w(TAG, "Exception showing Rewarded ad: ${err.message}")
+        fun onShowFailed(code: Int, message: String) {
+            recordAdLoadError(AdPlacement.REWARDED, code, message)
             _isFullscreenAdShowing.value = false
-            preloadRewardedAd(activity.applicationContext, cfg.rewardedAdUnitId)
-            if (!settled) {
-                settled = true
-                onUnavailable(RewardedUnavailableReason.SHOW_FAILED)
+            _isRewardedAdReady.value = false
+            preloadRewardedAd(activity.applicationContext)
+            if (settled) return
+            settled = true
+            onUnavailable(RewardedUnavailableReason.SHOW_FAILED)
+        }
+        fun grantReward() {
+            rewardGranted = true
+            if (rewardKey != null) persistPendingReward(activity.applicationContext, rewardKey)
+        }
+
+        if (unityRewardedReady) {
+            unityRewardedReady = false
+            runCatching {
+                UnityAds.show(
+                    activity, UNITY_REWARDED_PLACEMENT, UnityAdsShowOptions(),
+                    object : IUnityAdsShowListener {
+                        override fun onUnityAdsShowStart(placementId: String) = onShown()
+                        override fun onUnityAdsShowClick(placementId: String) {}
+                        override fun onUnityAdsShowComplete(
+                            placementId: String,
+                            state: UnityAds.UnityAdsShowCompletionState,
+                        ) {
+                            if (state == UnityAds.UnityAdsShowCompletionState.COMPLETED) {
+                                grantReward()
+                            }
+                            onClosed()
+                        }
+
+                        override fun onUnityAdsShowFailure(
+                            placementId: String,
+                            error: UnityAds.UnityAdsShowError,
+                            message: String,
+                        ) = onShowFailed(error.ordinal, "Unity show $error: $message")
+                    },
+                )
+            }.onFailure { onShowFailed(-1, "Unity show exception: ${it.message}") }
+        } else {
+            val ad = vungleRewarded
+            vungleRewarded = null
+            if (ad == null) {
+                onUnavailable(RewardedUnavailableReason.NOT_LOADED_YET)
+                return
             }
+            ad.adListener = object : RewardedAdListener {
+                override fun onAdLoaded(baseAd: BaseAd) {}
+                override fun onAdStart(baseAd: BaseAd) = onShown()
+                override fun onAdImpression(baseAd: BaseAd) {}
+                override fun onAdEnd(baseAd: BaseAd) = onClosed()
+                override fun onAdClicked(baseAd: BaseAd) {}
+                override fun onAdLeftApplication(baseAd: BaseAd) {}
+                override fun onAdRewarded(baseAd: BaseAd) = grantReward()
+                override fun onAdFailedToLoad(baseAd: BaseAd, adError: VungleError) {}
+                override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) =
+                    onShowFailed(adError.code, "Vungle show: ${adError.localizedMessage}")
+            }
+            runCatching { ad.play() }
+                .onFailure { onShowFailed(-1, "Vungle show exception: ${it.message}") }
         }
     }
 }

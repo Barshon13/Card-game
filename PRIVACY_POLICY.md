@@ -28,7 +28,7 @@ To provide offline gameplay, online 2v2 multiplayer rooms, and local Bluetooth p
 
 - **App Verification Data:** We use **Firebase App Check** with the **Google Play Integrity API** to verify that requests to our online services come from the genuine DAK app installed from Google Play. This processes app and device integrity signals only to prevent abuse, bots, and unauthorized access to online rooms.
 
-- **Advertising Data:** We use **Google AdMob** to display non-intrusive ads on the Home Screen, after matches, and optional rewarded ads you choose to watch. Google AdMob may collect and share your device's Advertising ID and IP address to serve relevant or non-personalized ads and to measure ad performance. Where required, we ask for your consent before personalized advertising. You can reset or delete your Advertising ID anytime in your device settings.
+- **Advertising Data:** We use **Unity Ads** and **Liftoff Monetize (Vungle)** to display non-intrusive ads on the Home Screen, after matches, and optional rewarded ads you choose to watch. These ad networks may collect and share your device's Advertising ID and IP address to serve relevant or non-personalized ads and to measure ad performance. Where required, consent is asked before personalized advertising. You can reset or delete your Advertising ID anytime in your device settings.
 
 - **Notifications:** If you allow notifications, the App uses **Firebase Cloud Messaging** to send game-related notifications (such as update or match alerts). A notification token is generated for your device; you can turn notifications off anytime in your device settings.
 
@@ -52,7 +52,8 @@ The App uses trusted third-party services that have their own Privacy Policies:
 
 - [Google Play Services](https://policies.google.com/privacy)
 - [Firebase (Analytics, Authentication, Realtime Database, Cloud Messaging, App Check)](https://firebase.google.com/support/privacy)
-- [Google AdMob](https://support.google.com/admob/answer/6128543)
+- [Unity Ads](https://unity.com/legal/privacy-policy)
+- [Liftoff Monetize (Vungle)](https://liftoff.io/privacy-policy/)
 
 ## 4. Data Retention & Deletion
 

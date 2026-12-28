@@ -1,0 +1,79 @@
+# Direct ads v48 — Unity Ads + Liftoff/Vungle (AdMob dropped)
+
+Barshon's decision 2026-12-28: the AdMob application was **rejected**
+(loads failed with code 3, no fill), so v48/1.3.7 removes the Google
+Mobile Ads SDK, Google UMP, and both AdMob mediation adapters, and
+runs **Unity Ads + Liftoff/Vungle direct** with a code-level waterfall
+(Unity first, Vungle fallback, backoff retry 30s/60s/120s). AdMob is
+appealed separately; nothing in the app depends on it anymore.
+`docs/UNITY_MEDIATION.md` is superseded.
+
+## Wiring (compiled in `AdManager`)
+
+| Network | App/Game ID | Banner | Interstitial | Rewarded |
+|---|---|---|---|---|
+| Unity Ads 4.13.1 | Game ID `800560219` | `BP_Banner_Android` | `BP_Interstitial_Android` | `BP_Rewarded_Android` |
+| Liftoff/Vungle 7.4.3 (`com.vungle:vungle-ads:7.4.3`) | App ID `6b2feed39f50059c6e7f4ab8` | `DAK_BANNER-2382960` | `DAK_INTERSTITIAL-8998352` | `DAK_REWARDED-8122290` |
+
+- Real ads only: Unity `testMode=false`, no test placements. Never
+  click your own ads.
+- Placement rules unchanged: banner Home-only (320x50), interstitial
+  match-over only (180s cooldown), rewarded theme/song/hint (900s
+  cooldown, daily cap 8). Remote config still gates everything
+  fail-closed; the legacy `admobEnabled` JSON/Admin field is now the
+  direct-networks master switch (name kept for compatibility).
+- Legacy AdMob unit IDs are blanked in `remote-ads.json` and Admin
+  defaults, so old AdMob builds stop requesting the rejected AdMob
+  account while v48+ serves direct. After installing the new Admin,
+  Save once (latest=48, unit IDs blank) so RTDB `/adminConfig`
+  matches — RTDB is the primary config source.
+- Diagnostics: last error per placement (network + code + message)
+  shows in Settings → Ads status, in the rewarded toast suffix, and
+  in the Home banner placeholder, same as v46.
+
+## ⚠️ Dashboard action needed: bidding → waterfall/regular
+
+The Unity placements and Vungle placements were created for AdMob
+**bidding/mediation**. Direct SDK loads against a bidding placement
+typically fail (Vungle: "header bidding status does not match",
+code 224; Unity: no fill / load error). Before/while testing v48:
+
+1. **Unity dashboard** → project → Monetization → Ad units: set each
+   ad unit (`BP_Banner_Android`, `BP_Interstitial_Android`,
+   `BP_Rewarded_Android`) to a regular/waterfall ad unit for direct
+   integration (not "mediated/bidding"), or create fresh direct ad
+   units and update the constants in `AdManager` + this doc.
+2. **Liftoff dashboard** → app → placements `DAK_BANNER-2382960`,
+   `DAK_INTERSTITIAL-8998352`, `DAK_REWARDED-8122290`: turn
+   **In-App Bidding OFF** for each placement.
+3. Confirm both apps are **live/active** (not test mode) and payout +
+   tax details are filled in both dashboards, or earnings cannot be
+   paid out.
+4. `app-ads.txt` on barshon.me must carry the Unity and Liftoff lines
+   (each dashboard shows its exact line). The AdMob line may stay
+   while the appeal is pending.
+
+If ads still do not fill, read Settings → Ads status: the exact
+network + code distinguishes bidding-mismatch (Vungle 224), no fill,
+and init failures.
+
+## Privacy / Play Data safety notes
+
+- Removed: Google Mobile Ads + UMP. The UMP consent form and the
+  Settings privacy-options row are gone. Unity Ads presents its own
+  privacy consent flow where required (EEA); Liftoff/Vungle serves
+  limited/non-personalized ads until a consent status is provided.
+  Adding a CMP later = wire consent into `ConsentManager` and forward
+  to Unity (`gdpr.consent` MetaData) / Vungle (`setConsentStatus`).
+- Unity Ads and Liftoff/Vungle collect the Advertising ID, IP
+  address, device/app info and ad-interaction data for ad delivery
+  and measurement. `PRIVACY_POLICY.md` now names both networks
+  instead of AdMob.
+- Play Console → Data safety: keep **Device or other IDs**
+  (Advertising ID) collected + shared for **Advertising or
+  marketing**, and approximate location (IP-derived) if declared.
+  Remove any AdMob-specific declarations only if they were entered
+  as AdMob-only; the data types themselves do not change. The
+  `AD_ID` permission stays declared.
+- Target audience stays 18+; no child-directed treatment is set on
+  either network.

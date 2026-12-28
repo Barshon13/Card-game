@@ -71,24 +71,30 @@ data class RemoteAdConfig(
         get() = enabled && !admobEnabled && (title.isNotBlank() || subtitle.isNotBlank() || imageUrl.isNotBlank())
 
     /**
-     * Master switch: `enabled=false` turns EVERY AdMob path off (init,
-     * banner, interstitial, rewarded, consent), whatever the per-placement
-     * flags say. All callers must gate on these derived properties, never
-     * on the raw flags.
+     * Master switch: `enabled=false` turns EVERY ad path off (init,
+     * banner, interstitial, rewarded), whatever the per-placement flags
+     * say. All callers must gate on these derived properties, never on
+     * the raw flags. Since v48 ads run direct on Unity + Liftoff/Vungle
+     * (AdMob rejected); the legacy `admobEnabled` field name is kept
+     * for Admin/RTDB/Remote-Config compatibility and is now the
+     * direct-networks master switch. Placements are compiled into
+     * AdManager, so the legacy AdMob unit-ID fields no longer gate
+     * anything (blanking them in remote-ads.json turns ads OFF on old
+     * AdMob builds while v48+ keeps serving direct).
      */
     val isAdMobEnabled: Boolean
         get() = enabled && admobEnabled
 
     val isBannerEnabled: Boolean
-        get() = isAdMobEnabled && bannerEnabled && bannerAdUnitId.isNotBlank()
+        get() = isAdMobEnabled && bannerEnabled
 
     val isInterstitialEnabled: Boolean
-        get() = isAdMobEnabled && showInterstitialAfterMatch && interstitialAdUnitId.isNotBlank()
+        get() = isAdMobEnabled && showInterstitialAfterMatch
 
     val isRewardedEnabled: Boolean
-        get() = isAdMobEnabled && rewardedThemeEnabled && rewardedAdUnitId.isNotBlank()
+        get() = isAdMobEnabled && rewardedThemeEnabled
 
-    /** True when at least one AdMob placement could actually load an ad. */
+    /** True when at least one placement could actually load an ad. */
     val anyAdMobPlacementEnabled: Boolean
         get() = isBannerEnabled || isInterstitialEnabled || isRewardedEnabled
 

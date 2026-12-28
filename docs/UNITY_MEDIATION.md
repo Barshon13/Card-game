@@ -1,5 +1,9 @@
 # Unity Ads mediation (via AdMob) — setup
 
+> **SUPERSEDED 2026-12-28 (v48):** AdMob application rejected; Unity +
+> Liftoff/Vungle now run direct. See `docs/DIRECT_ADS_V48.md`. This
+> file is kept only as history of the mediation setup.
+
 Barshon approved 2026-12-26. The app side is done: Unity Ads SDK
 4.13.1 + Google's Unity mediation adapter 4.13.1.0 are in
 `android/app/build.gradle.kts` (the pair built/tested against
