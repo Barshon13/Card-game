@@ -87,8 +87,11 @@ data class AdminConfig(
     val bannerAdUnitId: String = "", // legacy AdMob, blank since v48
     val interstitialAdUnitId: String = "", // legacy AdMob, blank since v48
     val rewardedAdUnitId: String = "", // legacy AdMob, blank since v48
+    val unityBannerPlacement: String = "BP_BANNER",
+    val unityInterstitialPlacement: String = "BP_INTERSTITIAL",
+    val unityRewardedPlacement: String = "BP_Rewarded",
     val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 48,
+    val latestVersionCode: Int = 49,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
@@ -112,6 +115,9 @@ data class AdminConfig(
         "bannerAdUnitId" to bannerAdUnitId.trim(),
         "interstitialAdUnitId" to interstitialAdUnitId.trim(),
         "rewardedAdUnitId" to rewardedAdUnitId.trim(),
+        "unityBannerPlacement" to unityBannerPlacement.trim(),
+        "unityInterstitialPlacement" to unityInterstitialPlacement.trim(),
+        "unityRewardedPlacement" to unityRewardedPlacement.trim(),
         "minRequiredVersionCode" to minRequiredVersionCode,
         "latestVersionCode" to latestVersionCode,
         "updateTitle" to updateTitle.trim().take(80),
@@ -159,6 +165,9 @@ data class AdminConfig(
                 bannerAdUnitId = str("bannerAdUnitId", d.bannerAdUnitId),
                 interstitialAdUnitId = str("interstitialAdUnitId", d.interstitialAdUnitId),
                 rewardedAdUnitId = str("rewardedAdUnitId", d.rewardedAdUnitId),
+                unityBannerPlacement = str("unityBannerPlacement", d.unityBannerPlacement),
+                unityInterstitialPlacement = str("unityInterstitialPlacement", d.unityInterstitialPlacement),
+                unityRewardedPlacement = str("unityRewardedPlacement", d.unityRewardedPlacement),
                 minRequiredVersionCode = int("minRequiredVersionCode", d.minRequiredVersionCode).coerceIn(1, 100000),
                 latestVersionCode = int("latestVersionCode", d.latestVersionCode).coerceIn(1, 100000),
                 updateTitle = str("updateTitle", d.updateTitle),
@@ -1063,6 +1072,10 @@ private fun ControlTab(
     }
 
     GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🆔", "Unity placement ID (remote)")
+        TextField("Unity Banner", config.unityBannerPlacement) { onChange(config.copy(unityBannerPlacement = it)) }
+        TextField("Unity Interstitial", config.unityInterstitialPlacement) { onChange(config.copy(unityInterstitialPlacement = it)) }
+        TextField("Unity Rewarded", config.unityRewardedPlacement) { onChange(config.copy(unityRewardedPlacement = it)) }
         SectionTitle("🆔", "Ad unit ID (legacy AdMob, v48-এ লাগে না)")
         TextField("Banner", config.bannerAdUnitId) { onChange(config.copy(bannerAdUnitId = it)) }
         TextField("Interstitial", config.interstitialAdUnitId) { onChange(config.copy(interstitialAdUnitId = it)) }

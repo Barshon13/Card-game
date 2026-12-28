@@ -50,6 +50,10 @@ data class RemoteAdConfig(
     val bannerAdUnitId: String = "",
     val interstitialAdUnitId: String = "",
     val rewardedAdUnitId: String = "",
+    /** Unity placement overrides (v49); blank = compiled dashboard ID. */
+    val unityBannerPlacement: String = "",
+    val unityInterstitialPlacement: String = "",
+    val unityRewardedPlacement: String = "",
     val minRequiredVersionCode: Int = BuildConfig.VERSION_CODE,
     val latestVersionCode: Int = BuildConfig.VERSION_CODE,
     val updateTitle: String = DEFAULT_UPDATE_TITLE,
@@ -115,6 +119,9 @@ data class RemoteAdConfig(
         .put("bannerAdUnitId", bannerAdUnitId)
         .put("interstitialAdUnitId", interstitialAdUnitId)
         .put("rewardedAdUnitId", rewardedAdUnitId)
+        .put("unityBannerPlacement", unityBannerPlacement)
+        .put("unityInterstitialPlacement", unityInterstitialPlacement)
+        .put("unityRewardedPlacement", unityRewardedPlacement)
         .put("minRequiredVersionCode", minRequiredVersionCode)
         .put("latestVersionCode", latestVersionCode)
         .put("updateTitle", updateTitle)
@@ -187,6 +194,14 @@ data class RemoteAdConfig(
             if (!trimmed.startsWith(AD_UNIT_PUBLISHER_PREFIX)) return ""
             val suffix = trimmed.removePrefix(AD_UNIT_PUBLISHER_PREFIX)
             return if (suffix.length in 6..20 && suffix.all { it.isDigit() }) trimmed else ""
+        }
+
+        /** Unity placement ID: letters/digits/underscore/dash, else blank. */
+        fun sanitizePlacementId(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed.length in 1..64 &&
+                trimmed.all { it.isLetterOrDigit() || it == '_' || it == '-' }
+            ) trimmed else ""
         }
 
         const val DEFAULT_UPDATE_TITLE = "Update Available"
@@ -667,6 +682,9 @@ object RemoteAdsManager {
                 cached.interstitialAdUnitId
             },
             rewardedAdUnitId = parsed.rewardedAdUnitId.ifBlank { cached.rewardedAdUnitId },
+            unityBannerPlacement = parsed.unityBannerPlacement.ifBlank { cached.unityBannerPlacement },
+            unityInterstitialPlacement = parsed.unityInterstitialPlacement.ifBlank { cached.unityInterstitialPlacement },
+            unityRewardedPlacement = parsed.unityRewardedPlacement.ifBlank { cached.unityRewardedPlacement },
         )
     }.getOrNull()
 
@@ -804,6 +822,9 @@ object RemoteAdsManager {
             bannerAdUnitId = bannerId,
             interstitialAdUnitId = interstitialId,
             rewardedAdUnitId = rewardedId,
+            unityBannerPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityBannerPlacement", "")),
+            unityInterstitialPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityInterstitialPlacement", "")),
+            unityRewardedPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityRewardedPlacement", "")),
             minRequiredVersionCode = minReq,
             latestVersionCode = latest,
             updateTitle = updateTitle,

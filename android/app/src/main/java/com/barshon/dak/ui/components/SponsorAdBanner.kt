@@ -163,7 +163,7 @@ fun DirectBannerBar(
                 } else {
                     BannerView(
                         context.findActivity() ?: return@remember null,
-                        AdManager.UNITY_BANNER_PLACEMENT,
+                        AdManager.unityBannerPlacement(),
                         UnityBannerSize(320, 50),
                     ).apply {
                         setListener(object : BannerView.IListener {

@@ -217,9 +217,19 @@ object AdManager {
     // switching to waterfall/regular in the Unity dashboard to fill
     // direct requests — see docs/DIRECT_ADS_V48.md.
     const val UNITY_GAME_ID = "800560219"
-    const val UNITY_BANNER_PLACEMENT = "BP_Banner_Android"
-    const val UNITY_INTERSTITIAL_PLACEMENT = "BP_Interstitial_Android"
-    const val UNITY_REWARDED_PLACEMENT = "BP_Rewarded_Android"
+    const val UNITY_BANNER_PLACEMENT = "BP_BANNER"
+    const val UNITY_INTERSTITIAL_PLACEMENT = "BP_INTERSTITIAL"
+    const val UNITY_REWARDED_PLACEMENT = "BP_Rewarded"
+
+    // v49: placement IDs are remote-overridable (remote-ads.json / Admin
+    // RTDB) so a dashboard rename needs no new build; blank/invalid
+    // remote values fall back to the compiled dashboard IDs above.
+    fun unityBannerPlacement(): String =
+        RemoteAdsManager.config.value.unityBannerPlacement.ifBlank { UNITY_BANNER_PLACEMENT }
+    fun unityInterstitialPlacement(): String =
+        RemoteAdsManager.config.value.unityInterstitialPlacement.ifBlank { UNITY_INTERSTITIAL_PLACEMENT }
+    fun unityRewardedPlacement(): String =
+        RemoteAdsManager.config.value.unityRewardedPlacement.ifBlank { UNITY_REWARDED_PLACEMENT }
 
     // Liftoff Monetize / Vungle (direct). Same bidding caveat: turn
     // In-App Bidding OFF for these placements or direct loads fail.
@@ -529,7 +539,7 @@ object AdManager {
         isLoadingInterstitial = true
         if (unityInitialized) {
             runCatching {
-                UnityAds.load(UNITY_INTERSTITIAL_PLACEMENT, object : IUnityAdsLoadListener {
+                UnityAds.load(unityInterstitialPlacement(), object : IUnityAdsLoadListener {
                     override fun onUnityAdsAdLoaded(placementId: String) {
                         unityInterstitialReady = true
                         isLoadingInterstitial = false
@@ -656,7 +666,7 @@ object AdManager {
             unityInterstitialReady = false
             runCatching {
                 UnityAds.show(
-                    activity, UNITY_INTERSTITIAL_PLACEMENT, UnityAdsShowOptions(),
+                    activity, unityInterstitialPlacement(), UnityAdsShowOptions(),
                     object : IUnityAdsShowListener {
                         override fun onUnityAdsShowStart(placementId: String) {
                             _isFullscreenAdShowing.value = true
@@ -755,7 +765,7 @@ object AdManager {
         isLoadingRewarded = true
         if (unityInitialized) {
             runCatching {
-                UnityAds.load(UNITY_REWARDED_PLACEMENT, object : IUnityAdsLoadListener {
+                UnityAds.load(unityRewardedPlacement(), object : IUnityAdsLoadListener {
                     override fun onUnityAdsAdLoaded(placementId: String) {
                         unityRewardedReady = true
                         isLoadingRewarded = false
@@ -948,7 +958,7 @@ object AdManager {
             unityRewardedReady = false
             runCatching {
                 UnityAds.show(
-                    activity, UNITY_REWARDED_PLACEMENT, UnityAdsShowOptions(),
+                    activity, unityRewardedPlacement(), UnityAdsShowOptions(),
                     object : IUnityAdsShowListener {
                         override fun onUnityAdsShowStart(placementId: String) = onShown()
                         override fun onUnityAdsShowClick(placementId: String) {}

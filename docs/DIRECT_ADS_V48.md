@@ -12,7 +12,7 @@ appealed separately; nothing in the app depends on it anymore.
 
 | Network | App/Game ID | Banner | Interstitial | Rewarded |
 |---|---|---|---|---|
-| Unity Ads 4.13.1 | Game ID `800560219` | `BP_Banner_Android` | `BP_Interstitial_Android` | `BP_Rewarded_Android` |
+| Unity Ads 4.13.1 | Game ID `800560219` | `BP_BANNER` | `BP_INTERSTITIAL` | `BP_Rewarded` |
 | Liftoff/Vungle 7.4.3 (`com.vungle:vungle-ads:7.4.3`) | App ID `6b2feed39f50059c6e7f4ab8` | `DAK_BANNER-2382960` | `DAK_INTERSTITIAL-8998352` | `DAK_REWARDED-8122290` |
 
 - Real ads only: Unity `testMode=false`, no test placements. Never
@@ -39,8 +39,8 @@ typically fail (Vungle: "header bidding status does not match",
 code 224; Unity: no fill / load error). Before/while testing v48:
 
 1. **Unity dashboard** → project → Monetization → Ad units: set each
-   ad unit (`BP_Banner_Android`, `BP_Interstitial_Android`,
-   `BP_Rewarded_Android`) to a regular/waterfall ad unit for direct
+   ad unit (`BP_BANNER`, `BP_INTERSTITIAL`,
+   `BP_Rewarded`) to a regular/waterfall ad unit for direct
    integration (not "mediated/bidding"), or create fresh direct ad
    units and update the constants in `AdManager` + this doc.
 2. **Liftoff dashboard** → app → placements `DAK_BANNER-2382960`,
