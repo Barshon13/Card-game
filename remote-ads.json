@@ -11,7 +11,7 @@
   "bannerAdUnitId": "",
   "interstitialAdUnitId": "",
   "rewardedAdUnitId": "",
-  "minRequiredVersionCode": 42,
+  "minRequiredVersionCode": 48,
   "latestVersionCode": 48,
   "updateTitle": "Update Available",
   "updateMessage": "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
