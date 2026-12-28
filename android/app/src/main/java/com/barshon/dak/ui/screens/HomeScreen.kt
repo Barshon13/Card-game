@@ -82,7 +82,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteAdsManager
 import com.barshon.dak.network.RemoteSponsorAd
-import com.barshon.dak.ui.components.AdMobBannerBar
+import com.barshon.dak.ui.components.DirectBannerBar
 import com.barshon.dak.ui.components.AvatarPortrait
 import com.barshon.dak.ui.components.MiniTableThemeSwatch
 import com.barshon.dak.ui.components.SponsorAdBanner
@@ -154,12 +154,12 @@ fun HomeScreen(
     val profileInteraction = remember { MutableInteractionSource() }
     val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
     // Banner is Home-only and gated by showBannerOnHome; while a modal
-    // covers Home neither the AdMob banner nor the sponsor fallback is
+    // covers Home neither the direct banner nor the sponsor fallback is
     // composed (no obscured impressions, no second banner anywhere).
-    val showAdMobBanner = !modalOverlayOpen && remoteConfigLoaded &&
+    val showDirectBanner = !modalOverlayOpen && remoteConfigLoaded &&
         remoteAd.isBannerEnabled &&
         remoteAd.showBannerOnHome
-    val showSponsorFallback = !modalOverlayOpen && !showAdMobBanner &&
+    val showSponsorFallback = !modalOverlayOpen && !showDirectBanner &&
         remoteAd.isDisplayable && remoteAd.showOnHome
     // Reserve the banner slot whenever a banner MAY show (item 4):
     // before the remote config resolves (real ads are ON, so assume a
@@ -168,7 +168,7 @@ fun HomeScreen(
     // not composed then). Only a resolved config that disables every
     // Home placement releases the space, so content does not jump when
     // the banner appears/fails or a modal opens/closes. Exactly one of
-    // AdMob / sponsor is ever composed (no double banner).
+    // Direct / sponsor is ever composed (no double banner).
     val reserveHomeAdSlot = !remoteConfigLoaded ||
         (remoteAd.isBannerEnabled && remoteAd.showBannerOnHome) ||
         (remoteAd.isDisplayable && remoteAd.showOnHome)
@@ -741,9 +741,8 @@ fun HomeScreen(
             }
             }
 
-            if (showAdMobBanner) {
-                AdMobBannerBar(
-                    adUnitId = remoteAd.bannerAdUnitId,
+            if (showDirectBanner) {
+                DirectBannerBar(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 4.dp),

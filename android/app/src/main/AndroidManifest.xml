@@ -31,9 +31,9 @@
         android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Declared explicitly (AdMob SDK also merges it) so the Advertising
-         ID access matches the Play Data safety declaration. Ads remain
-         remotely OFF by default; this permission alone enables nothing. -->
+    <!-- Declared explicitly so Advertising ID access (Unity Ads +
+         Liftoff/Vungle direct, v48) matches the Play Data safety
+         declaration. Ads remain remotely gated; this alone enables nothing. -->
     <uses-permission android:name="com.google.android.gms.permission.AD_ID" />
 
     <!-- Play filtering: permissions above would otherwise IMPLY required
@@ -69,10 +69,6 @@
         android:supportsRtl="false"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Theme.Dak">
-
-        <meta-data
-            android:name="com.google.android.gms.ads.APPLICATION_ID"
-            android:value="ca-app-pub-5199665754619722~3168617913" />
 
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
