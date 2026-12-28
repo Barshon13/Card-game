@@ -1,6 +1,11 @@
 package com.barshon.dak.ui.components
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -157,7 +162,7 @@ fun DirectBannerBar(
                     null
                 } else {
                     BannerView(
-                        context,
+                        context.findActivity() ?: return@remember null,
                         AdManager.UNITY_BANNER_PLACEMENT,
                         UnityBannerSize(320, 50),
                     ).apply {
@@ -256,7 +261,7 @@ fun DirectBannerBar(
                 is BannerView -> runCatching { bannerView.destroy() }
                 is VungleBannerView -> runCatching {
                     bannerView.finishAd()
-                    bannerView.setAdListener(null)
+                    bannerView.adListener = null
                 }
             }
         }
@@ -291,4 +296,69 @@ fun DirectBannerBar(
     }
 }
 
-/
+private fun Context.findActivity(): Activity? {
+    var ctx: Context? = this
+    while (ctx is ContextWrapper) {
+        if (ctx is Activity) return ctx
+        ctx = ctx.baseContext
+    }
+    return null
+}
+
+/** Sponsor fallback banner (remote config creative), Home/after-match. */
+@Composable
+fun SponsorAdBanner(
+    ad: RemoteSponsorAd,
+    adBitmap: Bitmap? = null,
+    modifier: Modifier = Modifier,
+) {
+    if (!ad.isDisplayable) return
+    val context = LocalContext.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 520.dp)
+            .heightIn(min = 50.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(DakColors.PanelDark.copy(alpha = 0.92f))
+            .border(1.dp, DakColors.GoldSoft.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {
+                if (ad.clickUrl.isNotBlank()) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(ad.clickUrl))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }
+                }
+            }
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        if (adBitmap != null) {
+            Image(
+                bitmap = adBitmap.asImageBitmap(),
+                contentDescription = ad.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)),
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            if (ad.title.isNotBlank()) {
+                Text(ad.title, color = DakColors.GoldSoft, fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
+            if (ad.subtitle.isNotBlank()) {
+                Text(ad.subtitle, color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Icon(Icons.Rounded.OpenInNew, contentDescription = null,
+            tint = DakColors.GoldSoft, modifier = Modifier.size(16.dp))
+    }
+}
