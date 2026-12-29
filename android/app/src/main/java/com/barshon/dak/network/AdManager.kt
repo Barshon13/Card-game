@@ -194,8 +194,10 @@ fun effectiveRewardedNowMs(
  * Direct-network ads manager (v48). AdMob's application was rejected
  * (load error code 3, no fill), so the Google Mobile Ads SDK, UMP and
  * both AdMob mediation adapters are gone. Unity Ads and Liftoff/Vungle
- * now run DIRECT with a code-level waterfall per placement:
- * Unity first; on Unity load failure, Vungle; on both failing, the
+ * now run DIRECT with a code-level waterfall per placement.
+ * Banner: Unity first, Vungle fallback. Fullscreen (v50):
+ * Vungle first (Unity rewarded ran up to ~180s), Unity fallback,
+ * remote-flippable via `fullscreenVungleFirst`. On both failing, the
  * error (network + code) is recorded for Settings/toast/placeholder
  * diagnostics and a backoff retry is scheduled (30s/60s/120s cap).
  *
@@ -398,6 +400,10 @@ object AdManager {
                             AdPlacement.INTERSTITIAL, vungleError.code,
                             "Vungle init: ${vungleError.localizedMessage}",
                         )
+                        // Release preloads waiting for Vungle-first:
+                        // they now fall through to Unity.
+                        preloadInterstitial(appContext)
+                        preloadRewardedAd(appContext)
                     }
                 })
             }.onFailure {
@@ -517,13 +523,17 @@ object AdManager {
         unityRewardedReady || (vungleRewarded?.canPlayAd() == true)
 
     /**
-     * Waterfall preload: Unity first, Vungle on Unity failure (or when
-     * Unity is not initialized). [adUnitId] is the legacy AdMob unit ID
-     * from remote config and is ignored — placements are compiled in.
+     * Waterfall preload. Order (v50): Vungle first for fullscreen
+     * (shorter ads; Unity rewarded ran ~180s), Unity fallback —
+     * remote-flippable via `fullscreenVungleFirst`. [adUnitId] is the
+     * legacy AdMob unit ID from remote config and is ignored.
+     * [forceUnityFirst] is the internal escape hatch when Vungle init
+     * hangs: after 8s waiting, Unity loads instead of no ad at all.
      */
     fun preloadInterstitial(
         context: Context,
         @Suppress("UNUSED_PARAMETER") adUnitId: String = "",
+        forceUnityFirst: Boolean = false,
     ) {
         val appContext = context.applicationContext
         appContextRef = appContext
@@ -536,40 +546,79 @@ object AdManager {
             return
         }
         if (interstitialReady() || isLoadingInterstitial) return
+        val vungleFirst = !forceUnityFirst &&
+            RemoteAdsManager.config.value.fullscreenVungleFirst
+        if (vungleFirst && !vungleInitialized && vungleInitializing) {
+            // Wait for Vungle init (its callback re-preloads), but
+            // never forever: fall back to Unity after 8s.
+            mainHandler.postDelayed({
+                if (!vungleInitialized && !interstitialReady() && !isLoadingInterstitial) {
+                    preloadInterstitial(appContext, forceUnityFirst = true)
+                }
+            }, 8_000L)
+            return
+        }
         isLoadingInterstitial = true
-        if (unityInitialized) {
-            runCatching {
-                UnityAds.load(unityInterstitialPlacement(), object : IUnityAdsLoadListener {
-                    override fun onUnityAdsAdLoaded(placementId: String) {
-                        unityInterstitialReady = true
-                        isLoadingInterstitial = false
-                        interstitialRetryAttempt = 0
-                        recordAdLoadSuccess(AdPlacement.INTERSTITIAL)
-                        Log.d(TAG, "Unity interstitial loaded")
-                    }
-
-                    override fun onUnityAdsFailedToLoad(
-                        placementId: String,
-                        error: UnityAds.UnityAdsLoadError,
-                        message: String,
-                    ) {
-                        Log.w(TAG, "Unity interstitial failed: $error $message; trying Vungle")
-                        loadVungleInterstitial(appContext, error.ordinal, "Unity $error: $message")
-                    }
-                })
-            }.onFailure {
-                loadVungleInterstitial(appContext, -1, "Unity exception: ${it.message}")
+        if (vungleFirst && vungleInitialized) {
+            loadVungleInterstitial(appContext) { vCode, vMsg ->
+                Log.w(TAG, "Vungle interstitial failed: $vMsg; trying Unity")
+                loadUnityInterstitial(appContext) { uCode, uMsg ->
+                    failInterstitialLoad(uCode, "$uMsg (after $vMsg)")
+                }
             }
         } else {
-            loadVungleInterstitial(appContext, -1, "Unity not initialized")
+            loadUnityInterstitial(appContext) { uCode, uMsg ->
+                if (vungleInitialized) {
+                    Log.w(TAG, "Unity interstitial failed: $uMsg; trying Vungle")
+                    loadVungleInterstitial(appContext) { vCode, vMsg ->
+                        failInterstitialLoad(vCode, "$vMsg (after $uMsg)")
+                    }
+                } else {
+                    failInterstitialLoad(uCode, uMsg)
+                }
+            }
         }
     }
 
-    private fun loadVungleInterstitial(context: Context, unityCode: Int, unityMsg: String) {
+    private fun failInterstitialLoad(code: Int, message: String) {
+        isLoadingInterstitial = false
+        recordAdLoadError(AdPlacement.INTERSTITIAL, code, message)
+        scheduleInterstitialRetry()
+    }
+
+    private fun loadUnityInterstitial(
+        context: Context,
+        onFail: (Int, String) -> Unit,
+    ) {
+        if (!unityInitialized) {
+            onFail(-1, "Unity not initialized")
+            return
+        }
+        runCatching {
+            UnityAds.load(unityInterstitialPlacement(), object : IUnityAdsLoadListener {
+                override fun onUnityAdsAdLoaded(placementId: String) {
+                    unityInterstitialReady = true
+                    isLoadingInterstitial = false
+                    interstitialRetryAttempt = 0
+                    recordAdLoadSuccess(AdPlacement.INTERSTITIAL)
+                    Log.d(TAG, "Unity interstitial loaded")
+                }
+
+                override fun onUnityAdsFailedToLoad(
+                    placementId: String,
+                    error: UnityAds.UnityAdsLoadError,
+                    message: String,
+                ) = onFail(error.ordinal, "Unity $error: $message")
+            })
+        }.onFailure { onFail(-1, "Unity exception: ${it.message}") }
+    }
+
+    private fun loadVungleInterstitial(
+        context: Context,
+        onFail: (Int, String) -> Unit,
+    ) {
         if (!vungleInitialized) {
-            isLoadingInterstitial = false
-            recordAdLoadError(AdPlacement.INTERSTITIAL, unityCode, unityMsg)
-            scheduleInterstitialRetry()
+            onFail(-1, "Vungle not initialized")
             return
         }
         runCatching {
@@ -585,13 +634,8 @@ object AdManager {
 
                 override fun onAdFailedToLoad(baseAd: BaseAd, adError: VungleError) {
                     vungleInterstitial = null
-                    isLoadingInterstitial = false
-                    recordAdLoadError(
-                        AdPlacement.INTERSTITIAL, adError.code,
-                        "Vungle: ${adError.localizedMessage} (after $unityMsg)",
-                    )
                     Log.w(TAG, "Vungle interstitial failed: ${adError.code} ${adError.localizedMessage}")
-                    scheduleInterstitialRetry()
+                    onFail(adError.code, "Vungle: ${adError.localizedMessage}")
                 }
 
                 override fun onAdStart(baseAd: BaseAd) {}
@@ -602,11 +646,7 @@ object AdManager {
                 override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) {}
             }
             ad.load()
-        }.onFailure {
-            isLoadingInterstitial = false
-            recordAdLoadError(AdPlacement.INTERSTITIAL, unityCode, "$unityMsg; Vungle exception: ${it.message}")
-            scheduleInterstitialRetry()
-        }
+        }.onFailure { onFail(-1, "Vungle exception: ${it.message}") }
     }
 
     private fun scheduleInterstitialRetry() {
@@ -731,10 +771,15 @@ object AdManager {
         }
     }
 
-    /** Waterfall rewarded preload; [adUnitId] legacy/ignored, see above. */
+    /**
+     * Waterfall rewarded preload; order as [preloadInterstitial]
+     * (v50 Vungle first, Unity fallback, remote-flippable).
+     * [adUnitId] legacy/ignored, see above.
+     */
     fun preloadRewardedAd(
         context: Context,
         @Suppress("UNUSED_PARAMETER") adUnitId: String = "",
+        forceUnityFirst: Boolean = false,
     ) {
         val appContext = context.applicationContext
         val cfg = RemoteAdsManager.config.value
@@ -762,44 +807,80 @@ object AdManager {
             _isRewardedAdReady.value = rewardedReady()
             return
         }
+        val vungleFirst = !forceUnityFirst && cfg.fullscreenVungleFirst
+        if (vungleFirst && !vungleInitialized && vungleInitializing) {
+            mainHandler.postDelayed({
+                if (!vungleInitialized && !rewardedReady() && !isLoadingRewarded) {
+                    preloadRewardedAd(appContext, forceUnityFirst = true)
+                }
+            }, 8_000L)
+            return
+        }
         isLoadingRewarded = true
-        if (unityInitialized) {
-            runCatching {
-                UnityAds.load(unityRewardedPlacement(), object : IUnityAdsLoadListener {
-                    override fun onUnityAdsAdLoaded(placementId: String) {
-                        unityRewardedReady = true
-                        isLoadingRewarded = false
-                        rewardedLoadFailed = false
-                        rewardedRetryAttempt = 0
-                        recordAdLoadSuccess(AdPlacement.REWARDED)
-                        _isRewardedAdReady.value = true
-                        Log.d(TAG, "Unity rewarded loaded")
-                    }
-
-                    override fun onUnityAdsFailedToLoad(
-                        placementId: String,
-                        error: UnityAds.UnityAdsLoadError,
-                        message: String,
-                    ) {
-                        Log.w(TAG, "Unity rewarded failed: $error $message; trying Vungle")
-                        loadVungleRewarded(appContext, error.ordinal, "Unity $error: $message")
-                    }
-                })
-            }.onFailure {
-                loadVungleRewarded(appContext, -1, "Unity exception: ${it.message}")
+        if (vungleFirst && vungleInitialized) {
+            loadVungleRewarded(appContext) { vCode, vMsg ->
+                Log.w(TAG, "Vungle rewarded failed: $vMsg; trying Unity")
+                loadUnityRewarded(appContext) { uCode, uMsg ->
+                    failRewardedLoad(uCode, "$uMsg (after $vMsg)")
+                }
             }
         } else {
-            loadVungleRewarded(appContext, -1, "Unity not initialized")
+            loadUnityRewarded(appContext) { uCode, uMsg ->
+                if (vungleInitialized) {
+                    Log.w(TAG, "Unity rewarded failed: $uMsg; trying Vungle")
+                    loadVungleRewarded(appContext) { vCode, vMsg ->
+                        failRewardedLoad(vCode, "$vMsg (after $uMsg)")
+                    }
+                } else {
+                    failRewardedLoad(uCode, uMsg)
+                }
+            }
         }
     }
 
-    private fun loadVungleRewarded(context: Context, unityCode: Int, unityMsg: String) {
+    private fun failRewardedLoad(code: Int, message: String) {
+        isLoadingRewarded = false
+        rewardedLoadFailed = true
+        _isRewardedAdReady.value = false
+        recordAdLoadError(AdPlacement.REWARDED, code, message)
+        scheduleRewardedRetry()
+    }
+
+    private fun loadUnityRewarded(
+        context: Context,
+        onFail: (Int, String) -> Unit,
+    ) {
+        if (!unityInitialized) {
+            onFail(-1, "Unity not initialized")
+            return
+        }
+        runCatching {
+            UnityAds.load(unityRewardedPlacement(), object : IUnityAdsLoadListener {
+                override fun onUnityAdsAdLoaded(placementId: String) {
+                    unityRewardedReady = true
+                    isLoadingRewarded = false
+                    rewardedLoadFailed = false
+                    rewardedRetryAttempt = 0
+                    recordAdLoadSuccess(AdPlacement.REWARDED)
+                    _isRewardedAdReady.value = true
+                    Log.d(TAG, "Unity rewarded loaded")
+                }
+
+                override fun onUnityAdsFailedToLoad(
+                    placementId: String,
+                    error: UnityAds.UnityAdsLoadError,
+                    message: String,
+                ) = onFail(error.ordinal, "Unity $error: $message")
+            })
+        }.onFailure { onFail(-1, "Unity exception: ${it.message}") }
+    }
+
+    private fun loadVungleRewarded(
+        context: Context,
+        onFail: (Int, String) -> Unit,
+    ) {
         if (!vungleInitialized) {
-            isLoadingRewarded = false
-            rewardedLoadFailed = true
-            _isRewardedAdReady.value = false
-            recordAdLoadError(AdPlacement.REWARDED, unityCode, unityMsg)
-            scheduleRewardedRetry()
+            onFail(-1, "Vungle not initialized")
             return
         }
         runCatching {
@@ -817,15 +898,8 @@ object AdManager {
 
                 override fun onAdFailedToLoad(baseAd: BaseAd, adError: VungleError) {
                     vungleRewarded = null
-                    isLoadingRewarded = false
-                    rewardedLoadFailed = true
-                    _isRewardedAdReady.value = false
-                    recordAdLoadError(
-                        AdPlacement.REWARDED, adError.code,
-                        "Vungle: ${adError.localizedMessage} (after $unityMsg)",
-                    )
                     Log.w(TAG, "Vungle rewarded failed: ${adError.code} ${adError.localizedMessage}")
-                    scheduleRewardedRetry()
+                    onFail(adError.code, "Vungle: ${adError.localizedMessage}")
                 }
 
                 override fun onAdStart(baseAd: BaseAd) {}
@@ -837,12 +911,7 @@ object AdManager {
                 override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) {}
             }
             ad.load()
-        }.onFailure {
-            isLoadingRewarded = false
-            rewardedLoadFailed = true
-            recordAdLoadError(AdPlacement.REWARDED, unityCode, "$unityMsg; Vungle exception: ${it.message}")
-            scheduleRewardedRetry()
-        }
+        }.onFailure { onFail(-1, "Vungle exception: ${it.message}") }
     }
 
     private fun scheduleRewardedRetry() {
