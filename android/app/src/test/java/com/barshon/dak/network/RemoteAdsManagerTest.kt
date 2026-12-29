@@ -159,6 +159,29 @@ class RemoteAdsManagerTest {
     }
 
     @Test
+    fun `vungle placements and announcement schedule parse and round trip`() {
+        val parsed = RemoteAdsManager.parseJson(
+            "{\"vungleRewardedPlacement\":\"DAK_REWARDED-8122290\"," +
+                "\"playLiveVersionCode\":50," +
+                "\"announcement\":{\"enabled\":true,\"text\":\"hi\"," +
+                "\"startAt\":9999999999999,\"endAt\":0}}",
+        )
+        assertEquals("DAK_REWARDED-8122290", parsed.vungleRewardedPlacement)
+        assertEquals(50, parsed.playLiveVersionCode)
+        // Future schedule: announcement not active yet.
+        assertEquals(false, parsed.announcementEnabled)
+        assertEquals(9999999999999L, parsed.announcementStartAt)
+        val restored = RemoteAdsManager.parseJson(
+            RemoteAdConfig(
+                vungleBannerPlacement = "DAK_BANNER-2382960",
+                announcementEnabled = true, announcementText = "hi",
+            ).toJsonString(),
+        )
+        assertEquals("DAK_BANNER-2382960", restored.vungleBannerPlacement)
+        assertEquals(true, restored.announcementEnabled)
+    }
+
+    @Test
     fun `sane version codes pass through`() {
         val (min, latest) = RemoteAdConfig.sanitizeVersionCodes(21, 25, 25)
         assertEquals(21, min)

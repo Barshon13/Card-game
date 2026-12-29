@@ -564,7 +564,7 @@ fun DakGameRoot(
             StatsReporter.reportMatch(context)
             // Detailed anonymous event: one writer per match only
             // (offline device, or the private-match host) so a 4-phone
-            // match is not counted 4 times. No names/uid/room code.
+            // match is not counted 4 times. Writer UID only, no name/room.
             val isEventWriter = state.matchMode == MatchMode.OFFLINE ||
                 state.privateRoom.isHost
             if (isEventWriter) {
@@ -581,6 +581,7 @@ fun DakGameRoot(
                     rounds = state.roundHistory.size,
                     scoreX = state.cumulativePoints[TeamId.X] ?: 0,
                     scoreY = state.cumulativePoints[TeamId.Y] ?: 0,
+                    playerUid = userPrefs.playerId,
                 )
             }
             matchStartedAtMs = 0L

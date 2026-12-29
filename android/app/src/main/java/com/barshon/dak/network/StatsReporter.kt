@@ -137,20 +137,24 @@ object StatsReporter {
     }
 
     /**
-     * Anonymous completed-match event for Admin detail (2026-12-26).
-     * No names, no uid, no room code. Caller ensures only one device
+     * Completed-match event for Admin detail (2026-12-26; player
+     * UID added v51 at Barshon's request). No names, no room code.
+     * Caller ensures only one device
      * per match writes (offline device, or private-match host).
      * Local daily cap shares the match counter cap.
      */
     fun reportMatchEvent(
         context: Context, mode: String, startedAtMs: Long,
         targetScore: Int, winnerTeam: String, rounds: Int,
-        scoreX: Int, scoreY: Int,
+        scoreX: Int, scoreY: Int, playerUid: String = "",
     ) {
         val appContext = context.applicationContext
         runCatching {
             val now = System.currentTimeMillis()
             val start = if (startedAtMs in 1..now) startedAtMs else now
+            val cleanUid = playerUid.trim().take(40)
+                .takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) } ?: ""
+            val locale = java.util.Locale.getDefault()
             val event = mapOf<String, Any>(
                 "timestamp" to now,
                 "startedAt" to start,
@@ -162,12 +166,27 @@ object StatsReporter {
                 "scoreX" to scoreX.coerceIn(-500, 2000),
                 "scoreY" to scoreY.coerceIn(-500, 2000),
                 "appVersionCode" to BuildConfig.VERSION_CODE,
+                // v51: writer's player UID (dak_…) so Admin match
+                // statistics can group by player. No name/room code.
+                "playerUid" to cleanUid,
+                "language" to locale.language.take(8),
+                "country" to locale.country.take(8),
             )
             withAuth(appContext) {
-                FirebaseDatabase.getInstance(DATABASE_URL)
-                    .getReference("matchEvents").push().setValue(event)
+                val ref = FirebaseDatabase.getInstance(DATABASE_URL)
+                    .getReference("matchEvents")
+                ref.push().setValue(event)
                     .addOnFailureListener { e ->
-                        Log.w(TAG, "match event failed: ${e.message}")
+                        // Older published rules reject the new fields
+                        // ($other: false). Retry once without them so
+                        // the match is still counted until the updated
+                        // database.rules.json is deployed.
+                        Log.w(TAG, "match event with uid failed, retrying legacy: ${e.message}")
+                        val legacy = event - "playerUid" - "language" - "country"
+                        ref.push().setValue(legacy)
+                            .addOnFailureListener { e2 ->
+                                Log.w(TAG, "match event failed: ${e2.message}")
+                            }
                     }
             }
         }.onFailure { Log.w(TAG, "reportMatchEvent failed: ${it.message}") }

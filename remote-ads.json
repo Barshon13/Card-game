@@ -15,8 +15,12 @@
   "unityInterstitialPlacement": "DAK_INTERSTITIAL",
   "unityRewardedPlacement": "DAK_REWARDED",
   "fullscreenVungleFirst": true,
+  "vungleBannerPlacement": "DAK_BANNER-2382960",
+  "vungleInterstitialPlacement": "DAK_INTERSTITIAL-8998352",
+  "vungleRewardedPlacement": "DAK_REWARDED-8122290",
+  "playLiveVersionCode": 50,
   "minRequiredVersionCode": 48,
-  "latestVersionCode": 50,
+  "latestVersionCode": 51,
   "updateTitle": "Update Available",
   "updateMessage": "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
   "title": "DAK 2v2 Card Game",
@@ -27,7 +31,9 @@
   "showAfterMatch": false,
   "announcement": {
     "enabled": false,
-    "text": ""
+    "text": "",
+    "startAt": 0,
+    "endAt": 0
   },
   "maintenance": {
     "enabled": false,

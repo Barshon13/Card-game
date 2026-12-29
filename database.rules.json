@@ -87,6 +87,12 @@
         },
         "text": {
           ".validate": "newData.isString() && newData.val().length <= 300"
+        },
+        "startAt": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 9999999999999"
+        },
+        "endAt": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 9999999999999"
         }
       },
       "maintenance": {
@@ -102,6 +108,30 @@
       },
       "updatedAt": {
         ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 9999999999999"
+      },
+      "unityBannerPlacement": {
+        ".validate": "newData.isString() && newData.val().length <= 64"
+      },
+      "unityInterstitialPlacement": {
+        ".validate": "newData.isString() && newData.val().length <= 64"
+      },
+      "unityRewardedPlacement": {
+        ".validate": "newData.isString() && newData.val().length <= 64"
+      },
+      "vungleBannerPlacement": {
+        ".validate": "newData.isString() && newData.val().length <= 64"
+      },
+      "vungleInterstitialPlacement": {
+        ".validate": "newData.isString() && newData.val().length <= 64"
+      },
+      "vungleRewardedPlacement": {
+        ".validate": "newData.isString() && newData.val().length <= 64"
+      },
+      "fullscreenVungleFirst": {
+        ".validate": "newData.isBoolean()"
+      },
+      "playLiveVersionCode": {
+        ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
       }
     },
     "stats": {
@@ -238,6 +268,15 @@
         },
         "appVersionCode": {
           ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
+        },
+        "playerUid": {
+          ".validate": "newData.isString() && newData.val().length <= 40"
+        },
+        "language": {
+          ".validate": "newData.isString() && newData.val().length <= 8"
+        },
+        "country": {
+          ".validate": "newData.isString() && newData.val().length <= 8"
         }
       }
     },

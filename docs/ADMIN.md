@@ -90,3 +90,25 @@ has no `com.barshon.dak.admin` client and the google-services Gradle
 plugin will fail the admin build — so paste the workflow change only
 together with updating the secret, or keep the copy step out until then
 (admin then builds with the setup screen).
+
+## Admin v6 / Dak v51 (2026-12-29)
+
+- Version safety: Control records the Play-live version; Force above it
+  shows a red warning and Save needs explicit confirmation.
+- Ads control in one place: Unity + Vungle placement IDs (remote),
+  Vungle-first/Unity-first fullscreen toggle, per-placement toggles,
+  cooldowns, quick presets (ads off / banner only / all ads).
+- Announcement preview + schedule (now / tomorrow 24h / 7 days);
+  maintenance preview. Dak honours the schedule window.
+- Dashboard: match history with writer player UID (`dak_…`, tap to
+  copy), UID search, per-player grouping, version + language/country
+  breakdown, ads-status summary, match CSV copy, mark-all-read
+  feedback, close-expired-rooms, Admin font-size slider.
+- Match events carry `playerUid`, `language`, `country` from v51.
+  **Deploy the updated `database.rules.json`** for UID + the new
+  adminConfig fields to reach Firebase; until then Dak retries match
+  events without the new fields and Admin Save retries Firebase with
+  the legacy subset (GitHub always gets everything), so nothing breaks.
+- Push notifications are NOT sent from Admin (that needs a server
+  key, which must never live in an APK); announcement + schedule is
+  the in-app equivalent.

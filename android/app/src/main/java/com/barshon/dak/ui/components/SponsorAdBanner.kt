@@ -209,7 +209,7 @@ fun DirectBannerBar(
                 } else {
                     VungleBannerView(
                         context,
-                        AdManager.VUNGLE_BANNER_PLACEMENT,
+                        AdManager.vungleBannerPlacement(),
                         VungleAdSize.BANNER,
                     ).apply {
                         adListener = object : BannerAdListener {

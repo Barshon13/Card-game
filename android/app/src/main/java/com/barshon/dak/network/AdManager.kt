@@ -240,6 +240,13 @@ object AdManager {
     const val VUNGLE_INTERSTITIAL_PLACEMENT = "DAK_INTERSTITIAL-8998352"
     const val VUNGLE_REWARDED_PLACEMENT = "DAK_REWARDED-8122290"
 
+    fun vungleBannerPlacement(): String =
+        RemoteAdsManager.config.value.vungleBannerPlacement.ifBlank { VUNGLE_BANNER_PLACEMENT }
+    fun vungleInterstitialPlacement(): String =
+        RemoteAdsManager.config.value.vungleInterstitialPlacement.ifBlank { VUNGLE_INTERSTITIAL_PLACEMENT }
+    fun vungleRewardedPlacement(): String =
+        RemoteAdsManager.config.value.vungleRewardedPlacement.ifBlank { VUNGLE_REWARDED_PLACEMENT }
+
     @Volatile private var unityInitialized = false
     @Volatile private var vungleInitialized = false
     @Volatile private var unityInitializing = false
@@ -622,7 +629,7 @@ object AdManager {
             return
         }
         runCatching {
-            val ad = VungleInterstitialAd(context, VUNGLE_INTERSTITIAL_PLACEMENT, AdConfig())
+            val ad = VungleInterstitialAd(context, vungleInterstitialPlacement(), AdConfig())
             ad.adListener = object : InterstitialAdListener {
                 override fun onAdLoaded(baseAd: BaseAd) {
                     vungleInterstitial = ad
@@ -884,7 +891,7 @@ object AdManager {
             return
         }
         runCatching {
-            val ad = VungleRewardedAd(context, VUNGLE_REWARDED_PLACEMENT, AdConfig())
+            val ad = VungleRewardedAd(context, vungleRewardedPlacement(), AdConfig())
             ad.adListener = object : RewardedAdListener {
                 override fun onAdLoaded(baseAd: BaseAd) {
                     vungleRewarded = ad

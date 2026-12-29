@@ -63,6 +63,15 @@ data class RemoteAdConfig(
      * field (old Admin save) keeps the Vungle-first default.
      */
     val fullscreenVungleFirst: Boolean = true,
+    /** Vungle placement overrides (v51); blank = compiled dashboard ID. */
+    val vungleBannerPlacement: String = "",
+    val vungleInterstitialPlacement: String = "",
+    val vungleRewardedPlacement: String = "",
+    /** Play-live version Admin recorded; Dak only carries it for Admin safety checks. */
+    val playLiveVersionCode: Int = 0,
+    /** Announcement schedule (epoch ms); 0 = no bound. */
+    val announcementStartAt: Long = 0L,
+    val announcementEndAt: Long = 0L,
     val minRequiredVersionCode: Int = BuildConfig.VERSION_CODE,
     val latestVersionCode: Int = BuildConfig.VERSION_CODE,
     val updateTitle: String = DEFAULT_UPDATE_TITLE,
@@ -132,6 +141,10 @@ data class RemoteAdConfig(
         .put("unityInterstitialPlacement", unityInterstitialPlacement)
         .put("unityRewardedPlacement", unityRewardedPlacement)
         .put("fullscreenVungleFirst", fullscreenVungleFirst)
+        .put("vungleBannerPlacement", vungleBannerPlacement)
+        .put("vungleInterstitialPlacement", vungleInterstitialPlacement)
+        .put("vungleRewardedPlacement", vungleRewardedPlacement)
+        .put("playLiveVersionCode", playLiveVersionCode)
         .put("minRequiredVersionCode", minRequiredVersionCode)
         .put("latestVersionCode", latestVersionCode)
         .put("updateTitle", updateTitle)
@@ -144,7 +157,8 @@ data class RemoteAdConfig(
         .put("showAfterMatch", showAfterMatch)
         .put(
             "announcement",
-            JSONObject().put("enabled", announcementEnabled).put("text", announcementText),
+            JSONObject().put("enabled", announcementEnabled).put("text", announcementText)
+                .put("startAt", announcementStartAt).put("endAt", announcementEndAt),
         )
         .put(
             "maintenance",
@@ -836,6 +850,10 @@ object RemoteAdsManager {
             unityInterstitialPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityInterstitialPlacement", "")),
             unityRewardedPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityRewardedPlacement", "")),
             fullscreenVungleFirst = obj.optBoolean("fullscreenVungleFirst", true),
+            vungleBannerPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("vungleBannerPlacement", "")),
+            vungleInterstitialPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("vungleInterstitialPlacement", "")),
+            vungleRewardedPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("vungleRewardedPlacement", "")),
+            playLiveVersionCode = readVersionCode(obj, "playLiveVersionCode", 0),
             minRequiredVersionCode = minReq,
             latestVersionCode = latest,
             updateTitle = updateTitle,
@@ -851,8 +869,19 @@ object RemoteAdsManager {
             showAfterMatch = obj.optBoolean("showAfterMatch", false),
             // Admin announcement/maintenance: nested {enabled,text|message}
             // (RTDB /adminConfig shape) or flat announcementEnabled/... keys.
-            announcementEnabled = obj.optJSONObject("announcement")?.optBoolean("enabled", false)
-                ?: obj.optBoolean("announcementEnabled", false),
+            announcementEnabled = run {
+                val ann = obj.optJSONObject("announcement")
+                val on = ann?.optBoolean("enabled", false)
+                    ?: obj.optBoolean("announcementEnabled", false)
+                val startAt = ann?.optLong("startAt", 0L) ?: obj.optLong("announcementStartAt", 0L)
+                val endAt = ann?.optLong("endAt", 0L) ?: obj.optLong("announcementEndAt", 0L)
+                val nowMs = System.currentTimeMillis()
+                on && (startAt <= 0L || nowMs >= startAt) && (endAt <= 0L || nowMs <= endAt)
+            },
+            announcementStartAt = obj.optJSONObject("announcement")?.optLong("startAt", 0L)
+                ?: obj.optLong("announcementStartAt", 0L),
+            announcementEndAt = obj.optJSONObject("announcement")?.optLong("endAt", 0L)
+                ?: obj.optLong("announcementEndAt", 0L),
             announcementText = (obj.optJSONObject("announcement")?.optString("text", "")
                 ?: obj.optString("announcementText", "")).trim().take(300),
             maintenanceEnabled = obj.optJSONObject("maintenance")?.optBoolean("enabled", false)

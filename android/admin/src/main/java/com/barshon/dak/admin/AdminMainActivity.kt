@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -52,6 +53,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -93,13 +96,20 @@ data class AdminConfig(
     // v50: fullscreen Vungle-first (shorter ads); preserved on Save,
     // no Admin toggle yet — flip in remote-ads.json / RTDB if needed.
     val fullscreenVungleFirst: Boolean = true,
-    val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 50,
+    val vungleBannerPlacement: String = "DAK_BANNER-2382960",
+    val vungleInterstitialPlacement: String = "DAK_INTERSTITIAL-8998352",
+    val vungleRewardedPlacement: String = "DAK_REWARDED-8122290",
+    val minRequiredVersionCode: Int = 48,
+    val latestVersionCode: Int = 51,
+    /** Version actually serving on Play; Force above this locks players out. */
+    val playLiveVersionCode: Int = 50,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
     val announcementEnabled: Boolean = false,
     val announcementText: String = "",
+    val announcementStartAt: Long = 0L,
+    val announcementEndAt: Long = 0L,
     val maintenanceEnabled: Boolean = false,
     val maintenanceMessage: String = "",
     val title: String = "DAK 2v2 Card Game",
@@ -122,8 +132,12 @@ data class AdminConfig(
         "unityInterstitialPlacement" to unityInterstitialPlacement.trim(),
         "unityRewardedPlacement" to unityRewardedPlacement.trim(),
         "fullscreenVungleFirst" to fullscreenVungleFirst,
+        "vungleBannerPlacement" to vungleBannerPlacement.trim(),
+        "vungleInterstitialPlacement" to vungleInterstitialPlacement.trim(),
+        "vungleRewardedPlacement" to vungleRewardedPlacement.trim(),
         "minRequiredVersionCode" to minRequiredVersionCode,
         "latestVersionCode" to latestVersionCode,
+        "playLiveVersionCode" to playLiveVersionCode,
         "updateTitle" to updateTitle.trim().take(80),
         "updateMessage" to updateMessage.trim().take(240),
         "title" to title,
@@ -135,6 +149,8 @@ data class AdminConfig(
         "announcement" to mapOf(
             "enabled" to announcementEnabled,
             "text" to announcementText.trim().take(300),
+            "startAt" to announcementStartAt,
+            "endAt" to announcementEndAt,
         ),
         "maintenance" to mapOf(
             "enabled" to maintenanceEnabled,
@@ -142,6 +158,26 @@ data class AdminConfig(
         ),
         "updatedAt" to ServerValue.TIMESTAMP,
     )
+
+    /**
+     * Subset the currently-published RTDB rules accept. Newer fields
+     * (placements, order, schedule, play-live) are rejected by the old
+     * $other:false rules until database.rules.json is redeployed, so
+     * Save retries with this map instead of failing outright.
+     */
+    fun toLegacyMap(): Map<String, Any?> {
+        val full = toMap().toMutableMap()
+        listOf(
+            "unityBannerPlacement", "unityInterstitialPlacement", "unityRewardedPlacement",
+            "fullscreenVungleFirst", "vungleBannerPlacement", "vungleInterstitialPlacement",
+            "vungleRewardedPlacement", "playLiveVersionCode",
+        ).forEach { full.remove(it) }
+        full["announcement"] = mapOf(
+            "enabled" to announcementEnabled,
+            "text" to announcementText.trim().take(300),
+        )
+        return full
+    }
 
     companion object {
         fun fromSnapshot(snap: DataSnapshot): AdminConfig {
@@ -153,6 +189,8 @@ data class AdminConfig(
                 snap.child(key).getValue(Long::class.java)?.toInt() ?: fallback
             fun str(key: String, fallback: String) =
                 snap.child(key).getValue(String::class.java) ?: fallback
+            fun long(key: String, fallback: Long) =
+                snap.child(key).getValue(Long::class.java) ?: fallback
             val ann = snap.child("announcement")
             val maint = snap.child("maintenance")
             return AdminConfig(
@@ -173,6 +211,10 @@ data class AdminConfig(
                 unityInterstitialPlacement = str("unityInterstitialPlacement", d.unityInterstitialPlacement),
                 unityRewardedPlacement = str("unityRewardedPlacement", d.unityRewardedPlacement),
                 fullscreenVungleFirst = bool("fullscreenVungleFirst", d.fullscreenVungleFirst),
+                vungleBannerPlacement = str("vungleBannerPlacement", d.vungleBannerPlacement),
+                vungleInterstitialPlacement = str("vungleInterstitialPlacement", d.vungleInterstitialPlacement),
+                vungleRewardedPlacement = str("vungleRewardedPlacement", d.vungleRewardedPlacement),
+                playLiveVersionCode = int("playLiveVersionCode", d.playLiveVersionCode).coerceIn(1, 100000),
                 minRequiredVersionCode = int("minRequiredVersionCode", d.minRequiredVersionCode).coerceIn(1, 100000),
                 latestVersionCode = int("latestVersionCode", d.latestVersionCode).coerceIn(1, 100000),
                 updateTitle = str("updateTitle", d.updateTitle),
@@ -180,6 +222,8 @@ data class AdminConfig(
                 announcementEnabled =
                     ann.child("enabled").getValue(Boolean::class.java) ?: false,
                 announcementText = ann.child("text").getValue(String::class.java) ?: "",
+                announcementStartAt = ann.child("startAt").getValue(Long::class.java) ?: 0L,
+                announcementEndAt = ann.child("endAt").getValue(Long::class.java) ?: 0L,
                 maintenanceEnabled =
                     maint.child("enabled").getValue(Boolean::class.java) ?: false,
                 maintenanceMessage = maint.child("message").getValue(String::class.java) ?: "",
@@ -393,6 +437,8 @@ data class MatchEventInfo(
     val id: String, val timestamp: Long, val startedAt: Long,
     val durationSec: Long, val mode: String, val targetScore: Long,
     val winnerTeam: String, val rounds: Long, val scoreX: Long, val scoreY: Long,
+    val playerUid: String = "", val appVersionCode: Long = 0L,
+    val language: String = "", val country: String = "",
 )
 
 data class FeedbackInfo(
@@ -427,6 +473,13 @@ private fun AdminHome(auth: FirebaseAuth) {
     var status by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var roomToClose by remember { mutableStateOf<RoomInfo?>(null) }
+    var confirmDangerousSave by remember { mutableStateOf(false) }
+    var fontScale by remember {
+        mutableStateOf(
+            context.getSharedPreferences("dak_admin_ui", android.content.Context.MODE_PRIVATE)
+                .getFloat("font_scale", 1f).coerceIn(0.85f, 1.4f)
+        )
+    }
     var days by remember { mutableStateOf<List<DayStats>>(emptyList()) }
     var statsError by remember { mutableStateOf<String?>(null) }
     var crashes by remember { mutableStateOf<List<CrashInfo>>(emptyList()) }
@@ -577,6 +630,10 @@ private fun AdminHome(auth: FirebaseAuth) {
                         rounds = m.child("rounds").getValue(Long::class.java) ?: 0L,
                         scoreX = m.child("scoreX").getValue(Long::class.java) ?: 0L,
                         scoreY = m.child("scoreY").getValue(Long::class.java) ?: 0L,
+                        playerUid = m.child("playerUid").getValue(String::class.java) ?: "",
+                        appVersionCode = m.child("appVersionCode").getValue(Long::class.java) ?: 0L,
+                        language = m.child("language").getValue(String::class.java) ?: "",
+                        country = m.child("country").getValue(String::class.java) ?: "",
                     )
                 }.sortedByDescending { it.timestamp }
             }
@@ -595,9 +652,19 @@ private fun AdminHome(auth: FirebaseAuth) {
         }
     }
 
-    fun save() {
+    fun save(forceConfirmed: Boolean = false) {
         if (config.minRequiredVersionCode < 1 || config.latestVersionCode < 1) {
             status = "✗ Force/latest খালি বা 0 — ঠিক সংখ্যা বসিয়ে Save করো"
+            return
+        }
+        if (config.minRequiredVersionCode > config.latestVersionCode) {
+            status = "✗ Force (min) latest-এর চেয়ে বড় হতে পারে না"
+            return
+        }
+        // Version safety: Force above the Play-live version locks out
+        // every older install with no update to take. Confirm first.
+        if (!forceConfirmed && config.playLiveVersionCode in 1 until config.minRequiredVersionCode) {
+            confirmDangerousSave = true
             return
         }
         // Save goes to BOTH places: Firebase RTDB /adminConfig (live)
@@ -620,16 +687,29 @@ private fun AdminHome(auth: FirebaseAuth) {
                 else -> "✗ Save হয়নি — নিচে দেখো"
             }
         }
-        db.getReference("adminConfig").setValue(config.toMap())
+        val configRef = db.getReference("adminConfig")
+        configRef.setValue(config.toMap())
             .addOnSuccessListener {
                 firebaseDone = true; firebaseOk = true
                 firebaseStatus = "✓ Firebase: সংরক্ষিত — app-এ সঙ্গে সঙ্গে চালু"
                 maybeFinish()
             }
             .addOnFailureListener { e ->
-                firebaseDone = true; firebaseOk = false
-                firebaseStatus = "Firebase: Save হয়নি: ${e.message}"
-                maybeFinish()
+                // Published rules may predate the new fields
+                // ($other:false). Retry with the legacy subset so the
+                // core controls still link; GitHub carries everything.
+                configRef.setValue(config.toLegacyMap())
+                    .addOnSuccessListener {
+                        firebaseDone = true; firebaseOk = true
+                        firebaseStatus = "⚠ Firebase: মূল setting সংরক্ষিত, নতুন field (placement/order/schedule) " +
+                            "rules পুরনো বলে যায়নি — database.rules.json deploy করলে যাবে। GitHub-এ সব গেছে।"
+                        maybeFinish()
+                    }
+                    .addOnFailureListener { e2 ->
+                        firebaseDone = true; firebaseOk = false
+                        firebaseStatus = "Firebase: Save হয়নি: ${e2.message ?: e.message}"
+                        maybeFinish()
+                    }
             }
         val token = GithubTokenStore.loadToken(context)
         if (token.isNullOrBlank()) {
@@ -654,6 +734,10 @@ private fun AdminHome(auth: FirebaseAuth) {
     val todayStats = days.firstOrNull { it.day == today }
     val unread = feedback.count { !it.read }
 
+    val baseDensity = LocalDensity.current
+    CompositionLocalProvider(
+        LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * fontScale)
+    ) {
     Column(Modifier.fillMaxSize()) {
         // Header
         Row(
@@ -663,7 +747,7 @@ private fun AdminHome(auth: FirebaseAuth) {
             Column(Modifier.weight(1f)) {
                 Text("♠ DAK ADMIN", fontSize = 21.sp, fontWeight = FontWeight.Black, color = Gold, letterSpacing = 2.sp)
                 Text(
-                    (if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে") + " · Admin v4",
+                    (if (config.maintenanceEnabled) "🔧 Maintenance চালু" else "● সব চলছে") + " · Admin v6",
                     fontSize = 12.sp,
                     color = if (config.maintenanceEnabled) Danger else Color(0xFF4ADE80),
                 )
@@ -697,7 +781,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                         liveRooms = liveRooms.size, totalRooms = rooms.size,
                         playersOnline = playersOnline, todayStats = todayStats,
                         days = days, unread = unread, crashCount = crashes.size,
-                        matchEvents = matchEvents,
+                        matchEvents = matchEvents, config = config,
                         errors = listOfNotNull(roomsError, statsError, matchEventsError),
                         onOpenInbox = { tab = Tab.INBOX },
                     )
@@ -719,6 +803,12 @@ private fun AdminHome(auth: FirebaseAuth) {
                             githubTokenSaved = false
                             githubStatus = "GitHub token মুছে ফেলা হয়েছে"
                         },
+                        fontScale = fontScale,
+                        onFontScale = { v ->
+                            fontScale = v
+                            context.getSharedPreferences("dak_admin_ui", android.content.Context.MODE_PRIVATE)
+                                .edit().putFloat("font_scale", v).apply()
+                        },
                         onChange = { config = it }, onSave = { save() },
                     )
                     Tab.INBOX -> InboxTab(
@@ -729,6 +819,11 @@ private fun AdminHome(auth: FirebaseAuth) {
                     Tab.ROOMS -> RoomsTab(
                         rooms = rooms, now = now, error = roomsError,
                         onClose = { roomToClose = it },
+                        onCloseExpired = {
+                            val expired = rooms.filter { it.expiresAt in 1..now }
+                            expired.forEach { db.getReference("rooms").child(it.code).removeValue() }
+                            status = "মেয়াদ-শেষ ${expired.size}টা রুম বন্ধ করা হয়েছে ✓"
+                        },
                     )
                 }
                 Spacer(Modifier.height(16.dp))
@@ -774,6 +869,30 @@ private fun AdminHome(auth: FirebaseAuth) {
         }
     }
 
+    } // CompositionLocalProvider (font scale)
+
+    if (confirmDangerousSave) {
+        AlertDialog(
+            onDismissRequest = { confirmDangerousSave = false },
+            title = { Text("⚠ Player আটকে যাবে") },
+            text = {
+                Text(
+                    "Force version ${config.minRequiredVersionCode}, কিন্তু Play-live " +
+                        "${config.playLiveVersionCode}। এর নিচের সব install update চাইবে, " +
+                        "কিন্তু Play-তে update নেই — তারা খেলতে পারবে না। তবু Save করবে?"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { confirmDangerousSave = false; save(forceConfirmed = true) }) {
+                    Text("তবু Save", color = Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDangerousSave = false }) { Text("না, থাক") }
+            },
+        )
+    }
+
     roomToClose?.let { room ->
         AlertDialog(
             onDismissRequest = { roomToClose = null },
@@ -817,8 +936,11 @@ private fun DashboardTab(
     liveRooms: Int, totalRooms: Int, playersOnline: Int,
     todayStats: DayStats?, days: List<DayStats>,
     unread: Int, crashCount: Int, matchEvents: List<MatchEventInfo>, errors: List<String>,
+    config: AdminConfig = AdminConfig(),
     onOpenInbox: () -> Unit,
 ) {
+    val clipboard = LocalClipboardManager.current
+    var uidQuery by remember { mutableStateOf("") }
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         StatTile("🃏", "Live রুম (মোট $totalRooms)", "$liveRooms", Modifier.weight(1f))
         StatTile("👥", "খেলোয়াড় online", "$playersOnline", Modifier.weight(1f))
@@ -874,19 +996,123 @@ private fun DashboardTab(
                     "🤖 Offline ${todayEvents.count { it.mode == "offline" }}",
                 color = Cream, fontSize = 14.sp,
             )
-            matchEvents.take(20).forEach { m ->
+            val withUid = matchEvents.filter { it.playerUid.isNotBlank() }
+            Text(
+                "🆔 UIDসহ match ${withUid.size}/${matchEvents.size} · আলাদা player " +
+                    "${withUid.map { it.playerUid }.distinct().size}" +
+                    if (withUid.isEmpty()) " — UID v51 থেকে আসবে (rules deploy লাগবে)" else "",
+                color = GoldSoft, fontSize = 13.sp,
+            )
+            OutlinedTextField(
+                value = uidQuery, onValueChange = { uidQuery = it },
+                label = { Text("UID দিয়ে খোঁজো") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            val shown = matchEvents
+                .filter { uidQuery.isBlank() || it.playerUid.contains(uidQuery.trim(), ignoreCase = true) }
+                .take(20)
+            shown.forEach { m ->
                 val modeLabel = when (m.mode) {
                     "online" -> "🌐 Online"; "bluetooth" -> "📶 Bluetooth"; else -> "🤖 Offline"
                 }
+                Column {
+                    Text(
+                        "$modeLabel · শুরু ${formatTimestamp(m.startedAt)} · " +
+                            "${m.durationSec / 60} মি ${m.durationSec % 60} সে · " +
+                            "target ${m.targetScore} · ${m.rounds} round · " +
+                            "X ${m.scoreX}–${m.scoreY} Y · জিতেছে ${m.winnerTeam}" +
+                            if (m.appVersionCode > 0) " · v${m.appVersionCode}" else "",
+                        color = Muted, fontSize = 12.sp,
+                    )
+                    if (m.playerUid.isNotBlank()) {
+                        Text(
+                            "🆔 ${m.playerUid}" +
+                                if (m.language.isNotBlank()) " · ${m.language}/${m.country}" else "",
+                            color = GoldSoft, fontSize = 12.sp,
+                            modifier = Modifier.clickable {
+                                clipboard.setText(AnnotatedString(m.playerUid))
+                            },
+                        )
+                    }
+                }
+            }
+            OutlinedButton(onClick = {
+                val csv = buildString {
+                    appendLine("timestamp,mode,playerUid,appVersionCode,language,country,durationSec,targetScore,rounds,scoreX,scoreY,winnerTeam")
+                    matchEvents.forEach { m ->
+                        appendLine(
+                            "${m.timestamp},${m.mode},${m.playerUid},${m.appVersionCode}," +
+                                "${m.language},${m.country},${m.durationSec},${m.targetScore}," +
+                                "${m.rounds},${m.scoreX},${m.scoreY},${m.winnerTeam}"
+                        )
+                    }
+                }
+                clipboard.setText(AnnotatedString(csv))
+            }) { Text("📋 Match CSV কপি করো") }
+        }
+    }
+
+    // Player stats from match events (UID grouping, v51+).
+    val byUid = matchEvents.filter { it.playerUid.isNotBlank() }.groupBy { it.playerUid }
+    if (byUid.isNotEmpty()) {
+        GlassCard(Modifier.fillMaxWidth()) {
+            SectionTitle("👤", "Player (UID অনুযায়ী)", badge = byUid.size)
+            byUid.entries.sortedByDescending { it.value.size }.take(10).forEach { (uid, list) ->
                 Text(
-                    "$modeLabel · শুরু ${formatTimestamp(m.startedAt)} · " +
-                        "${m.durationSec / 60} মি ${m.durationSec % 60} সে · " +
-                        "target ${m.targetScore} · ${m.rounds} round · " +
-                        "X ${m.scoreX}–${m.scoreY} Y · জিতেছে ${m.winnerTeam}",
+                    "🆔 $uid · ${list.size} match · শেষ ${formatTimestamp(list.maxOf { it.timestamp })}" +
+                        " · online ${list.count { it.mode == "online" }}" +
+                        " · bluetooth ${list.count { it.mode == "bluetooth" }}" +
+                        " · offline ${list.count { it.mode == "offline" }}",
                     color = Muted, fontSize = 12.sp,
                 )
             }
+            val versions = matchEvents.filter { it.appVersionCode > 0 }
+                .groupingBy { it.appVersionCode }.eachCount()
+            if (versions.isNotEmpty()) {
+                Text(
+                    "Version: " + versions.entries.sortedByDescending { it.key }
+                        .joinToString(" · ") { "v${it.key}: ${it.value}" },
+                    color = Cream, fontSize = 13.sp,
+                )
+            }
+            val langs = matchEvents.filter { it.language.isNotBlank() }
+                .groupingBy { "${it.language}/${it.country}" }.eachCount()
+            if (langs.isNotEmpty()) {
+                Text(
+                    "ভাষা/দেশ: " + langs.entries.sortedByDescending { it.value }
+                        .joinToString(" · ") { "${it.key}: ${it.value}" },
+                    color = Cream, fontSize = 13.sp,
+                )
+            }
         }
+    }
+
+    // Ads status as configured (fill itself is only visible on a phone).
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("📺", "Ads status (setting অনুযায়ী)")
+        Text(
+            when {
+                !config.enabled || !config.admobEnabled -> "🔴 সব ads বন্ধ"
+                else -> "🟢 Ads চালু · Banner ${if (config.bannerEnabled) "on" else "off"}" +
+                    " · Interstitial ${if (config.showInterstitialAfterMatch) "on" else "off"}" +
+                    " · Rewarded ${if (config.rewardedThemeEnabled) "on" else "off"}"
+            },
+            color = Cream, fontSize = 14.sp,
+        )
+        Text(
+            "Fullscreen আগে: ${if (config.fullscreenVungleFirst) "Vungle (ছোট)" else "Unity"}" +
+                " · Unity ${config.unityBannerPlacement}/${config.unityInterstitialPlacement}/${config.unityRewardedPlacement}" +
+                " · Vungle ${config.vungleBannerPlacement}/${config.vungleInterstitialPlacement}/${config.vungleRewardedPlacement}",
+            color = Muted, fontSize = 12.sp,
+        )
+        Text(
+            "Force ${config.minRequiredVersionCode} · Latest ${config.latestVersionCode}" +
+                " · Play-live ${config.playLiveVersionCode}" +
+                if (config.minRequiredVersionCode > config.playLiveVersionCode)
+                    " · ⚠ Force Play-live-এর উপরে!" else "",
+            color = if (config.minRequiredVersionCode > config.playLiveVersionCode) Danger else Muted,
+            fontSize = 12.sp,
+        )
     }
 
     errors.forEach { Text(it, color = Danger, fontSize = 13.sp) }
@@ -999,6 +1225,7 @@ private fun ControlTab(
     firebaseStatus: String?, githubStatus: String?,
     githubTokenSaved: Boolean,
     onSaveGithubToken: (String) -> Unit, onClearGithubToken: () -> Unit,
+    fontScale: Float = 1f, onFontScale: (Float) -> Unit = {},
     onChange: (AdminConfig) -> Unit, onSave: () -> Unit,
 ) {
     var githubTokenInput by remember { mutableStateOf("") }
@@ -1022,6 +1249,33 @@ private fun ControlTab(
         }
         ToggleRow("🎁", "Rewarded theme unlock", config.rewardedThemeEnabled) {
             onChange(config.copy(rewardedThemeEnabled = it))
+        }
+        ToggleRow("⚡", "Fullscreen-এ Vungle আগে (ছোট ad)", config.fullscreenVungleFirst) {
+            onChange(config.copy(fullscreenVungleFirst = it))
+        }
+        Text("Quick preset (Save করলে চালু হবে):", color = Muted, fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                onChange(config.copy(enabled = false, admobEnabled = false))
+            }) { Text("🚫 Ads বন্ধ") }
+            OutlinedButton(onClick = {
+                onChange(
+                    config.copy(
+                        enabled = true, admobEnabled = true, bannerEnabled = true,
+                        showBannerOnHome = true, showInterstitialAfterMatch = false,
+                        rewardedThemeEnabled = false,
+                    )
+                )
+            }) { Text("🖼️ শুধু banner") }
+            OutlinedButton(onClick = {
+                onChange(
+                    config.copy(
+                        enabled = true, admobEnabled = true, bannerEnabled = true,
+                        showBannerOnHome = true, showInterstitialAfterMatch = true,
+                        rewardedThemeEnabled = true, fullscreenVungleFirst = true,
+                    )
+                )
+            }) { Text("✅ সব ads") }
         }
         SliderRow(
             "⏱️", "Interstitial বিরতি", "${config.interstitialCooldownSec} সে.",
@@ -1051,6 +1305,16 @@ private fun ControlTab(
                 }
             }
         }
+        NumberField("Play-তে live version", config.playLiveVersionCode) {
+            onChange(config.copy(playLiveVersionCode = it))
+        }
+        if (config.minRequiredVersionCode > config.playLiveVersionCode && config.playLiveVersionCode > 0) {
+            Text(
+                "🔴 সতর্কতা: Force ${config.minRequiredVersionCode} Play-live ${config.playLiveVersionCode}-এর উপরে — " +
+                    "Save করলে পুরনো player আটকে যাবে। নিশ্চিতকরণ ছাড়া Save হবে না।",
+                color = Danger, fontSize = 13.sp,
+            )
+        }
         TextField("Update শিরোনাম", config.updateTitle) { onChange(config.copy(updateTitle = it)) }
         TextField("Update বার্তা", config.updateMessage) { onChange(config.copy(updateMessage = it)) }
     }
@@ -1062,6 +1326,44 @@ private fun ControlTab(
         }
         if (config.announcementEnabled) {
             TextField("ঘোষণার লেখা", config.announcementText) { onChange(config.copy(announcementText = it)) }
+            if (config.announcementText.isNotBlank()) {
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF062117)).padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("👁️ Preview — Home-এ এমন দেখাবে", color = Muted, fontSize = 11.sp)
+                    Text("📣 ঘোষণা", color = GoldSoft, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(config.announcementText, color = Cream, fontSize = 15.sp)
+                }
+            }
+            Text(
+                "Schedule: " + when {
+                    config.announcementStartAt > 0L ->
+                        "${formatTimestamp(config.announcementStartAt)} থেকে" +
+                            if (config.announcementEndAt > 0L) " ${formatTimestamp(config.announcementEndAt)} পর্যন্ত" else ""
+                    config.announcementEndAt > 0L -> "${formatTimestamp(config.announcementEndAt)} পর্যন্ত"
+                    else -> "এখনই, মেয়াদ নেই"
+                },
+                color = Muted, fontSize = 13.sp,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    onChange(config.copy(announcementStartAt = 0L, announcementEndAt = 0L))
+                }) { Text("এখনই") }
+                OutlinedButton(onClick = {
+                    val start = System.currentTimeMillis() + 24L * 3600_000L
+                    onChange(config.copy(announcementStartAt = start, announcementEndAt = start + 24L * 3600_000L))
+                }) { Text("কাল ২৪ ঘণ্টা") }
+                OutlinedButton(onClick = {
+                    onChange(
+                        config.copy(
+                            announcementStartAt = 0L,
+                            announcementEndAt = System.currentTimeMillis() + 7L * 24 * 3600_000L,
+                        )
+                    )
+                }) { Text("৭ দিন") }
+            }
         }
     }
 
@@ -1073,6 +1375,9 @@ private fun ControlTab(
         }
         if (config.maintenanceEnabled) {
             TextField("বার্তা", config.maintenanceMessage) { onChange(config.copy(maintenanceMessage = it)) }
+            if (config.maintenanceMessage.isNotBlank()) {
+                Text("👁️ Preview: 🔧 ${config.maintenanceMessage}", color = GoldSoft, fontSize = 14.sp)
+            }
         }
     }
 
@@ -1081,10 +1386,23 @@ private fun ControlTab(
         TextField("Unity Banner", config.unityBannerPlacement) { onChange(config.copy(unityBannerPlacement = it)) }
         TextField("Unity Interstitial", config.unityInterstitialPlacement) { onChange(config.copy(unityInterstitialPlacement = it)) }
         TextField("Unity Rewarded", config.unityRewardedPlacement) { onChange(config.copy(unityRewardedPlacement = it)) }
+        SectionTitle("🆔", "Vungle placement ID (remote)")
+        TextField("Vungle Banner", config.vungleBannerPlacement) { onChange(config.copy(vungleBannerPlacement = it)) }
+        TextField("Vungle Interstitial", config.vungleInterstitialPlacement) { onChange(config.copy(vungleInterstitialPlacement = it)) }
+        TextField("Vungle Rewarded", config.vungleRewardedPlacement) { onChange(config.copy(vungleRewardedPlacement = it)) }
         SectionTitle("🆔", "Ad unit ID (legacy AdMob, v48-এ লাগে না)")
         TextField("Banner", config.bannerAdUnitId) { onChange(config.copy(bannerAdUnitId = it)) }
         TextField("Interstitial", config.interstitialAdUnitId) { onChange(config.copy(interstitialAdUnitId = it)) }
         TextField("Rewarded", config.rewardedAdUnitId) { onChange(config.copy(rewardedAdUnitId = it)) }
+    }
+
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🔤", "Admin লেখার আকার")
+        SliderRow(
+            "🔤", "Font size", "${(fontScale * 100).toInt()}%",
+            fontScale, 0.85f..1.4f,
+        ) { onFontScale(it) }
+        Text("শুধু এই Admin app-এর লেখা বড়/ছোট হবে, Dak-এর নয়।", color = Muted, fontSize = 12.sp)
     }
 
     GlassCard(Modifier.fillMaxWidth()) {
@@ -1144,6 +1462,14 @@ private fun InboxTab(
 
     GlassCard(Modifier.fillMaxWidth()) {
         SectionTitle("💬", "মতামত", badge = feedback.count { !it.read })
+        if (feedback.any { !it.read }) {
+            OutlinedButton(onClick = {
+                feedback.filter { !it.read }.forEach {
+                    db.getReference("feedback").child(it.id).child("read").setValue(true)
+                }
+                onStatus("সব মতামত পড়া হয়েছে ✓")
+            }) { Text("✓ সব পড়া হয়েছে") }
+        }
         if (feedback.isEmpty()) Text("কোনো মতামত নেই।", color = Muted)
         feedback.forEach { f ->
             Column(
@@ -1228,10 +1554,16 @@ private fun InboxTab(
 @Composable
 private fun RoomsTab(
     rooms: List<RoomInfo>, now: Long, error: String?,
-    onClose: (RoomInfo) -> Unit,
+    onClose: (RoomInfo) -> Unit, onCloseExpired: () -> Unit = {},
 ) {
     GlassCard(Modifier.fillMaxWidth()) {
         SectionTitle("🃏", "রুম (${rooms.size})")
+        val expiredCount = rooms.count { it.expiresAt in 1..now }
+        if (expiredCount > 0) {
+            OutlinedButton(onClick = onCloseExpired) {
+                Text("🧹 মেয়াদ-শেষ $expiredCountটা রুম বন্ধ করো", color = Danger)
+            }
+        }
         if (rooms.isEmpty()) Text("কোনো রুম নেই।", color = Muted)
         rooms.forEach { room ->
             val expired = room.expiresAt in 1..now
