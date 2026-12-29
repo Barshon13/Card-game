@@ -457,7 +457,7 @@ object DakOfflineSaveCodec {
             biddingOrder = order,
             currentBidderIndex = obj.optInt("currentBidderIndex", 0),
             bids = bidsMap,
-            highestBid = if (obj.isNull("highestBid")) null else obj.optInt("highestBid").coerceIn(0, 10),
+            highestBid = if (obj.isNull("highestBid")) null else obj.optInt("highestBid"),
             highestBidder = obj.optString("highestBidder").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
             activeTurnSeat = obj.optString("activeTurnSeat").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
             selectedCardId = null,
