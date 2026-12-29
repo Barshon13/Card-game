@@ -1,11 +1,11 @@
 package com.barshon.dak.engine
+import androidx.compose.runtime.Immutable
+import kotlin.math.ceil
 
 /** Single target-score normalization: clamp 15..500, snap to nearest 5. */
 fun normalizeMatchTargetScore(score: Int): Int =
     (((score.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
 
-import androidx.compose.runtime.Immutable
-import kotlin.math.ceil
 
 /** A Rewarded Ad unlocks a premium theme/song for exactly 1 hour — nothing is permanent. */
 const val TIMED_UNLOCK_DURATION_MS = 3600_000L
