@@ -26,6 +26,7 @@ import org.json.JSONObject
  */
 /** Offline save / host-escrow serializer. */
 object DakOfflineSaveCodec {
+     /**
      * only the current host read it (H1): migration transacts `hostId`
      * first, then the new host fetches it, so the seed is never broadcast
      * and no guest ever reads another seat's hand. The snapshot body
