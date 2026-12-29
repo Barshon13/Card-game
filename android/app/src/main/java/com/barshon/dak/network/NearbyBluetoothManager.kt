@@ -408,6 +408,7 @@ class NearbyBluetoothManager(
     }
 
     private fun beginAdvertising(hostName: String, onStarted: () -> Unit) {
+        if (isAdvertising) { onStarted(); return }
         val c = client() ?: return
         val options = AdvertisingOptions.Builder()
             .setStrategy(Strategy.P2P_STAR)
@@ -420,7 +421,17 @@ class NearbyBluetoothManager(
         ).addOnSuccessListener {
             isAdvertising = true
             onStarted()
-        }.addOnFailureListener {
+        }.addOnFailureListener { err ->
+            // ALREADY_ADVERTISING means the host IS discoverable; the
+            // old code flipped isAdvertising=false and the rejoin
+            // retry loop then fought a live advertisement forever.
+            if (err.message?.contains("ALREADY_ADVERTISING", true) == true ||
+                err.message?.contains("8001") == true
+            ) {
+                isAdvertising = true
+                onStarted()
+                return@addOnFailureListener
+            }
             isAdvertising = false
             android.util.Log.w("DakNearby", "advertising failed: ${it.message}")
             onError("Bluetooth / Nearby advertising failed — check Bluetooth and try again.")
@@ -506,14 +517,37 @@ class NearbyBluetoothManager(
         // Record the tapped endpoint BEFORE requesting: onConnectionInitiated
         // auto-accepts this endpointId and no other.
         expectedGuestEndpointId = endpointId
+        // ROOT CAUSE (v54 field report): requestConnection while discovery
+        // is still running fails immediately on many devices
+        // (STATUS_ALREADY_DISCOVERING / radio busy) — guest saw
+        // "Connect request failed" although the host was found.
+        // Stop discovery first, then request; retry twice for the
+        // radio handover instead of giving up on the first failure.
+        discoveryTimeoutJob?.cancel()
+        runCatching { c.stopDiscovery() }
+        requestConnectionWithRetry(c, playerName, endpointId, attempt = 0)
+    }
+
+    private fun requestConnectionWithRetry(
+        c: ConnectionsClient, playerName: String, endpointId: String, attempt: Int,
+    ) {
+        if (expectedGuestEndpointId != endpointId) return
         c.requestConnection(
             playerName.ifBlank { "Friend" },
             endpointId,
             connectionLifecycleCallback,
-        ).addOnFailureListener {
-            if (expectedGuestEndpointId == endpointId) expectedGuestEndpointId = null
-            android.util.Log.w("DakNearby", "connect request failed: ${it.message}")
-            onError("Connect request failed — stay close to the host and try again.")
+        ).addOnFailureListener { err ->
+            android.util.Log.w("DakNearby", "connect attempt $attempt failed: ${err.message}")
+            if (expectedGuestEndpointId != endpointId) return@addOnFailureListener
+            if (attempt < 2) {
+                bgScope.launch {
+                    delay(700L * (attempt + 1))
+                    requestConnectionWithRetry(c, playerName, endpointId, attempt + 1)
+                }
+            } else {
+                expectedGuestEndpointId = null
+                onError("Connect request failed — stay close to the host and try again.")
+            }
         }
     }
 

@@ -649,7 +649,7 @@ private fun AdminHome(auth: FirebaseAuth) {
         }
         feedbackRef.addValueEventListener(feedbackListener)
 
-        val matchRef = db.getReference("matchEvents").orderByChild("timestamp").limitToLast(100)
+        val matchRef = db.getReference("matchEvents").orderByChild("timestamp").limitToLast(500)
         val matchListener = object : ValueEventListener {
             override fun onDataChange(snap: DataSnapshot) {
                 matchEventsError = null
@@ -1114,7 +1114,12 @@ private fun DashboardTab(
     if (byUid.isNotEmpty()) {
         GlassCard(Modifier.fillMaxWidth()) {
             SectionTitle("👤", "Player (UID অনুযায়ী)", badge = byUid.size)
-            byUid.entries.sortedByDescending { it.value.size }.take(10).forEach { (uid, list) ->
+            Text(
+                "মোট match ${matchEvents.size} · আলাদা player (unique UID) ${byUid.size}" +
+                    " · UID ছাড়া ${matchEvents.size - byUid.values.sumOf { it.size }}",
+                color = Cream, fontSize = 14.sp,
+            )
+            byUid.entries.sortedByDescending { it.value.size }.take(20).forEach { (uid, list) ->
                 Text(
                     "🆔 $uid · ${list.size} match · শেষ ${formatTimestamp(list.maxOf { it.timestamp })}" +
                         " · online ${list.count { it.mode == "online" }}" +

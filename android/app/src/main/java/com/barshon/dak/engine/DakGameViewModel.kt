@@ -1131,8 +1131,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * If the user minimized while in the Private Lobby and Host started the match in the meantime
      * (`status == "PLAYING"`), automatically bypasses Lobby/Home and jumps straight onto the live Game Table!
      */
+    @Volatile private var autoPausedByBackground: Boolean = false
+
     fun onAppResumed() {
         enforceTimedUnlockExpiry()
+        // Offline match auto-paused on minimize: resume bots/timer.
+        if (autoPausedByBackground) {
+            autoPausedByBackground = false
+            if (_uiState.value.isPaused) resumeOfflineMatch()
+        }
         sfx.resumeMusic()
         val curr = _uiState.value
         if (curr.localPlayerName.isBlank() || curr.phase != GamePhase.TITLE || resumeCheckInFlight) return
@@ -8018,6 +8025,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         sfx.pauseMusic()
         val curr = _uiState.value
         if (curr.matchMode == MatchMode.OFFLINE && curr.phase != GamePhase.TITLE && curr.phase != GamePhase.MATCH_OVER) {
+            // Minimize = pause: bots/timers must not run in background.
+            if (!curr.isPaused && curr.phase != GamePhase.ROUND_SUMMARY) {
+                autoPausedByBackground = true
+                pauseOfflineMatch()
+                _uiState.update { it.copy(offlinePauseMenuOpen = false) }
+            }
             autoSaveOfflineMatchAsync()
         }
     }
