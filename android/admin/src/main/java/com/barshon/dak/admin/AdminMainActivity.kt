@@ -87,11 +87,14 @@ data class AdminConfig(
     val bannerAdUnitId: String = "", // legacy AdMob, blank since v48
     val interstitialAdUnitId: String = "", // legacy AdMob, blank since v48
     val rewardedAdUnitId: String = "", // legacy AdMob, blank since v48
-    val unityBannerPlacement: String = "BP_BANNER",
-    val unityInterstitialPlacement: String = "BP_INTERSTITIAL",
-    val unityRewardedPlacement: String = "BP_Rewarded",
+    val unityBannerPlacement: String = "DAK_BANNER",
+    val unityInterstitialPlacement: String = "DAK_INTERSTITIAL",
+    val unityRewardedPlacement: String = "DAK_REWARDED",
+    // v50: fullscreen Vungle-first (shorter ads); preserved on Save,
+    // no Admin toggle yet — flip in remote-ads.json / RTDB if needed.
+    val fullscreenVungleFirst: Boolean = true,
     val minRequiredVersionCode: Int = 39,
-    val latestVersionCode: Int = 49,
+    val latestVersionCode: Int = 50,
     val updateTitle: String = "Update Available",
     val updateMessage: String =
         "A new version of DAK is available on Google Play with smoother multiplayer and gameplay improvements.",
@@ -118,6 +121,7 @@ data class AdminConfig(
         "unityBannerPlacement" to unityBannerPlacement.trim(),
         "unityInterstitialPlacement" to unityInterstitialPlacement.trim(),
         "unityRewardedPlacement" to unityRewardedPlacement.trim(),
+        "fullscreenVungleFirst" to fullscreenVungleFirst,
         "minRequiredVersionCode" to minRequiredVersionCode,
         "latestVersionCode" to latestVersionCode,
         "updateTitle" to updateTitle.trim().take(80),
@@ -168,6 +172,7 @@ data class AdminConfig(
                 unityBannerPlacement = str("unityBannerPlacement", d.unityBannerPlacement),
                 unityInterstitialPlacement = str("unityInterstitialPlacement", d.unityInterstitialPlacement),
                 unityRewardedPlacement = str("unityRewardedPlacement", d.unityRewardedPlacement),
+                fullscreenVungleFirst = bool("fullscreenVungleFirst", d.fullscreenVungleFirst),
                 minRequiredVersionCode = int("minRequiredVersionCode", d.minRequiredVersionCode).coerceIn(1, 100000),
                 latestVersionCode = int("latestVersionCode", d.latestVersionCode).coerceIn(1, 100000),
                 updateTitle = str("updateTitle", d.updateTitle),
