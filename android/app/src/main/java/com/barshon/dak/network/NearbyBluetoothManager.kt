@@ -356,7 +356,7 @@ class NearbyBluetoothManager(
             }
             if (result.status.isSuccess &&
                 ((!isHostRole && endpointId != expected) ||
-                    (isHostRole && endpointId !in pendingEndpointNames))
+                    (isHostRole && !pendingEndpointNames.containsKey(endpointId)))
             ) {
                 // Success for an endpoint we never tapped (guest) or never
                 // approved/auto-approved (host): drop it, do not register.
@@ -366,7 +366,7 @@ class NearbyBluetoothManager(
             }
             if (!result.status.isSuccess &&
                 ((!isHostRole && endpointId != expected) ||
-                    (isHostRole && endpointId !in pendingEndpointNames))
+                    (isHostRole && !pendingEndpointNames.containsKey(endpointId)))
             ) {
                 // Rejected mismatched/unknown endpoint: no user error.
                 pendingEndpointNames.remove(endpointId)
