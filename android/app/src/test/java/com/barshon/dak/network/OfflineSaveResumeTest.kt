@@ -51,18 +51,18 @@ class OfflineSaveResumeTest {
     }
 
     private fun decode(state: DakUiState, deck: List<Card>): Pair<DakUiState, List<Card>>? =
-        DakSyncCodec.decodeFullOfflineMatch(
-            DakSyncCodec.encodeFullOfflineMatch(state, deck),
+        DakOfflineSaveCodec.decodeFullOfflineMatch(
+            DakOfflineSaveCodec.encodeFullOfflineMatch(state, deck),
             DakUiState(),
         )?.let { it.state to it.deckQueue }
 
     private fun decodeWithExtras(
         state: DakUiState,
         deck: List<Card>,
-        extras: DakSyncCodec.OfflineSaveExtras,
-    ): DakSyncCodec.DecodedOfflineSave? =
-        DakSyncCodec.decodeFullOfflineMatch(
-            DakSyncCodec.encodeFullOfflineMatch(state, deck, extras),
+        extras: DakOfflineSaveCodec.OfflineSaveExtras,
+    ): DakOfflineSaveCodec.DecodedOfflineSave? =
+        DakOfflineSaveCodec.decodeFullOfflineMatch(
+            DakOfflineSaveCodec.encodeFullOfflineMatch(state, deck, extras),
             DakUiState(),
         )
 
@@ -482,9 +482,9 @@ class OfflineSaveResumeTest {
     @Test
     fun `corrupt saves decode to null, never crash or lock`() {
         // Garbage / truncated JSON.
-        assertNull(DakSyncCodec.decodeFullOfflineMatch("not json", DakUiState()))
-        assertNull(DakSyncCodec.decodeFullOfflineMatch("{\"phase\":\"TRICK_PLAY\"", DakUiState()))
-        assertNull(DakSyncCodec.decodeFullOfflineMatch("{}", DakUiState()))
+        assertNull(DakOfflineSaveCodec.decodeFullOfflineMatch("not json", DakUiState()))
+        assertNull(DakOfflineSaveCodec.decodeFullOfflineMatch("{\"phase\":\"TRICK_PLAY\"", DakUiState()))
+        assertNull(DakOfflineSaveCodec.decodeFullOfflineMatch("{}", DakUiState()))
 
         // Duplicate card across two hands.
         val (bidding, deck) = biddingState(Pool())
@@ -514,9 +514,9 @@ class OfflineSaveResumeTest {
     @Test
     fun `only partial wave 1 is skipped by autosave, other transients persist`() {
         val (bidding, _) = biddingState(Pool())
-        assertFalse(DakSyncCodec.isTransientOfflineSaveState(bidding))
+        assertFalse(DakOfflineSaveCodec.isTransientOfflineSaveState(bidding))
         // Partial wave-1 hands: the complete pre-deal snapshot stays.
-        assertTrue(DakSyncCodec.isTransientOfflineSaveState(
+        assertTrue(DakOfflineSaveCodec.isTransientOfflineSaveState(
             bidding.copy(
                 phase = GamePhase.DEALING_WAVE_1,
                 hands = bidding.hands + (SeatId.WEST to emptyList()),
@@ -524,18 +524,18 @@ class OfflineSaveResumeTest {
         // Trick resolution / trump flip / trump hidden / waves 2-3 are
         // persisted and repaired on decode — skipping them lost the last
         // move and reopened replay exploits.
-        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
+        assertFalse(DakOfflineSaveCodec.isTransientOfflineSaveState(
             bidding.copy(isTrickResolving = true)))
-        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
+        assertFalse(DakOfflineSaveCodec.isTransientOfflineSaveState(
             bidding.copy(trump = TrumpState(isAnimatingReveal = true))))
-        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
+        assertFalse(DakOfflineSaveCodec.isTransientOfflineSaveState(
             bidding.copy(
                 phase = GamePhase.HIDE_TRUMP,
                 trump = TrumpState(hiddenCard = card(Suit.SPADES, 2)),
             )))
-        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
+        assertFalse(DakOfflineSaveCodec.isTransientOfflineSaveState(
             bidding.copy(phase = GamePhase.DEALING_WAVE_2)))
-        assertFalse(DakSyncCodec.isTransientOfflineSaveState(
+        assertFalse(DakOfflineSaveCodec.isTransientOfflineSaveState(
             bidding.copy(phase = GamePhase.DEALING_WAVE_3)))
     }
 
@@ -575,7 +575,7 @@ class OfflineSaveResumeTest {
         )
         val decoded = decodeWithExtras(
             state, emptyList(),
-            DakSyncCodec.OfflineSaveExtras(
+            DakOfflineSaveCodec.OfflineSaveExtras(
                 lostTrumpTrick = true,
                 statsRecordedRound = 1,
                 matchStatsRecorded = false,
@@ -687,7 +687,7 @@ class OfflineSaveResumeTest {
         )
         val handIds = state.hands.values.flatten().map { it.id }.toSet()
         assertTrue(trick1.none { it.card.id in handIds })
-        val extras = DakSyncCodec.OfflineSaveExtras(
+        val extras = DakOfflineSaveCodec.OfflineSaveExtras(
             playedHistory = trick1 + currentPlay,
             showTrumpVoids = listOf(SeatId.WEST to Suit.HEARTS),
             lostTrumpTrick = false,

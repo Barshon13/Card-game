@@ -50,7 +50,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import com.barshon.dak.data.BotDifficultyPref
+import com.barshon.dak.engine.BotDifficulty
 import com.barshon.dak.data.DakPreferencesRepository
 import com.barshon.dak.data.DakUserPrefs
 import com.barshon.dak.engine.BackgroundSong
@@ -64,9 +64,7 @@ import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.StatsReporter
-import com.barshon.dak.network.AdMobManager
 import com.barshon.dak.network.AppCheckProvider
-import com.barshon.dak.network.ConsentManager
 import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.OnlineProtocol
 import com.barshon.dak.network.RemoteAdsManager
@@ -87,6 +85,8 @@ import com.barshon.dak.ui.components.ProfileModal
 import com.barshon.dak.ui.components.RulesModal
 import com.barshon.dak.ui.components.ScoreboardModal
 import com.barshon.dak.ui.components.SettingsModal
+import com.barshon.dak.ui.components.SettingsModalActions
+import com.barshon.dak.ui.components.SettingsModalState
 import com.barshon.dak.ui.components.TableThemeModal
 import com.barshon.dak.ui.components.TargetPointsModal
 import com.barshon.dak.ui.screens.GameTableScreen
@@ -323,6 +323,21 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** Modal visibility for [DakGameRoot]: one state object instead of 11 booleans. */
+private class ModalVisibilityState {
+    var profile by mutableStateOf(false)
+    var rules by mutableStateOf(false)
+    var settings by mutableStateOf(false)
+    var tableThemes by mutableStateOf(false)
+    var targetPoints by mutableStateOf(false)
+    var leaderboard by mutableStateOf(false)
+    var dailyChallenge by mutableStateOf(false)
+    var howToPlay by mutableStateOf(false)
+    var guidedPractice by mutableStateOf(false)
+    var privateLobby by mutableStateOf(false)
+    var scoreboard by mutableStateOf(false)
+}
+
 @Composable
 fun DakGameRoot(
     viewModel: DakGameViewModel,
@@ -333,10 +348,9 @@ fun DakGameRoot(
     // Anonymous match-event start time (Admin detail); reset on TITLE.
     var matchStartedAtMs by remember { mutableLongStateOf(0L) }
     val remoteAd by RemoteAdsManager.config.collectAsStateWithLifecycle()
-    val remoteAdBitmap by viewModel.remoteSponsorAdBitmap.collectAsStateWithLifecycle()
+    val remoteAdBitmap by viewModel.remoteAdConfigBitmap.collectAsStateWithLifecycle()
     val updateConfig by UpdateManager.config.collectAsStateWithLifecycle()
     val softUpdateDismissed by UpdateManager.softUpdateDismissed.collectAsStateWithLifecycle()
-    val canRequestAds by ConsentManager.canRequestAdsState.collectAsStateWithLifecycle()
     val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
     val fullscreenAdShowing by AdManager.isFullscreenAdShowing.collectAsStateWithLifecycle()
     // Rewarded unlocks are only offered when a loaded config explicitly
@@ -346,8 +360,8 @@ fun DakGameRoot(
     // consent: blank ID / consent denied / ads off all read as honestly
     // locked/unavailable in the unlock UI, never as a loadable "Watch Ad".
     val rewardedAdsEnabled = remoteConfigLoaded &&
-        remoteAd.isRewardedEnabled && canRequestAds
-    val adConsentEnabled = remoteConfigLoaded && remoteAd.anyAdMobPlacementEnabled
+        remoteAd.isRewardedEnabled
+    val adConsentEnabled = remoteConfigLoaded && remoteAd.anyPlacementEnabled
 
     // Items 7/9 settings (bot difficulty + card animations) live in
     // DakPreferences; read them here so UI wiring does not depend on
@@ -361,7 +375,7 @@ fun DakGameRoot(
     )
     val prefsScope = rememberCoroutineScope()
     var animationsOverride by remember { mutableStateOf<Boolean?>(null) }
-    var botDifficultyOverride by remember { mutableStateOf<BotDifficultyPref?>(null) }
+    var botDifficultyOverride by remember { mutableStateOf<BotDifficulty?>(null) }
     val animationsEnabled = animationsOverride ?: userPrefs.animationsEnabled
     val botDifficulty = botDifficultyOverride ?: userPrefs.botDifficulty
 
@@ -407,30 +421,27 @@ fun DakGameRoot(
         if (adConsentEnabled && state.phase == GamePhase.TITLE) {
             val hostActivity = context as? Activity
             if (hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
-                runCatching { ConsentManager.gatherConsent(hostActivity) }
-                    .onFailure { Log.w("DakMain", "gatherConsent failed: ${it.message}") }
+                runCatching { AdManager.initializeIfAllowed(hostActivity.applicationContext) }
+                    .onFailure { Log.w("DakMain", "ad init failed: ${it.message}") }
             }
         }
     }
 
     LaunchedEffect(
-        canRequestAds,
         remoteConfigLoaded,
         remoteAd.enabled,
         remoteAd.admobEnabled,
         remoteAd.showInterstitialAfterMatch,
-        remoteAd.interstitialAdUnitId,
         remoteAd.rewardedThemeEnabled,
-        remoteAd.rewardedAdUnitId,
     ) {
         runCatching {
-            if (canRequestAds && remoteConfigLoaded && remoteAd.anyAdMobPlacementEnabled) {
+            if (remoteConfigLoaded && remoteAd.anyPlacementEnabled) {
                 AdManager.initializeIfAllowed(context)
                 if (remoteAd.isInterstitialEnabled) {
-                    AdManager.preloadInterstitial(context, remoteAd.interstitialAdUnitId)
+                    AdManager.preloadInterstitial(context)
                 }
                 if (remoteAd.isRewardedEnabled) {
-                    AdManager.preloadRewardedAd(context, remoteAd.rewardedAdUnitId)
+                    AdManager.preloadRewardedAd(context)
                 }
             }
         }.onFailure { Log.w("DakMain", "ad init/preload failed: ${it.message}") }
@@ -441,15 +452,7 @@ fun DakGameRoot(
     }
 
     var showLaunchWelcome by rememberSaveable { mutableStateOf(true) }
-    var profileOpen by remember { mutableStateOf(false) }
-    var rulesOpen by remember { mutableStateOf(false) }
-    var settingsOpen by remember { mutableStateOf(false) }
-    var tableThemesOpen by remember { mutableStateOf(false) }
-    var targetPointsOpen by remember { mutableStateOf(false) }
-    var leaderboardOpen by remember { mutableStateOf(false) }
-    var dailyChallengeOpen by remember { mutableStateOf(false) }
-    var howToPlayOpen by remember { mutableStateOf(false) }
-    var guidedPracticeOpen by remember { mutableStateOf(false) }
+    val modals = remember { ModalVisibilityState() }
     // First-launch guided-practice prompt (v41): offered once, ever.
     // Starting or skipping both mark it seen; it stays available from
     // How to Play afterwards.
@@ -463,8 +466,6 @@ fun DakGameRoot(
         guidedPracticePromptOpen = false
         practicePromptPrefs.edit().putBoolean("prompted_v41", true).apply()
     }
-    var privateLobbyOpen by remember { mutableStateOf(false) }
-    var scoreboardOpen by remember { mutableStateOf(false) }
 
     // Update-prompt gating: the prompt only becomes eligible once the home
     // screen is visible and idle, so it can never cover the first frame or
@@ -502,9 +503,9 @@ fun DakGameRoot(
     // (the only banner placement) is not composed at all, so it cannot
     // refresh or impress obscured under a modal / fullscreen ad.
     val homeModalOverlayOpen = state.phase != GamePhase.TITLE ||
-        profileOpen || rulesOpen || settingsOpen || tableThemesOpen ||
-        targetPointsOpen || leaderboardOpen || dailyChallengeOpen ||
-        howToPlayOpen || guidedPracticeOpen || privateLobbyOpen || scoreboardOpen ||
+        modals.profile || modals.rules || modals.settings || modals.tableThemes ||
+        modals.targetPoints || modals.leaderboard || modals.dailyChallenge ||
+        modals.howToPlay || modals.guidedPractice || modals.privateLobby || modals.scoreboard ||
         state.offlinePauseMenuOpen || state.offlineResumePromptOpen ||
         state.rejoinPromptSession != null || state.leaveMatchConfirmOpen ||
         state.dismissedMatchReason != null ||
@@ -536,12 +537,12 @@ fun DakGameRoot(
     LaunchedEffect(state.phase) {
         if (state.phase != GamePhase.TITLE) {
             showLaunchWelcome = false
-            if (privateLobbyOpen) {
-                privateLobbyOpen = false
+            if (modals.privateLobby) {
+                modals.privateLobby = false
             }
         }
-        if (state.phase == GamePhase.MATCH_OVER && scoreboardOpen) {
-            scoreboardOpen = false
+        if (state.phase == GamePhase.MATCH_OVER && modals.scoreboard) {
+            modals.scoreboard = false
         }
         if (state.phase != GamePhase.TITLE && state.phase != GamePhase.MATCH_OVER &&
             matchStartedAtMs == 0L
@@ -594,10 +595,10 @@ fun DakGameRoot(
         if (OnlineProtocol.isValidRoomCode(inviteCode) && state.phase == GamePhase.TITLE) {
             if (state.isPrefsLoaded && state.localPlayerName.isNotBlank()) {
                 showLaunchWelcome = false
-                privateLobbyOpen = true
+                modals.privateLobby = true
                 viewModel.consumePendingInviteRoomCode()
             } else if (state.isPrefsLoaded && !showLaunchWelcome) {
-                privateLobbyOpen = true
+                modals.privateLobby = true
                 viewModel.consumePendingInviteRoomCode()
             }
         } else if (state.phase != GamePhase.TITLE) {
@@ -663,19 +664,19 @@ fun DakGameRoot(
 
     CompositionLocalProvider(LocalDakStrings provides activeStrings) {
     // Topmost local modal first: TableThemes is opened from Settings
-    // (settingsOpen is already false by then), TargetPoints can sit
+    // (modals.settings is already false by then), TargetPoints can sit
     // over Home or the lobby, Scoreboard over the round summary.
     val dismissTopLocalModal: () -> Boolean = {
         when {
-            tableThemesOpen -> { tableThemesOpen = false; true }
-            targetPointsOpen -> { targetPointsOpen = false; true }
-            settingsOpen -> { settingsOpen = false; true }
-            privateLobbyOpen -> { privateLobbyOpen = false; true }
-            scoreboardOpen -> { scoreboardOpen = false; true }
-            profileOpen -> { profileOpen = false; true }
-            rulesOpen -> { rulesOpen = false; true }
-            leaderboardOpen -> { leaderboardOpen = false; true }
-            howToPlayOpen -> { howToPlayOpen = false; true }
+            modals.tableThemes -> { modals.tableThemes = false; true }
+            modals.targetPoints -> { modals.targetPoints = false; true }
+            modals.settings -> { modals.settings = false; true }
+            modals.privateLobby -> { modals.privateLobby = false; true }
+            modals.scoreboard -> { modals.scoreboard = false; true }
+            modals.profile -> { modals.profile = false; true }
+            modals.rules -> { modals.rules = false; true }
+            modals.leaderboard -> { modals.leaderboard = false; true }
+            modals.howToPlay -> { modals.howToPlay = false; true }
             else -> false
         }
     }
@@ -701,7 +702,7 @@ fun DakGameRoot(
                 onSaveFirstTimeProfile = { name, avatar, customBmp ->
                     viewModel.updateProfile(name, avatar, customBmp, false)
                 },
-                onOpenProfileEdit = { profileOpen = true },
+                onOpenProfileEdit = { modals.profile = true },
                 onEnterHome = { showLaunchWelcome = false },
             )
         } else {
@@ -727,25 +728,25 @@ fun DakGameRoot(
                         remoteAd = remoteAd,
                         remoteAdBitmap = remoteAdBitmap,
                         modalOverlayOpen = homeModalOverlayOpen,
-                        onOpenProfile = { profileOpen = true },
-                        onOpenTargetPoints = { targetPointsOpen = true },
-                        onOpenRules = { rulesOpen = true },
-                        onOpenSettings = { settingsOpen = true },
-                        onOpenTableThemes = { tableThemesOpen = true },
-                        onOpenLeaderboard = { leaderboardOpen = true },
-                        onOpenDailyChallenge = { dailyChallengeOpen = true },
-                        onOpenHowToPlay = { howToPlayOpen = true },
+                        onOpenProfile = { modals.profile = true },
+                        onOpenTargetPoints = { modals.targetPoints = true },
+                        onOpenRules = { modals.rules = true },
+                        onOpenSettings = { modals.settings = true },
+                        onOpenTableThemes = { modals.tableThemes = true },
+                        onOpenLeaderboard = { modals.leaderboard = true },
+                        onOpenDailyChallenge = { modals.dailyChallenge = true },
+                        onOpenHowToPlay = { modals.howToPlay = true },
                         onSelectPrivate = {
-                            privateLobbyOpen = true
+                            modals.privateLobby = true
                         },
                         onSelectOffline = { if (!blockedByForceUpdate()) viewModel.onHomeOfflineClicked() },
                     )
                 } else {
                     val onBackCb: () -> Unit = remember(viewModel) { { viewModel.onTableBackPressed() } }
-                    val onOpenRulesCb: () -> Unit = remember { { rulesOpen = true } }
+                    val onOpenRulesCb: () -> Unit = remember { { modals.rules = true } }
                     val onOpenPauseCb: () -> Unit = remember(viewModel) { { viewModel.pauseOfflineMatch() } }
-                    val onOpenSettingsCb: () -> Unit = remember { { settingsOpen = true } }
-                    val onOpenScoreboardCb: () -> Unit = remember { { scoreboardOpen = true } }
+                    val onOpenSettingsCb: () -> Unit = remember { { modals.settings = true } }
+                    val onOpenScoreboardCb: () -> Unit = remember { { modals.scoreboard = true } }
                     val onBidCb: (Int) -> Unit = remember(viewModel, state.localSeat) {
                         { amount: Int ->
                             viewModel.submitBidAction(state.localSeat, BidActionType.BID, amount)
@@ -800,12 +801,13 @@ fun DakGameRoot(
                 }
             }
 
-            if (rulesOpen) {
-                RulesModal(onDismiss = { rulesOpen = false })
+            if (modals.rules) {
+                RulesModal(onDismiss = { modals.rules = false })
             }
 
-            if (settingsOpen) {
+            if (modals.settings) {
                 SettingsModal(
+                    state = SettingsModalState(
                     soundEnabled = state.soundEnabled,
                     vibrationEnabled = state.vibrationEnabled,
                     musicEnabled = state.musicEnabled,
@@ -826,6 +828,8 @@ fun DakGameRoot(
                     animationsEnabled = animationsEnabled,
                     playerUid = userPrefs.playerId,
                     botDifficulty = botDifficulty,
+                    ),
+                    actions = SettingsModalActions(
                     onAnimationsChange = { enabled ->
                         animationsOverride = enabled
                         prefsScope.launch { prefsRepo.saveAnimationsEnabled(enabled) }
@@ -840,8 +844,8 @@ fun DakGameRoot(
                     onSelectBackgroundSong = { song -> viewModel.selectBackgroundSong(song) },
                     onUnlockBackgroundSong = { song -> viewModel.unlockBackgroundSongForOneHour(song) },
                     onOpenTableThemes = {
-                        settingsOpen = false
-                        tableThemesOpen = true
+                        modals.settings = false
+                        modals.tableThemes = true
                     },
                     onSelectTableTheme = { theme -> viewModel.selectTableTheme(theme) },
                     onUnlockTableTheme = { theme -> viewModel.unlockTableThemeForOneHour(theme) },
@@ -852,11 +856,12 @@ fun DakGameRoot(
                         viewModel.updateSettings(sound, vib, target, tx, ty)
                     },
                     onResetMatch = { viewModel.resetMatch() },
-                    onDismiss = { settingsOpen = false },
+                    onDismiss = { modals.settings = false },
+                    ),
                 )
             }
 
-            if (tableThemesOpen) {
+            if (modals.tableThemes) {
                 TableThemeModal(
                     selectedTableTheme = state.activeTableTheme,
                     unlockedThemeExpiresAtEpochMs = state.unlockedThemeExpiresAtEpochMs,
@@ -864,11 +869,11 @@ fun DakGameRoot(
                     rewardedThemeEnabled = rewardedAdsEnabled,
                     onSelectTableTheme = { theme -> viewModel.selectTableTheme(theme) },
                     onUnlockTableTheme = { theme -> viewModel.unlockTableThemeForOneHour(theme) },
-                    onDismiss = { tableThemesOpen = false },
+                    onDismiss = { modals.tableThemes = false },
                 )
             }
 
-            if (leaderboardOpen) {
+            if (modals.leaderboard) {
                 LeaderboardModal(
                     entries = state.leaderboardEntries,
                     localPlayerName = state.localPlayerName,
@@ -876,39 +881,39 @@ fun DakGameRoot(
                     bestWinStreak = state.bestWinStreak,
                     matchesWon = state.matchesWon,
                     matchesPlayed = state.matchesPlayed,
-                    onDismiss = { leaderboardOpen = false },
+                    onDismiss = { modals.leaderboard = false },
                     onResetStats = { viewModel.resetLocalStats() },
                 )
             }
 
-            if (dailyChallengeOpen) {
+            if (modals.dailyChallenge) {
                 DailyChallengeModal(
                     dailyChallenge = state.dailyChallenge,
-                    onDismiss = { dailyChallengeOpen = false },
+                    onDismiss = { modals.dailyChallenge = false },
                 )
             }
 
-            if (howToPlayOpen) {
+            if (modals.howToPlay) {
                 HowToPlayModal(
-                    onDismiss = { howToPlayOpen = false },
+                    onDismiss = { modals.howToPlay = false },
                     onStartGuidedPractice = {
-                        howToPlayOpen = false
+                        modals.howToPlay = false
                         markGuidedPracticePrompted()
-                        guidedPracticeOpen = true
+                        modals.guidedPractice = true
                     },
                 )
             }
 
-            if (guidedPracticeOpen) {
+            if (modals.guidedPractice) {
                 GuidedPracticeModal(
-                    onDismiss = { guidedPracticeOpen = false },
+                    onDismiss = { modals.guidedPractice = false },
                     onPlayOffline = { if (!blockedByForceUpdate()) viewModel.onHomeOfflineClicked() },
                 )
             }
 
             // First-launch prompt: only on an idle Home screen, never
             // over the welcome flow, a match, or another modal.
-            if (guidedPracticePromptOpen && !guidedPracticeOpen && !howToPlayOpen &&
+            if (guidedPracticePromptOpen && !modals.guidedPractice && !modals.howToPlay &&
                 state.phase == GamePhase.TITLE && state.isPrefsLoaded && !showLaunchWelcome &&
                 !homeModalOverlayOpen
             ) {
@@ -930,7 +935,7 @@ fun DakGameRoot(
                     confirmButton = {
                         TextButton(onClick = {
                             markGuidedPracticePrompted()
-                            guidedPracticeOpen = true
+                            modals.guidedPractice = true
                         }) {
                             Text(if (bn) "প্র্যাকটিস শুরু" else "Start practice")
                         }
@@ -943,15 +948,15 @@ fun DakGameRoot(
                 )
             }
 
-            if (targetPointsOpen) {
+            if (modals.targetPoints) {
                 TargetPointsModal(
                     selectedTarget = state.matchTargetScore,
                     onSelectTarget = { pts -> viewModel.updateMatchTargetScore(pts) },
-                    onDismiss = { targetPointsOpen = false },
+                    onDismiss = { modals.targetPoints = false },
                 )
             }
 
-            if (privateLobbyOpen) {
+            if (modals.privateLobby) {
                 PrivateLobbyModal(
                     room = state.privateRoom,
                     localPlayerName = state.localPlayerName,
@@ -973,7 +978,7 @@ fun DakGameRoot(
                     onSeatClick = { seat -> viewModel.onLobbySeatClicked(seat) },
                     onRespondSwapRequest = { accepted -> viewModel.respondToSeatSwapRequest(accepted) },
                     onShuffleTeams = { viewModel.shuffleLobbyTeams() },
-                    onDismiss = { privateLobbyOpen = false },
+                    onDismiss = { modals.privateLobby = false },
                 )
             }
 
@@ -1067,7 +1072,7 @@ fun DakGameRoot(
             }
         }
 
-        if (profileOpen) {
+        if (modals.profile) {
             ProfileModal(
                 currentName = state.localPlayerName,
                 currentAvatarIndex = state.avatarIndex,
@@ -1086,12 +1091,12 @@ fun DakGameRoot(
                 onSave = { name, avatar, customBmp, removePhoto ->
                     viewModel.updateProfile(name, avatar, customBmp, removePhoto)
                 },
-                onDismiss = { profileOpen = false },
+                onDismiss = { modals.profile = false },
             )
         }
 
         val showRoundSummary = state.phase == GamePhase.ROUND_SUMMARY
-        if (state.phase != GamePhase.MATCH_OVER && (showRoundSummary || scoreboardOpen)) {
+        if (state.phase != GamePhase.MATCH_OVER && (showRoundSummary || modals.scoreboard)) {
             val isMultiplayer = state.matchMode == MatchMode.PRIVATE
             val isHost = !isMultiplayer || state.privateRoom.isHost
             ScoreboardModal(
@@ -1104,12 +1109,12 @@ fun DakGameRoot(
                 isHost = isHost,
                 roundSummaryDeadlineMs = state.roundSummaryDeadlineMs,
                 onNextRound = {
-                    scoreboardOpen = false
+                    modals.scoreboard = false
                     viewModel.startNextRound()
                 },
-                onDismiss = { scoreboardOpen = false },
+                onDismiss = { modals.scoreboard = false },
                 onLeaveMatch = {
-                    scoreboardOpen = false
+                    modals.scoreboard = false
                     viewModel.onTableBackPressed()
                 },
             )
@@ -1136,13 +1141,13 @@ fun DakGameRoot(
                 remoteAdBitmap = remoteAdBitmap,
                 onRematch = {
                     if (!blockedByForceUpdate()) {
-                        AdMobManager.showInterstitialIfReady(hostActivity) {
+                        AdManager.showInterstitialIfReady(hostActivity) {
                             viewModel.rematchCurrentMatch()
                         }
                     }
                 },
                 onBackToHome = {
-                    AdMobManager.showInterstitialIfReady(hostActivity) {
+                    AdManager.showInterstitialIfReady(hostActivity) {
                         viewModel.onTableBackPressed()
                     }
                 },

@@ -39,8 +39,8 @@ class DakBotSignallingTest {
             bidderSeat = SeatId.SOUTH,
             roundTricksWon = mapOf(TeamId.X to 2, TeamId.Y to 2),
         )
-        assertTrue(decision is DakRulesAndAi.AiTrickDecision.PlayCard)
-        return (decision as DakRulesAndAi.AiTrickDecision.PlayCard).card
+        assertTrue(decision is DakBotAi.AiTrickDecision.PlayCard)
+        return (decision as DakBotAi.AiTrickDecision.PlayCard).card
     }
 
     private fun memoryWithPartnerLead(lead: Card): CardMemorySnapshot {
@@ -127,10 +127,10 @@ class DakBotSignallingTest {
             roundTricksWon = mapOf(TeamId.X to 2, TeamId.Y to 2),
             difficulty = BotDifficulty.EASY,
         )
-        assertTrue(easyDecision is DakRulesAndAi.AiTrickDecision.PlayCard)
+        assertTrue(easyDecision is DakBotAi.AiTrickDecision.PlayCard)
         assertEquals(
             Suit.DIAMONDS,
-            (easyDecision as DakRulesAndAi.AiTrickDecision.PlayCard).card.suit,
+            (easyDecision as DakBotAi.AiTrickDecision.PlayCard).card.suit,
         )
     }
 
@@ -212,10 +212,10 @@ class DakBotSignallingTest {
             bidderSeat = SeatId.SOUTH,
             roundTricksWon = mapOf(TeamId.X to 1, TeamId.Y to 1),
         )
-        assertTrue(decision is DakRulesAndAi.AiTrickDecision.PlayCard)
+        assertTrue(decision is DakBotAi.AiTrickDecision.PlayCard)
         assertEquals(
             card(Suit.HEARTS, 14),
-            (decision as DakRulesAndAi.AiTrickDecision.PlayCard).card,
+            (decision as DakBotAi.AiTrickDecision.PlayCard).card,
         )
     }
 

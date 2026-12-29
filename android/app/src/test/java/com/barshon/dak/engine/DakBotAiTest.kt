@@ -27,7 +27,7 @@ class DakBotAiTest {
         roundTricksWon: Map<TeamId, Int> = mapOf(TeamId.X to 3, TeamId.Y to 3),
         trickNumber: Int = 6,
         difficulty: BotDifficulty = BotDifficulty.HARD,
-    ): DakRulesAndAi.AiTrickDecision = DakBotAi.computeTrickDecision(
+    ): DakBotAi.AiTrickDecision = DakBotAi.computeTrickDecision(
         seat = seat,
         hand = hand,
         currentTrickPlays = plays,
@@ -42,9 +42,9 @@ class DakBotAiTest {
         difficulty = difficulty,
     )
 
-    private fun playedCard(decision: DakRulesAndAi.AiTrickDecision): Card {
-        assertTrue(decision is DakRulesAndAi.AiTrickDecision.PlayCard)
-        return (decision as DakRulesAndAi.AiTrickDecision.PlayCard).card
+    private fun playedCard(decision: DakBotAi.AiTrickDecision): Card {
+        assertTrue(decision is DakBotAi.AiTrickDecision.PlayCard)
+        return (decision as DakBotAi.AiTrickDecision.PlayCard).card
     }
 
     private fun revealedTrump(suit: Suit) = TrumpState(
@@ -189,7 +189,7 @@ class DakBotAiTest {
         val decision = decide(
             SeatId.EAST, hand, plays, Suit.SPADES, trump, trickNumber = 3,
         )
-        assertTrue(decision is DakRulesAndAi.AiTrickDecision.PlayCard)
+        assertTrue(decision is DakBotAi.AiTrickDecision.PlayCard)
     }
 
     @Test
@@ -212,7 +212,7 @@ class DakBotAiTest {
         val decision = decide(
             SeatId.EAST, hand, plays, Suit.SPADES, trump, trickNumber = 3,
         )
-        assertTrue(decision is DakRulesAndAi.AiTrickDecision.ShowTrump)
+        assertTrue(decision is DakBotAi.AiTrickDecision.ShowTrump)
     }
 
     @Test
@@ -387,7 +387,7 @@ class DakBotAiTest {
         val decision = decide(
             SeatId.EAST, hand, plays, Suit.SPADES, trump, memory, trickNumber = 3,
         )
-        assertTrue(decision is DakRulesAndAi.AiTrickDecision.PlayCard)
+        assertTrue(decision is DakBotAi.AiTrickDecision.PlayCard)
     }
 
     @Test
@@ -410,7 +410,7 @@ class DakBotAiTest {
         val decision = decide(
             SeatId.EAST, hand, plays, Suit.SPADES, trump, trickNumber = 3,
         )
-        assertTrue(decision is DakRulesAndAi.AiTrickDecision.PlayCard)
+        assertTrue(decision is DakBotAi.AiTrickDecision.PlayCard)
     }
 
     @Test
@@ -768,13 +768,13 @@ class DakBotAiTest {
         val cheapLead = listOf(TrickPlay(SeatId.SOUTH, card(Suit.SPADES, 6)))
         assertTrue(
             decide(SeatId.EAST, voidHand, cheapLead, Suit.SPADES, hiddenTrump, trickNumber = 3)
-                is DakRulesAndAi.AiTrickDecision.PlayCard,
+                is DakBotAi.AiTrickDecision.PlayCard,
         )
         assertTrue(
             decide(
                 SeatId.EAST, voidHand, cheapLead, Suit.SPADES, hiddenTrump,
                 trickNumber = 3, difficulty = BotDifficulty.EASY,
-            ) is DakRulesAndAi.AiTrickDecision.ShowTrump,
+            ) is DakBotAi.AiTrickDecision.ShowTrump,
         )
 
         // Last to act over Q♥: HARD wins cheaply with K♥; EASY's
@@ -915,7 +915,7 @@ class DakBotAiTest {
                 trickNumber = 3,
                 bidAmount = 8,
                 bidderSeat = SeatId.WEST,
-            ) is DakRulesAndAi.AiTrickDecision.ShowTrump,
+            ) is DakBotAi.AiTrickDecision.ShowTrump,
         )
 
         // No leak: with a cheap lead the hint must be identical whatever

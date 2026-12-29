@@ -77,7 +77,7 @@ object BotPersonality {
 
     enum class Moment {
         WON_TRICK, PARTNER_WON_TRICK, LOST_BIG_TRICK, HIGH_BID,
-        TRUMP_REVEALED_BY_ME, PARTNER_SIGNALLED, ROUND_WON, ROUND_LOST,
+        TRUMP_REVEALED_BY_ME,
     }
 
     private val lines: Map<Moment, List<String>> = mapOf(
@@ -86,9 +86,6 @@ object BotPersonality {
         Moment.LOST_BIG_TRICK to listOf("Ouch 😅", "😬", "Hmm…"),
         Moment.HIGH_BID to listOf("Bold! 😮", "🔥", "Let's see!"),
         Moment.TRUMP_REVEALED_BY_ME to listOf("Trump! 🃏", "Here it is! 😎"),
-        Moment.PARTNER_SIGNALLED to listOf("Got it 👍", "👀"),
-        Moment.ROUND_WON to listOf("GG! 🎉", "Well played all 👏"),
-        Moment.ROUND_LOST to listOf("GG 👏", "Next round! 💪"),
     )
 
     /**
@@ -110,8 +107,6 @@ object BotPersonality {
             Moment.LOST_BIG_TRICK -> 0.20f
             Moment.HIGH_BID -> 0.30f
             Moment.TRUMP_REVEALED_BY_ME -> 0.35f
-            Moment.PARTNER_SIGNALLED -> 0.10f
-            Moment.ROUND_WON, Moment.ROUND_LOST -> 0.45f
         } * p.chattiness
         if (random.nextFloat() > chance) return null
         return lines[moment]?.random(random)

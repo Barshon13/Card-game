@@ -107,7 +107,8 @@ import androidx.compose.ui.zIndex
 import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.BidEntry
 import com.barshon.dak.engine.Card
-import com.barshon.dak.engine.DakRulesAndAi
+import com.barshon.dak.engine.DakBotAi
+import com.barshon.dak.engine.DakRules
 import com.barshon.dak.engine.DakUiState
 import com.barshon.dak.engine.DealFlight
 import com.barshon.dak.engine.GamePhase
@@ -187,16 +188,16 @@ fun GameTableScreen(
         if (!state.isHumanTrickTurn) {
             localHand.map { it.id }.toSet()
         } else {
-            DakRulesAndAi.getLegalCards(localHand, state.leadSuit, state.trump, bottomSeat).map { it.id }.toSet()
+            DakRules.getLegalCards(localHand, state.leadSuit, state.trump, bottomSeat).map { it.id }.toSet()
         }
     }
     val canHumanShowTrump = remember(state.isHumanTrickTurn, localHand, state.leadSuit, state.trump) {
         state.isHumanTrickTurn &&
-            DakRulesAndAi.canTriggerShowTrump(localHand, state.leadSuit, state.trump)
+            DakRules.canTriggerShowTrump(localHand, state.leadSuit, state.trump)
     }
 
     // Item 8 (free): suggested bid during the human's bidding turn via
-    // DakRulesAndAi.suggestedBid (HARD quality, human's own 5 cards
+    // DakBotAi.suggestedBid (HARD quality, human's own 5 cards
     // only, no hidden information). Null amount = suggested pass.
     // Recomputed only when the auction inputs change.
     val showSuggestedBid = state.isHumanBiddingTurn && localHand.isNotEmpty()
@@ -215,7 +216,7 @@ fun GameTableScreen(
             null
         } else {
             runCatching {
-                DakRulesAndAi.suggestedBid(
+                DakBotAi.suggestedBid(
                     hand = localHand,
                     highestBid = state.highestBid,
                     mustAutoSeven = state.isHumanAutoSevenMandatory,
@@ -461,7 +462,7 @@ fun GameTableScreen(
                         .shadow(4.dp, CircleShape)
                         .clip(CircleShape)
                         .background(Color(0xFF06291A).copy(alpha = 0.90f))
-                        .border(1.dp, Color(0xFF22C55E).copy(alpha = 0.72f), CircleShape)
+                        .border(1.dp, DakColors.TimerGreen.copy(alpha = 0.72f), CircleShape)
                         .clickable(
                             interactionSource = shieldInteraction,
                             indication = null,
@@ -476,7 +477,7 @@ fun GameTableScreen(
                     Icon(
                         imageVector = Icons.Rounded.Security,
                         contentDescription = strings.privacyActiveLabel,
-                        tint = Color(0xFF86EFAC),
+                        tint = DakColors.SuccessSoft,
                         modifier = Modifier.size(15.dp),
                     )
                 }
@@ -506,7 +507,7 @@ fun GameTableScreen(
                     modifier = Modifier
                         .height(44.dp)
                         .clip(RoundedCornerShape(15.dp))
-                        .background(Color(0xFF1A2E24))
+                        .background(DakColors.PanelSage)
                         .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(15.dp))
                         .clickable {
                             Toast.makeText(
@@ -520,12 +521,12 @@ fun GameTableScreen(
                     Icon(
                         imageVector = Icons.Rounded.History,
                         contentDescription = strings.undoLockedLabel,
-                        tint = Color(0xFF9FB8AA),
+                        tint = DakColors.SageMuted,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
                         text = strings.undoLockedLabel,
-                        color = Color(0xFF9FB8AA),
+                        color = DakColors.SageMuted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Black,
                     )
@@ -624,7 +625,7 @@ fun GameTableScreen(
                                 )
                             } else {
                                 Brush.horizontalGradient(
-                                    listOf(Color(0xFF1A2E24), Color(0xFF1A2E24))
+                                    listOf(DakColors.PanelSage, DakColors.PanelSage)
                                 )
                             }
                         )
@@ -663,7 +664,7 @@ fun GameTableScreen(
                                           bidExpiryScope.launch {
                                             val hintedCard = withContext(Dispatchers.Default) {
                                               runCatching {
-                                                DakRulesAndAi.hintCard(
+                                                DakBotAi.hintCard(
                                                     seat = s.localSeat,
                                                     hand = hand,
                                                     currentTrickPlays = s.currentTrickPlays,
@@ -682,7 +683,7 @@ fun GameTableScreen(
                                                 grantedHint = latestHintTurnKey to
                                                     strings.hintCardLabel(hintedCard.shortName)
                                             } else if (
-                                                DakRulesAndAi.canTriggerShowTrump(
+                                                DakRules.canTriggerShowTrump(
                                                     hand,
                                                     s.leadSuit,
                                                     s.trump,
@@ -724,7 +725,7 @@ fun GameTableScreen(
                         tint = if (rewardedHintEnabled) {
                             DakColors.GoldBright
                         } else {
-                            Color(0xFF9FB8AA)
+                            DakColors.SageMuted
                         },
                         modifier = Modifier.size(14.dp),
                     )
@@ -737,7 +738,7 @@ fun GameTableScreen(
                             } else {
                                 strings.hintLockedLabel
                             },
-                            color = if (rewardedHintEnabled) Color.White else Color(0xFF9FB8AA),
+                            color = if (rewardedHintEnabled) Color.White else DakColors.SageMuted,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Black,
                         )
@@ -788,10 +789,10 @@ fun GameTableScreen(
                         .clip(RoundedCornerShape(14.dp))
                         .background(
                             Brush.horizontalGradient(
-                                listOf(Color(0xFF7F1D1D), Color(0xFFB45309))
+                                listOf(DakColors.DangerDeep, Color(0xFFB45309))
                             )
                         )
-                        .border(1.5.dp, Color(0xFFFCA5A5), RoundedCornerShape(14.dp))
+                        .border(1.5.dp, DakColors.DangerSoft, RoundedCornerShape(14.dp))
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
                     Text(
@@ -1124,7 +1125,7 @@ fun GameTableScreen(
                 ) {
                     Text(
                         text = strings.yourTurn,
-                        color = Color(0xFF261403),
+                        color = DakColors.OnGoldText,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.8.sp,
@@ -1185,7 +1186,7 @@ fun GameTableScreen(
                                 } else {
                                     "You"
                                 },
-                                color = Color(0xFF9ED0B6),
+                                color = DakColors.MintSoft,
                                 style = DakTabularStyle,
                                 fontSize = 9.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -1272,9 +1273,9 @@ private fun QuickChatPopup(
     val strings = LocalDakStrings.current
     var chatLang by remember(appLanguage) { mutableStateOf(appLanguage) }
     val activeReactions = if (chatLang == AppLanguage.BENGALI) {
-        DakRulesAndAi.QUICK_CHAT_REACTIONS_BENGALI
+        DakRules.QUICK_CHAT_REACTIONS_BENGALI
     } else {
-        DakRulesAndAi.QUICK_CHAT_REACTIONS
+        DakRules.QUICK_CHAT_REACTIONS
     }
 
     Column(
@@ -1324,7 +1325,7 @@ private fun QuickChatPopup(
                         ) {
                             Text(
                                 text = label,
-                                color = if (selected) Color(0xFF261403) else Color.White.copy(alpha = 0.85f),
+                                color = if (selected) DakColors.OnGoldText else Color.White.copy(alpha = 0.85f),
                                 fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Black,
                                 maxLines = 1,
@@ -1676,12 +1677,12 @@ private fun TopLeftTrumpSlot(
                         Icon(
                             imageVector = Icons.Rounded.Visibility,
                             contentDescription = strings.showTrumpLabel,
-                            tint = Color(0xFF261403),
+                            tint = DakColors.OnGoldText,
                             modifier = Modifier.size(11.dp),
                         )
                         Text(
                             text = strings.showTrumpLabel,
-                            color = Color(0xFF261403),
+                            color = DakColors.OnGoldText,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -1800,7 +1801,7 @@ private fun CenterTrickStage(
     }
     val liveWinnerCardId = remember(currentTrickPlays, deduplicatedPlays, activeTrumpSuit, trickResolution) {
         trickResolution?.winningCardId
-            ?: DakRulesAndAi.determineTrickWinner(
+            ?: DakRules.determineTrickWinner(
                 if (currentTrickPlays.isNotEmpty()) currentTrickPlays else deduplicatedPlays,
                 activeTrumpSuit,
             )?.card?.id
@@ -2442,8 +2443,8 @@ private fun BiddingPanel(
                 .height(44.dp)
                 .graphicsLayer { alpha = if (canPass) 1f else 0.30f }
                 .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFF7F1D1D))
-                .border(1.dp, Color(0xFFEF4444), RoundedCornerShape(12.dp))
+                .background(DakColors.DangerDeep)
+                .border(1.dp, DakColors.TimerRed, RoundedCornerShape(12.dp))
                 .semantics(mergeDescendants = true) {
                     contentDescription = if (canPass) strings.passLabel else strings.forcedSeven
                     role = Role.Button

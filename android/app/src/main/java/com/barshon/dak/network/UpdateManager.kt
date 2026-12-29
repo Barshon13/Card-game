@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.runtime.Immutable
 import com.barshon.dak.BuildConfig
 import com.google.android.play.core.appupdate.AppUpdateManagerFactory
 import com.google.android.play.core.appupdate.AppUpdateOptions
@@ -24,26 +23,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 
-@Immutable
-data class UpdateConfig(
-    val admobEnabled: Boolean = false,
-    val bannerEnabled: Boolean = false,
-    val interstitialCooldownSec: Int = RemoteAdConfig.DEFAULT_INTERSTITIAL_COOLDOWN_SEC,
-    val rewardedThemeEnabled: Boolean = false,
-    val minRequiredVersionCode: Int = BuildConfig.VERSION_CODE,
-    val latestVersionCode: Int = BuildConfig.VERSION_CODE,
-    val updateTitle: String = RemoteAdConfig.DEFAULT_UPDATE_TITLE,
-    val updateMessage: String = RemoteAdConfig.DEFAULT_UPDATE_MESSAGE,
-) {
-    val currentVersionCode: Int
-        get() = BuildConfig.VERSION_CODE
-
-    val isForceUpdateRequired: Boolean
-        get() = BuildConfig.VERSION_CODE < minRequiredVersionCode
-
-    val isSoftUpdateAvailable: Boolean
-        get() = !isForceUpdateRequired && BuildConfig.VERSION_CODE < latestVersionCode
-}
 
 /**
  * True while a dismissed soft update stays snoozed: same (or older)
@@ -76,8 +55,8 @@ object UpdateManager {
     private const val REQUEST_CODE_IMMEDIATE_UPDATE = 4101
     private const val REQUEST_CODE_FLEXIBLE_UPDATE = 4102
 
-    private val _config = MutableStateFlow(UpdateConfig())
-    val config: StateFlow<UpdateConfig> = _config.asStateFlow()
+    private val _config = MutableStateFlow(RemoteAdConfig())
+    val config: StateFlow<RemoteAdConfig> = _config.asStateFlow()
 
     private val _softUpdateDismissed = MutableStateFlow(false)
     val softUpdateDismissed: StateFlow<Boolean> = _softUpdateDismissed.asStateFlow()
@@ -152,16 +131,10 @@ object UpdateManager {
     internal fun syncFromRemoteAdConfig(adConfig: RemoteAdConfig) {
         // Derived gates, so the master `enabled=false` switch is honored
         // by every consumer of this config too.
-        _config.value = UpdateConfig(
-            admobEnabled = adConfig.isAdMobEnabled,
-            bannerEnabled = adConfig.isBannerEnabled,
-            interstitialCooldownSec = adConfig.interstitialCooldownSec,
-            rewardedThemeEnabled = adConfig.isRewardedEnabled,
-            minRequiredVersionCode = adConfig.minRequiredVersionCode,
-            latestVersionCode = adConfig.latestVersionCode,
-            updateTitle = adConfig.updateTitle,
-            updateMessage = adConfig.updateMessage,
-        )
+        // One config model: consumers read derived gates
+        // (isDirectAdsEnabled/isBannerEnabled/isRewardedEnabled) and
+        // update fields directly off RemoteAdConfig.
+        _config.value = adConfig
         // A newer latestVersionCode than the snoozed one re-prompts.
         if (softSnoozeLoaded) refreshSoftDismissed()
     }
@@ -173,7 +146,7 @@ object UpdateManager {
      * of twice racing each other. Fail-closed: until that config resolves
      * (cache or fetch) and explicitly enables ads, nothing initializes.
      */
-    suspend fun fetchUpdateConfig(context: Context? = null): UpdateConfig {
+    suspend fun fetchUpdateConfig(context: Context? = null): RemoteAdConfig {
         if (context != null) {
             loadSoftUpdateSnooze(context)
             runCatching {
@@ -186,8 +159,7 @@ object UpdateManager {
         // fetchConfig already synced _config via syncFromRemoteAdConfig.
         if (context != null &&
             RemoteAdsManager.configLoaded.value &&
-            resolvedAdConfig.anyAdMobPlacementEnabled &&
-            ConsentManager.canRequestAds(context)
+            resolvedAdConfig.anyPlacementEnabled
         ) {
             AdManager.initializeIfAllowed(context)
         }

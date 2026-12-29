@@ -47,9 +47,6 @@ data class RemoteAdConfig(
     val rewardedThemeEnabled: Boolean = false,
     val rewardedCooldownSec: Int = DEFAULT_REWARDED_COOLDOWN_SEC,
     val rewardedDailyCap: Int = DEFAULT_REWARDED_DAILY_CAP,
-    val bannerAdUnitId: String = "",
-    val interstitialAdUnitId: String = "",
-    val rewardedAdUnitId: String = "",
     /** Unity placement overrides (v49); blank = compiled dashboard ID. */
     val unityBannerPlacement: String = "",
     val unityInterstitialPlacement: String = "",
@@ -104,24 +101,33 @@ data class RemoteAdConfig(
      * anything (blanking them in remote-ads.json turns ads OFF on old
      * AdMob builds while v48+ keeps serving direct).
      */
-    val isAdMobEnabled: Boolean
+    val isDirectAdsEnabled: Boolean
         get() = enabled && admobEnabled
 
     val isBannerEnabled: Boolean
-        get() = isAdMobEnabled && bannerEnabled
+        get() = isDirectAdsEnabled && bannerEnabled
 
     val isInterstitialEnabled: Boolean
-        get() = isAdMobEnabled && showInterstitialAfterMatch
+        get() = isDirectAdsEnabled && showInterstitialAfterMatch
 
     val isRewardedEnabled: Boolean
-        get() = isAdMobEnabled && rewardedThemeEnabled
+        get() = isDirectAdsEnabled && rewardedThemeEnabled
 
     /** True when at least one placement could actually load an ad. */
-    val anyAdMobPlacementEnabled: Boolean
+    val anyPlacementEnabled: Boolean
         get() = isBannerEnabled || isInterstitialEnabled || isRewardedEnabled
 
     val hasValidClickUrl: Boolean
         get() = isSafeHttpsUrl(clickUrl)
+
+    val currentVersionCode: Int
+        get() = BuildConfig.VERSION_CODE
+
+    val isForceUpdateRequired: Boolean
+        get() = BuildConfig.VERSION_CODE < minRequiredVersionCode
+
+    val isSoftUpdateAvailable: Boolean
+        get() = !isForceUpdateRequired && BuildConfig.VERSION_CODE < latestVersionCode
 
     /** Serializes back to the `remote-ads.json` shape for last-known-good caching. */
     fun toJsonString(): String = JSONObject()
@@ -134,9 +140,6 @@ data class RemoteAdConfig(
         .put("rewardedThemeEnabled", rewardedThemeEnabled)
         .put("rewardedCooldownSec", rewardedCooldownSec)
         .put("rewardedDailyCap", rewardedDailyCap)
-        .put("bannerAdUnitId", bannerAdUnitId)
-        .put("interstitialAdUnitId", interstitialAdUnitId)
-        .put("rewardedAdUnitId", rewardedAdUnitId)
         .put("unityBannerPlacement", unityBannerPlacement)
         .put("unityInterstitialPlacement", unityInterstitialPlacement)
         .put("unityRewardedPlacement", unityRewardedPlacement)
@@ -203,22 +206,6 @@ data class RemoteAdConfig(
             if (raw <= 0L) DEFAULT_REWARDED_DAILY_CAP
             else raw.coerceAtMost(MAX_REWARDED_DAILY_CAP.toLong()).toInt()
 
-        /**
-         * Dak's own AdMob publisher prefix. A remote config (GitHub JSON,
-         * RTDB adminConfig, Remote Config JSON, or the cache) may only
-         * ever point placements at this publisher: a typo or a compromised
-         * config naming another publisher would divert revenue, so any
-         * other unit ID is dropped to blank (placement fail-closed off).
-         */
-        const val AD_UNIT_PUBLISHER_PREFIX = "ca-app-pub-5199665754619722/"
-
-        /** [raw] if it is a Dak-publisher ad unit ID, else blank. */
-        fun sanitizeAdUnitId(raw: String?): String {
-            val trimmed = raw?.trim().orEmpty()
-            if (!trimmed.startsWith(AD_UNIT_PUBLISHER_PREFIX)) return ""
-            val suffix = trimmed.removePrefix(AD_UNIT_PUBLISHER_PREFIX)
-            return if (suffix.length in 6..20 && suffix.all { it.isDigit() }) trimmed else ""
-        }
 
         /** Unity placement ID: letters/digits/underscore/dash, else blank. */
         fun sanitizePlacementId(raw: String?): String {
@@ -343,7 +330,6 @@ data class RemoteAdConfig(
     }
 }
 
-typealias RemoteSponsorAd = RemoteAdConfig
 
 /**
  * Reactive remote ads & AdMob config fetcher backed by GitHub `remote-ads.json`
@@ -763,11 +749,6 @@ object RemoteAdsManager {
         val parsed = parseJson((toJson(raw) as JSONObject).toString())
         val cached = _config.value
         parsed.copy(
-            bannerAdUnitId = parsed.bannerAdUnitId.ifBlank { cached.bannerAdUnitId },
-            interstitialAdUnitId = parsed.interstitialAdUnitId.ifBlank {
-                cached.interstitialAdUnitId
-            },
-            rewardedAdUnitId = parsed.rewardedAdUnitId.ifBlank { cached.rewardedAdUnitId },
             unityBannerPlacement = parsed.unityBannerPlacement.ifBlank { cached.unityBannerPlacement },
             unityInterstitialPlacement = parsed.unityInterstitialPlacement.ifBlank { cached.unityInterstitialPlacement },
             unityRewardedPlacement = parsed.unityRewardedPlacement.ifBlank { cached.unityRewardedPlacement },
@@ -852,11 +833,6 @@ object RemoteAdsManager {
         // as malformed and the previous config is kept.
         require(raw.length <= MAX_CONFIG_BODY_BYTES) { "config body too large" }
         val obj = JSONObject(raw)
-        // Publisher-validated: foreign/typo unit IDs drop to blank.
-        val bannerId = RemoteAdConfig.sanitizeAdUnitId(obj.optString("bannerAdUnitId", ""))
-        val interstitialId =
-            RemoteAdConfig.sanitizeAdUnitId(obj.optString("interstitialAdUnitId", ""))
-        val rewardedId = RemoteAdConfig.sanitizeAdUnitId(obj.optString("rewardedAdUnitId", ""))
 
         val bannerEnabled = obj.optBoolean("bannerEnabled", false)
         val showBannerOnHome = obj.optBoolean("showBannerOnHome", false)
@@ -905,9 +881,6 @@ object RemoteAdsManager {
             rewardedThemeEnabled = rewardedThemeEnabled,
             rewardedCooldownSec = rewardedCooldownSec,
             rewardedDailyCap = rewardedDailyCap,
-            bannerAdUnitId = bannerId,
-            interstitialAdUnitId = interstitialId,
-            rewardedAdUnitId = rewardedId,
             unityBannerPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityBannerPlacement", "")),
             unityInterstitialPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityInterstitialPlacement", "")),
             unityRewardedPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityRewardedPlacement", "")),

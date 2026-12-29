@@ -17,6 +17,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.barshon.dak.engine.AppLanguage
 import com.barshon.dak.engine.AudioTheme
 import com.barshon.dak.engine.BackgroundSong
+import com.barshon.dak.engine.BotDifficulty
 import com.barshon.dak.engine.DailyChallengeState
 import com.barshon.dak.engine.DailyChallengeType
 import com.barshon.dak.engine.LeaderboardEntry
@@ -27,6 +28,7 @@ import com.barshon.dak.engine.clampUnlockExpiry
 import com.barshon.dak.engine.extendedUnlockExpiry
 import com.barshon.dak.engine.TableTheme
 import com.barshon.dak.engine.TeamId
+import com.barshon.dak.engine.normalizeMatchTargetScore
 import com.barshon.dak.engine.recordTimedUnlockAdView
 import com.barshon.dak.network.BluetoothProtocol
 import com.barshon.dak.network.OnlineProtocol
@@ -53,16 +55,7 @@ private val Context.dakDataStore: DataStore<Preferences> by preferencesDataStore
     corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
 )
 
-private fun normalizeMatchTargetScore(score: Int): Int =
-    (((score.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
 
-/**
- * Persisted offline-bot difficulty preference. Kept in the data layer so
- * UI/settings do not depend on the engine's `BotDifficulty` contract;
- * the ViewModel maps this 1:1 (`EASY`/`HARD`, default [HARD]) when it
- * starts an offline match.
- */
-enum class BotDifficultyPref { EASY, HARD }
 
 data class DakUserPrefs(
     val playerId: String = "",
@@ -76,7 +69,7 @@ data class DakUserPrefs(
     /** Card deal/throw/sweep animations; off = instant cards (item 9). */
     val animationsEnabled: Boolean = true,
     /** Offline bot difficulty; default HARD (item 7). */
-    val botDifficulty: BotDifficultyPref = BotDifficultyPref.HARD,
+    val botDifficulty: BotDifficulty = BotDifficulty.HARD,
     val musicEnabled: Boolean = true,
     val musicVolume: Float = 0.40f,
     val appLanguage: AppLanguage = AppLanguage.ENGLISH,
@@ -148,7 +141,6 @@ class DakPreferencesRepository(private val context: Context) {
         const val MY_SEAT = "mySeat"
         const val MY_TEAM_ID = "myTeamId"
         const val IS_HOST = "isHost"
-        const val HOST_DECK_JSON = "hostDeckJson"
         const val BT_RECLAIM_TOKEN = "btReclaimToken"
         const val BT_HOST_NAME = "btHostName"
         const val BT_HOST_ID = "btHostId"
@@ -277,11 +269,11 @@ class DakPreferencesRepository(private val context: Context) {
             ?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
             ?: AppLanguage.ENGLISH
         val savedMusicVolume = (p.safe(Keys.MUSIC_VOLUME) ?: 0.40f).coerceIn(0f, 1f)
-        val unlockedThemes = parseTimedThemeUnlocksJson(p.safe(Keys.TIMED_THEME_UNLOCKS_JSON))
+        val unlockedThemes = parseTimedUnlocksJson<TableTheme>(p.safe(Keys.TIMED_THEME_UNLOCKS_JSON))
         val selectedBackgroundSong = p.safe(Keys.SELECTED_BACKGROUND_SONG)
             ?.let { runCatching { BackgroundSong.valueOf(it) }.getOrNull() }
             ?: BackgroundSong.CLASSIC_LOUNGE
-        val timedSongUnlocks = parseTimedSongUnlocksJson(p.safe(Keys.TIMED_SONG_UNLOCKS_JSON))
+        val timedSongUnlocks = parseTimedUnlocksJson<BackgroundSong>(p.safe(Keys.TIMED_SONG_UNLOCKS_JSON))
         val themeAdViews = parseAdViewsJson<TableTheme>(p.safe(Keys.THEME_AD_VIEWS_JSON))
         val songAdViews = parseAdViewsJson<BackgroundSong>(p.safe(Keys.SONG_AD_VIEWS_JSON))
         val partnerCounts = parsePartnerMatchCountsJson(p.safe(Keys.PARTNER_MATCH_COUNTS_JSON))
@@ -317,8 +309,8 @@ class DakPreferencesRepository(private val context: Context) {
             vibrationEnabled = p.safe(Keys.VIBRATION_ENABLED) ?: true,
             animationsEnabled = p.safe(Keys.ANIMATIONS_ENABLED) ?: true,
             botDifficulty = p.safe(Keys.BOT_DIFFICULTY)
-                ?.let { runCatching { BotDifficultyPref.valueOf(it) }.getOrNull() }
-                ?: BotDifficultyPref.HARD,
+                ?.let { runCatching { BotDifficulty.valueOf(it) }.getOrNull() }
+                ?: BotDifficulty.HARD,
             musicEnabled = p.safe(Keys.MUSIC_ENABLED) ?: true,
             musicVolume = savedMusicVolume,
             appLanguage = savedLanguage,
@@ -411,19 +403,7 @@ class DakPreferencesRepository(private val context: Context) {
         }
     }
 
-    fun saveHostDeckBackupSync(deckJson: String) {
-        runCatching {
-            syncSessionPrefs.edit()
-                .putString(SyncKeys.HOST_DECK_JSON, deckJson)
-                .commit()
-        }
-    }
 
-    fun loadHostDeckBackupSync(): String? {
-        return runCatching {
-            syncSessionPrefs.getString(SyncKeys.HOST_DECK_JSON, null)?.takeIf { it.isNotBlank() }
-        }.getOrNull()
-    }
 
     /**
      * Bluetooth seat-reclaim token (host-issued), bound to the issuing
@@ -570,7 +550,7 @@ class DakPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun saveBotDifficulty(difficulty: BotDifficultyPref) {
+    suspend fun saveBotDifficulty(difficulty: BotDifficulty) {
         safeEdit { prefs ->
             prefs[Keys.BOT_DIFFICULTY] = difficulty.name
         }
@@ -770,7 +750,7 @@ class DakPreferencesRepository(private val context: Context) {
                 if (prefs.safe(Keys.DAILY_REWARD_CLAIMED_DAY).orEmpty() != todayKey) {
                     prefs[Keys.DAILY_REWARD_CLAIMED_DAY] = todayKey
                     val nowMs = System.currentTimeMillis()
-                    val existing = parseTimedThemeUnlocksJson(
+                    val existing = parseTimedUnlocksJson<TableTheme>(
                         prefs.safe(Keys.TIMED_THEME_UNLOCKS_JSON),
                     )
                     val extended = existing.toMutableMap()
@@ -778,9 +758,7 @@ class DakPreferencesRepository(private val context: Context) {
                         val from = maxOf(nowMs, existing[theme] ?: 0L)
                         extended[theme] = from + DAILY_REWARD_THEME_MS
                     }
-                    prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = JSONObject().apply {
-                        extended.forEach { (t, exp) -> put(t.name, exp) }
-                    }.toString()
+                    prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = encodeTimedUnlocksJson(extended)
                 }
             }
         }
@@ -810,19 +788,15 @@ class DakPreferencesRepository(private val context: Context) {
      */
     suspend fun clampPersistTimedUnlocks(nowEpochMs: Long = System.currentTimeMillis()) {
         safeEdit { prefs ->
-            val themes = parseTimedThemeUnlocksJson(prefs.safe(Keys.TIMED_THEME_UNLOCKS_JSON))
+            val themes = parseTimedUnlocksJson<TableTheme>(prefs.safe(Keys.TIMED_THEME_UNLOCKS_JSON))
             val clampedThemes = themes.mapValues { clampUnlockExpiry(it.value, nowEpochMs) }
             if (clampedThemes != themes) {
-                prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = JSONObject().apply {
-                    clampedThemes.forEach { (t, exp) -> put(t.name, exp) }
-                }.toString()
+                prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = encodeTimedUnlocksJson(clampedThemes)
             }
-            val songs = parseTimedSongUnlocksJson(prefs.safe(Keys.TIMED_SONG_UNLOCKS_JSON))
+            val songs = parseTimedUnlocksJson<BackgroundSong>(prefs.safe(Keys.TIMED_SONG_UNLOCKS_JSON))
             val clampedSongs = songs.mapValues { clampUnlockExpiry(it.value, nowEpochMs) }
             if (clampedSongs != songs) {
-                prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = JSONObject().apply {
-                    clampedSongs.forEach { (s, exp) -> put(s.name, exp) }
-                }.toString()
+                prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = encodeTimedUnlocksJson(clampedSongs)
             }
             val themeViews = parseAdViewsJson<TableTheme>(prefs.safe(Keys.THEME_AD_VIEWS_JSON))
             val clampedThemeViews = themeViews.mapValues { adViewsInWindow(it.value, nowEpochMs) }
@@ -859,13 +833,11 @@ class DakPreferencesRepository(private val context: Context) {
         val now = nowEpochMs
         var expiresAt = 0L
         safeEdit { prefs ->
-            val currentMap = parseTimedThemeUnlocksJson(prefs.safe(Keys.TIMED_THEME_UNLOCKS_JSON)).toMutableMap()
+            val currentMap = parseTimedUnlocksJson<TableTheme>(prefs.safe(Keys.TIMED_THEME_UNLOCKS_JSON)).toMutableMap()
             // Extension-aware: re-unlocking a live theme adds an hour.
             expiresAt = extendedUnlockExpiry(currentMap[theme] ?: 0L, now)
             currentMap[theme] = expiresAt
-            val obj = JSONObject()
-            currentMap.forEach { (t, exp) -> obj.put(t.name, exp) }
-            prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = obj.toString()
+            prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = encodeTimedUnlocksJson(currentMap)
             prefs[Keys.SELECTED_TABLE_THEME] = theme.name
             prefs[Keys.V21_THEME_MIGRATED] = true
             val views = parseAdViewsJson<TableTheme>(prefs.safe(Keys.THEME_AD_VIEWS_JSON)).toMutableMap()
@@ -892,12 +864,10 @@ class DakPreferencesRepository(private val context: Context) {
         val now = nowEpochMs
         var expiresAt = 0L
         safeEdit { prefs ->
-            val currentMap = parseTimedSongUnlocksJson(prefs.safe(Keys.TIMED_SONG_UNLOCKS_JSON)).toMutableMap()
+            val currentMap = parseTimedUnlocksJson<BackgroundSong>(prefs.safe(Keys.TIMED_SONG_UNLOCKS_JSON)).toMutableMap()
             expiresAt = extendedUnlockExpiry(currentMap[song] ?: 0L, now)
             currentMap[song] = expiresAt
-            val obj = JSONObject()
-            currentMap.forEach { (s, exp) -> obj.put(s.name, exp) }
-            prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = obj.toString()
+            prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = encodeTimedUnlocksJson(currentMap)
             prefs[Keys.SELECTED_BACKGROUND_SONG] = song.name
             val views = parseAdViewsJson<BackgroundSong>(prefs.safe(Keys.SONG_AD_VIEWS_JSON)).toMutableMap()
             views[song] = recordTimedUnlockAdView(views[song], now)
@@ -951,13 +921,9 @@ class DakPreferencesRepository(private val context: Context) {
                 put("partnerMatchCounts", encodePartnerMatchCountsJson(prefs.partnerMatchCounts))
                 put("leaderboard", encodeLeaderboardJson(prefs.leaderboardEntries))
                 put("selectedTableTheme", prefs.selectedTableTheme.name)
-                put("themeUnlocks", JSONObject().apply {
-                    prefs.unlockedThemeExpiresAtEpochMs.forEach { (t, exp) -> put(t.name, exp) }
-                }.toString())
+                put("themeUnlocks", encodeTimedUnlocksJson(prefs.unlockedThemeExpiresAtEpochMs))
                 put("selectedBackgroundSong", prefs.selectedBackgroundSong.name)
-                put("songUnlocks", JSONObject().apply {
-                    prefs.timedSongUnlocks.forEach { (song, exp) -> put(song.name, exp) }
-                }.toString())
+                put("songUnlocks", encodeTimedUnlocksJson(prefs.timedSongUnlocks))
                 put("themeAdViews", encodeAdViewsJson(prefs.themeAdViews))
                 put("songAdViews", encodeAdViewsJson(prefs.songAdViews))
                 put("dailyStreak", prefs.dailyChallenge.completedStreak)
@@ -995,11 +961,11 @@ class DakPreferencesRepository(private val context: Context) {
             selectedTableTheme = runCatching {
                 TableTheme.valueOf(obj.optString("selectedTableTheme"))
             }.getOrDefault(TableTheme.LIQUID_GLASS),
-            unlockedThemeExpiresAtEpochMs = parseTimedThemeUnlocksJson(obj.optString("themeUnlocks")),
+            unlockedThemeExpiresAtEpochMs = parseTimedUnlocksJson<TableTheme>(obj.optString("themeUnlocks")),
             selectedBackgroundSong = runCatching {
                 BackgroundSong.valueOf(obj.optString("selectedBackgroundSong"))
             }.getOrDefault(BackgroundSong.CLASSIC_LOUNGE),
-            timedSongUnlocks = parseTimedSongUnlocksJson(obj.optString("songUnlocks")),
+            timedSongUnlocks = parseTimedUnlocksJson<BackgroundSong>(obj.optString("songUnlocks")),
             themeAdViews = parseAdViewsJson<TableTheme>(obj.optString("themeAdViews")),
             songAdViews = parseAdViewsJson<BackgroundSong>(obj.optString("songAdViews")),
             dailyChallenge = DailyChallengeState(
@@ -1036,13 +1002,9 @@ class DakPreferencesRepository(private val context: Context) {
                 encodeLeaderboardJson(backup.leaderboardEntries)
             prefs[Keys.SELECTED_TABLE_THEME] = backup.selectedTableTheme.name
             prefs[Keys.V21_THEME_MIGRATED] = true
-            prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = JSONObject().apply {
-                backup.unlockedThemeExpiresAtEpochMs.forEach { (t, exp) -> put(t.name, exp) }
-            }.toString()
+            prefs[Keys.TIMED_THEME_UNLOCKS_JSON] = encodeTimedUnlocksJson(backup.unlockedThemeExpiresAtEpochMs)
             prefs[Keys.SELECTED_BACKGROUND_SONG] = backup.selectedBackgroundSong.name
-            prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = JSONObject().apply {
-                backup.timedSongUnlocks.forEach { (song, exp) -> put(song.name, exp) }
-            }.toString()
+            prefs[Keys.TIMED_SONG_UNLOCKS_JSON] = encodeTimedUnlocksJson(backup.timedSongUnlocks)
             prefs[Keys.THEME_AD_VIEWS_JSON] = encodeAdViewsJson(backup.themeAdViews)
             prefs[Keys.SONG_AD_VIEWS_JSON] = encodeAdViewsJson(backup.songAdViews)
             prefs[Keys.DAILY_CHALLENGE_STREAK] = backup.dailyChallenge.completedStreak
@@ -1055,35 +1017,22 @@ class DakPreferencesRepository(private val context: Context) {
         }
     }
 
-    private fun parseTimedThemeUnlocksJson(raw: String?): Map<TableTheme, Long> {
+    /** Timed-unlock map { "ENTRY_NAME": expiryEpochMs } for any premium enum. */
+    private inline fun <reified E : Enum<E>> parseTimedUnlocksJson(raw: String?): Map<E, Long> {
         if (raw.isNullOrBlank()) return emptyMap()
         return runCatching {
             val obj = JSONObject(raw)
-            val result = mutableMapOf<TableTheme, Long>()
-            for (theme in TableTheme.entries) {
-                val exp = obj.optLong(theme.name, 0L)
-                if (exp > 0L) {
-                    result[theme] = exp
-                }
+            val result = mutableMapOf<E, Long>()
+            for (entry in enumValues<E>()) {
+                val exp = obj.optLong(entry.name, 0L)
+                if (exp > 0L) result[entry] = exp
             }
             result
         }.getOrDefault(emptyMap())
     }
 
-    private fun parseTimedSongUnlocksJson(raw: String?): Map<BackgroundSong, Long> {
-        if (raw.isNullOrBlank()) return emptyMap()
-        return runCatching {
-            val obj = JSONObject(raw)
-            val result = mutableMapOf<BackgroundSong, Long>()
-            for (song in BackgroundSong.entries) {
-                val exp = obj.optLong(song.name, 0L)
-                if (exp > 0L) {
-                    result[song] = exp
-                }
-            }
-            result
-        }.getOrDefault(emptyMap())
-    }
+    private fun encodeTimedUnlocksJson(map: Map<out Enum<*>, Long>): String =
+        JSONObject().apply { map.forEach { (k, exp) -> put(k.name, exp) } }.toString()
 
     /** Parses per-item Rewarded Ad view timestamps: { "THEME_NAME": [epochMs, ...], ... }. */
     private inline fun <reified E : Enum<E>> parseAdViewsJson(raw: String?): Map<E, List<Long>> {

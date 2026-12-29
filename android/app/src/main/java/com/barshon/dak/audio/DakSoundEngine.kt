@@ -22,7 +22,6 @@ import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.random.Random
 
-typealias SoundHapticsManager = DakSoundEngine
 
 /**
  * Pure native procedural PCM audio & haptic feedback engine (zero external MP3/WAV assets required).

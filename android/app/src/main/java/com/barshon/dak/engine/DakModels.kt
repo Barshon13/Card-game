@@ -1,5 +1,9 @@
 package com.barshon.dak.engine
 
+/** Single target-score normalization: clamp 15..500, snap to nearest 5. */
+fun normalizeMatchTargetScore(score: Int): Int =
+    (((score.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
+
 import androidx.compose.runtime.Immutable
 import kotlin.math.ceil
 
@@ -576,7 +580,7 @@ data class DakUiState(
     val selectedCardId: String? = null,
     val trump: TrumpState = TrumpState(),
     val stateSeq: Long = 0L,
-    val turnStartTimestamp: Long = 0L,
+    // Authority-clock deadline; turnTimer carries the local-clock copy.
     val turnDeadlineEpochMs: Long = 0L,
     val pendingActionSeq: Long = 0L,
     val isWaitingForHostAck: Boolean = false,
@@ -648,6 +652,10 @@ data class DakUiState(
 
     fun canWatchAdForSong(song: BackgroundSong, nowEpochMs: Long = System.currentTimeMillis()): Boolean =
         canWatchAd(songAdViews[song] ?: emptyList(), nowEpochMs)
+
+    /** Derived from [turnTimer]; not stored separately. */
+    val turnStartTimestamp: Long
+        get() = turnTimer?.turnStartTimestamp ?: 0L
 
     val activeTableTheme: TableTheme
         get() = if (isThemeUnlocked(selectedTableTheme)) selectedTableTheme else TableTheme.LIQUID_GLASS

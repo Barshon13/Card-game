@@ -61,6 +61,23 @@ object DakColors {
     val TimerRed = Color(0xFFEF4444)
     val PositiveGreen = Color(0xFF4ADE80)
     val NegativeRed = Color(0xFFF87171)
+    val OnGoldText = Color(0xFF261403)
+    val MintMuted = Color(0xFFA8CCB9)
+    val MintSoft = Color(0xFF9ED0B6)
+    val DangerSoft = Color(0xFFFCA5A5)
+    val MintCream = Color(0xFFE5F2EB)
+    val PanelMid = Color(0xFF153426)
+    val SageMuted = Color(0xFF9FB8AA)
+    val DangerDeep = Color(0xFF7F1D1D)
+    val InfoBlue = Color(0xFF60A5FA)
+    val BgPanel = Color(0xFF061B12)
+    val BgPanelDeep = Color(0xFF051B11)
+    val SuccessSoft = Color(0xFF86EFAC)
+    val BgInk = Color(0xFF051810)
+    val AccentYellow = Color(0xFFFACC15)
+    val PanelSage = Color(0xFF1A2E24)
+    val BgFeltDeep = Color(0xFF061E13)
+    val InfoBlueSoft = Color(0xFF93C5FD)
 }
 
 /**

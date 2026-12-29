@@ -311,8 +311,6 @@ object AdManager {
     private const val PREF_KEY_REWARDED_DAY_COUNT = "rewarded_shown_day_count"
     private const val PREF_KEY_PENDING_REWARD = "pending_reward_key"
 
-    private val _isRewardedAdReady = MutableStateFlow(false)
-    val isRewardedAdReady: StateFlow<Boolean> = _isRewardedAdReady.asStateFlow()
 
     private val _isFullscreenAdShowing = MutableStateFlow(false)
     val isFullscreenAdShowing: StateFlow<Boolean> = _isFullscreenAdShowing.asStateFlow()
@@ -347,7 +345,7 @@ object AdManager {
 
     private fun adsAllowed(): Boolean =
         RemoteAdsManager.configLoaded.value &&
-            RemoteAdsManager.config.value.anyAdMobPlacementEnabled
+            RemoteAdsManager.config.value.anyPlacementEnabled
 
     /**
      * Initializes Unity + Vungle ONLY when the remote config has loaded
@@ -553,7 +551,6 @@ object AdManager {
      */
     fun preloadInterstitial(
         context: Context,
-        @Suppress("UNUSED_PARAMETER") adUnitId: String = "",
         forceUnityFirst: Boolean = false,
     ) {
         val appContext = context.applicationContext
@@ -828,7 +825,6 @@ object AdManager {
      */
     fun preloadRewardedAd(
         context: Context,
-        @Suppress("UNUSED_PARAMETER") adUnitId: String = "",
         forceUnityFirst: Boolean = false,
     ) {
         val appContext = context.applicationContext
@@ -854,7 +850,6 @@ object AdManager {
             return
         }
         if (rewardedReady() || isLoadingRewarded) {
-            _isRewardedAdReady.value = rewardedReady()
             return
         }
         val vungleFirst = !forceUnityFirst && cfg.fullscreenVungleFirst
@@ -891,7 +886,6 @@ object AdManager {
     private fun failRewardedLoad(code: Int, message: String) {
         isLoadingRewarded = false
         rewardedLoadFailed = true
-        _isRewardedAdReady.value = false
         recordAdLoadError(AdPlacement.REWARDED, code, message)
         scheduleRewardedRetry()
     }
@@ -912,7 +906,6 @@ object AdManager {
                     rewardedLoadFailed = false
                     rewardedRetryAttempt = 0
                     recordAdLoadSuccess(AdPlacement.REWARDED)
-                    _isRewardedAdReady.value = true
                     Log.d(TAG, "Unity rewarded loaded")
                 }
 
@@ -942,7 +935,6 @@ object AdManager {
                     rewardedLoadFailed = false
                     rewardedRetryAttempt = 0
                     recordAdLoadSuccess(AdPlacement.REWARDED)
-                    _isRewardedAdReady.value = true
                     Log.d(TAG, "Vungle rewarded loaded")
                 }
 
@@ -989,7 +981,7 @@ object AdManager {
             nowElapsedMs = SystemClock.elapsedRealtime(),
         )
         return when {
-            !RemoteAdsManager.configLoaded.value || !cfg.isAdMobEnabled ||
+            !RemoteAdsManager.configLoaded.value || !cfg.isDirectAdsEnabled ||
                 !cfg.rewardedThemeEnabled -> RewardedUnavailableReason.ADS_DISABLED
             rewardedDailyCapReached(
                 storedDayKey = rewardedDayKeyStored,
@@ -1057,7 +1049,6 @@ object AdManager {
             showTimeout?.let { mainHandler.removeCallbacks(it) }
             rewardedShowInFlight.set(false)
             _isFullscreenAdShowing.value = false
-            _isRewardedAdReady.value = false
             return true
         }
         fun onShown() {

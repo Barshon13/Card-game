@@ -97,10 +97,6 @@ object DeckEngine {
      * Stage-1 fairness for a 5-card opening hand: at least 1 honor/point
      * card (A, K, Q, J, 10) and never 3+ Aces in the first 5.
      */
-    fun isFairFirstFiveHand(hand: List<Card>): Boolean =
-        hand.any { isHonorOrPointCard(it) } && hand.count { it.rank == 14 } < 3
-
-    /** Number of Stage-1 violations across all four 5-card hands (0 = fair). */
     fun firstFiveViolationCount(hands: Map<Int, List<Card>>): Int =
         hands.values.sumOf { hand ->
             var violations = 0
@@ -322,27 +318,6 @@ object DeckEngine {
      * best candidate guarantees that cap (see [repairAceCap]); play can never
      * stall and never deals 4 Aces.
      */
-    fun dealRemaining32WithFairTrumpGuard(
-        undealt32Cards: List<Card>,
-        initialHandsWithHiddenIncluded: Map<SeatId, List<Card>>,
-        bidderSeat: SeatId,
-        dealerSeat: SeatId,
-        trumpSuit: Suit,
-        maxAttempts: Int = 60,
-    ): List<Card> {
-        val indexedHands = initialHandsWithHiddenIncluded.entries.associate { (seat, cards) ->
-            seat.seatIndex to cards
-        }
-        return dealRemaining32WithFairTrumpGuardDeterministic(
-            seed = generateSecureSeed(),
-            undealt32Cards = undealt32Cards,
-            initialHandsWithHiddenIncluded = indexedHands,
-            bidderSeat = bidderSeat.seatIndex,
-            dealerSeat = dealerSeat.seatIndex,
-            trumpSuit = trumpSuit,
-            maxAttempts = maxAttempts,
-        )
-    }
 
     /**
      * Pure deterministic version of the Symmetric Post-Bid Fair Trump Distribution Guard

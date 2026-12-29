@@ -41,8 +41,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -56,9 +54,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.AdPlacement
 import com.barshon.dak.network.RemoteAdsManager
-import com.barshon.dak.network.RemoteSponsorAd
+import com.barshon.dak.network.RemoteAdConfig
 import com.barshon.dak.ui.theme.DakColors
-import com.barshon.dak.ui.theme.dakPressScale
 import com.unity3d.services.banners.BannerErrorInfo
 import com.unity3d.services.banners.BannerView
 import com.unity3d.services.banners.UnityBannerSize
@@ -84,9 +81,7 @@ import com.vungle.ads.VungleError
  * covers the sponsor fallback, so Home content never shifts.
  */
 @Composable
-fun rememberHomeBannerSlotHeightDp(
-    @Suppress("UNUSED_PARAMETER") maxWidthDp: Int = 360,
-): androidx.compose.ui.unit.Dp = 64.dp
+fun rememberHomeBannerSlotHeightDp(): androidx.compose.ui.unit.Dp = 64.dp
 
 private enum class BannerNetwork { UNITY, VUNGLE }
 
@@ -308,7 +303,7 @@ private fun Context.findActivity(): Activity? {
 /** Sponsor fallback banner (remote config creative), Home/after-match. */
 @Composable
 fun SponsorAdBanner(
-    ad: RemoteSponsorAd,
+    ad: RemoteAdConfig,
     adBitmap: Bitmap? = null,
     modifier: Modifier = Modifier,
 ) {

@@ -211,8 +211,8 @@ fun AvatarPortrait(
     val palette = remember(seat, avatarIndex) {
         if (seat == SeatId.SOUTH) {
             when (avatarIndex % 6) {
-                0 -> Triple(Color(0xFF0E683C), Color(0xFF042B18), Color(0xFFFACC15))
-                1 -> Triple(Color(0xFF1D4ED8), Color(0xFF0F265C), Color(0xFF93C5FD))
+                0 -> Triple(Color(0xFF0E683C), Color(0xFF042B18), DakColors.AccentYellow)
+                1 -> Triple(Color(0xFF1D4ED8), Color(0xFF0F265C), DakColors.InfoBlueSoft)
                 2 -> Triple(Color(0xFF9A3412), Color(0xFF431407), Color(0xFFFDBA74))
                 3 -> Triple(Color(0xFF6D28D9), Color(0xFF2E1065), Color(0xFFD8B4FE))
                 4 -> Triple(Color(0xFFBE123C), Color(0xFF4C0519), Color(0xFFFDA4AF))
@@ -223,7 +223,7 @@ fun AvatarPortrait(
                 SeatId.NORTH -> Triple(Color(0xFF1E5B70), Color(0xFF0E2E3B), Color(0xFFE2B443))
                 SeatId.WEST -> Triple(Color(0xFF6E2634), Color(0xFF3B1019), Color(0xFFF87171))
                 SeatId.EAST -> Triple(Color(0xFF4C3375), Color(0xFF23143D), Color(0xFFFBBF24))
-                SeatId.SOUTH -> Triple(Color(0xFF0E683C), Color(0xFF042B18), Color(0xFFFACC15))
+                SeatId.SOUTH -> Triple(Color(0xFF0E683C), Color(0xFF042B18), DakColors.AccentYellow)
             }
         }
     }
@@ -320,9 +320,9 @@ private fun NetworkSignalDot(
     val isLagOrReconnecting = !isOnline || pingMs > 800
     val isAmber = !isLagOrReconnecting && pingMs >= 250
     val dotColor = when {
-        isLagOrReconnecting -> Color(0xFFEF4444)
-        isAmber -> Color(0xFFF59E0B)
-        else -> Color(0xFF22C55E)
+        isLagOrReconnecting -> DakColors.TimerRed
+        isAmber -> DakColors.TimerAmber
+        else -> DakColors.TimerGreen
     }
 
     val pulseTransition = rememberInfiniteTransition(label = "signal_pulse")
@@ -577,7 +577,7 @@ fun PlusOneTrickBadge(
         ) {
             Text(
                 text = "+${strings.num(1)}",
-                color = Color(0xFF261403),
+                color = DakColors.OnGoldText,
                 style = DakTabularStyle,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
@@ -610,7 +610,7 @@ fun ReconnectingPill(deadlineMs: Long = 0L) {
         modifier = Modifier
             .clip(RoundedCornerShape(50))
             .background(Color(0xD93B1111))
-            .border(1.dp, Color(0xFFFCA5A5).copy(alpha = 0.7f), RoundedCornerShape(50))
+            .border(1.dp, DakColors.DangerSoft.copy(alpha = 0.7f), RoundedCornerShape(50))
             .padding(horizontal = 6.dp, vertical = 1.dp),
     ) {
         Text(
@@ -689,7 +689,7 @@ fun BidStatusPill(bidEntry: BidEntry) {
             .background(if (isBid) Color(0xF50B2E1F) else Color(0xEB2A1416))
             .border(
                 width = if (isBid) 1.3.dp else 1.dp,
-                color = if (isBid) DakColors.GoldBright else Color(0xFFEF4444).copy(alpha = 0.65f),
+                color = if (isBid) DakColors.GoldBright else DakColors.TimerRed.copy(alpha = 0.65f),
                 shape = RoundedCornerShape(50),
             )
             .padding(horizontal = 9.dp, vertical = 2.5.dp),

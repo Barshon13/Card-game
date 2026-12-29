@@ -115,7 +115,7 @@ class OnlineProtocolTest {
 
     @Test
     fun redactedRoundDealCarriesNoCardsOrSeed() {
-        val move = DakSyncCodec.AuthorityMove.RoundDeal(
+        val move = DakMoveCodec.AuthorityMove.RoundDeal(
             round = 2,
             dealerIndex = 1,
             hostSeatIndex = 0,
@@ -128,17 +128,17 @@ class OnlineProtocolTest {
             seq = 7L,
             targetScore = 50,
         )
-        val json = DakSyncCodec.encodeAuthorityMove(move)
+        val json = DakMoveCodec.encodeAuthorityMove(move)
         // No seed field, no card codes anywhere in the public packet.
         assertFalse(json.contains("\"sd\""))
         for (suit in Suit.entries) {
             for (rank in 2..14) {
-                val code = DakSyncCodec.encodeShortCardCode(card(suit, rank))
+                val code = DakCardCodec.encodeShortCardCode(card(suit, rank))
                 assertFalse("leaked $code in $json", json.contains("\"$code\""))
             }
         }
-        val decoded = DakSyncCodec.decodeAuthorityMove(json)
-            as DakSyncCodec.AuthorityMove.RoundDeal
+        val decoded = DakMoveCodec.decodeAuthorityMove(json)
+            as DakMoveCodec.AuthorityMove.RoundDeal
         assertEquals(2, decoded.round)
         assertEquals(50, decoded.targetScore)
         assertTrue(decoded.wave1BySeatIndex.values.all { it.isEmpty() })
@@ -146,34 +146,34 @@ class OnlineProtocolTest {
 
     @Test
     fun redactedWave23AndHideTrumpCarryNoCards() {
-        val wave = DakSyncCodec.encodeAuthorityMove(
-            DakSyncCodec.AuthorityMove.Wave23Deal(round = 1, cards32 = emptyList(), seq = 9L),
+        val wave = DakMoveCodec.encodeAuthorityMove(
+            DakMoveCodec.AuthorityMove.Wave23Deal(round = 1, cards32 = emptyList(), seq = 9L),
         )
-        val decodedWave = DakSyncCodec.decodeAuthorityMove(wave)
-            as DakSyncCodec.AuthorityMove.Wave23Deal
+        val decodedWave = DakMoveCodec.decodeAuthorityMove(wave)
+            as DakMoveCodec.AuthorityMove.Wave23Deal
         assertTrue(decodedWave.cards32.isEmpty())
 
-        val hide = DakSyncCodec.encodeAuthorityMove(
-            DakSyncCodec.AuthorityMove.HideTrump(seatIndex = 3, seq = 8L),
+        val hide = DakMoveCodec.encodeAuthorityMove(
+            DakMoveCodec.AuthorityMove.HideTrump(seatIndex = 3, seq = 8L),
         )
         assertFalse(hide.contains("\"c\""))
-        val decodedHide = DakSyncCodec.decodeAuthorityMove(hide)
-            as DakSyncCodec.AuthorityMove.HideTrump
+        val decodedHide = DakMoveCodec.decodeAuthorityMove(hide)
+            as DakMoveCodec.AuthorityMove.HideTrump
         assertEquals(3, decodedHide.seatIndex)
     }
 
     @Test
     fun showTrumpRevealCarriesTheCardOnlyOnReveal() {
         val hidden = card(Suit.HEARTS, 14)
-        val json = DakSyncCodec.encodeAuthorityMove(
-            DakSyncCodec.AuthorityMove.ShowTrump(
+        val json = DakMoveCodec.encodeAuthorityMove(
+            DakMoveCodec.AuthorityMove.ShowTrump(
                 seatIndex = 3,
-                hiddenCardCode = DakSyncCodec.encodeShortCardCode(hidden),
+                hiddenCardCode = DakCardCodec.encodeShortCardCode(hidden),
                 seq = 20L,
             ),
         )
-        val decoded = DakSyncCodec.decodeAuthorityMove(json)
-            as DakSyncCodec.AuthorityMove.ShowTrump
+        val decoded = DakMoveCodec.decodeAuthorityMove(json)
+            as DakMoveCodec.AuthorityMove.ShowTrump
         assertEquals("AH", decoded.hiddenCardCode)
     }
 
@@ -347,19 +347,19 @@ class OnlineProtocolTest {
     @Test
     fun codecDecodeCapsPeerSuppliedFields() {
         val longName = "x".repeat(500)
-        val packet = DakSyncCodec.decodeClientPacket(
+        val packet = DakPacketCodec.decodeClientPacket(
             "{\"type\":\"JOIN_HELLO\",\"playerId\":\"p1\"," +
                 "\"playerName\":\"$longName\",\"avatarBase64\":\"${"a".repeat(40_000)}\"}",
-        ) as DakSyncCodec.ClientPacket.JoinHello
+        ) as DakPacketCodec.ClientPacket.JoinHello
         assertEquals(OnlineProtocol.MAX_NAME_CHARS, packet.playerName.length)
         assertNull(packet.avatarBase64)
-        val chat = DakSyncCodec.decodeClientPacket(
+        val chat = DakPacketCodec.decodeClientPacket(
             "{\"type\":\"QUICK_CHAT\",\"seat\":\"WEST\",\"text\":\"$longName\"}",
-        ) as DakSyncCodec.ClientPacket.QuickChat
+        ) as DakPacketCodec.ClientPacket.QuickChat
         assertEquals(OnlineProtocol.MAX_QUICK_CHAT_CHARS, chat.text.length)
         // Out-of-range seat/bid authority moves are rejected outright.
-        assertNull(DakSyncCodec.decodeAuthorityMove("{\"t\":\"BID\",\"s\":9,\"b\":8,\"seq\":1}"))
-        assertNull(DakSyncCodec.decodeAuthorityMove("{\"t\":\"BID\",\"s\":1,\"b\":99,\"seq\":1}"))
+        assertNull(DakMoveCodec.decodeAuthorityMove("{\"t\":\"BID\",\"s\":9,\"b\":8,\"seq\":1}"))
+        assertNull(DakMoveCodec.decodeAuthorityMove("{\"t\":\"BID\",\"s\":1,\"b\":99,\"seq\":1}"))
     }
 
     @Test
@@ -382,8 +382,8 @@ class OnlineProtocolTest {
             activeTurnSeat = SeatId.NORTH,
             matchTargetScore = 50,
         )
-        val json = DakSyncCodec.encodeHostEscrow(state, deck, moveSeq = 42L, stateSeq = 17L)
-        val escrow = DakSyncCodec.decodeHostEscrow(json, DakUiState())
+        val json = DakOfflineSaveCodec.encodeHostEscrow(state, deck, moveSeq = 42L, stateSeq = 17L)
+        val escrow = DakOfflineSaveCodec.decodeHostEscrow(json, DakUiState())
         assertNotNull(escrow)
         assertEquals(42L, escrow!!.moveSeq)
         assertEquals(17L, escrow.stateSeq)
@@ -395,8 +395,8 @@ class OnlineProtocolTest {
             )
         }
         // Corrupt / foreign payloads decode to null, never a half state.
-        assertNull(DakSyncCodec.decodeHostEscrow("{\"v\":2}", DakUiState()))
-        assertNull(DakSyncCodec.decodeHostEscrow("not json", DakUiState()))
+        assertNull(DakOfflineSaveCodec.decodeHostEscrow("{\"v\":2}", DakUiState()))
+        assertNull(DakOfflineSaveCodec.decodeHostEscrow("not json", DakUiState()))
     }
 
     @Test
@@ -840,15 +840,15 @@ class OnlineProtocolTest {
 
     @Test
     fun resyncRequestPacketRoundTrips() {
-        val json = DakSyncCodec.encodeClientPacket(
-            DakSyncCodec.ClientPacket.ResyncRequest(
+        val json = DakPacketCodec.encodeClientPacket(
+            DakPacketCodec.ClientPacket.ResyncRequest(
                 seat = SeatId.WEST,
                 lastAppliedMoveSeq = 41L,
                 lastAppliedStateSeq = 97L,
             ),
         )
-        val decoded = DakSyncCodec.decodeClientPacket(json)
-            as DakSyncCodec.ClientPacket.ResyncRequest
+        val decoded = DakPacketCodec.decodeClientPacket(json)
+            as DakPacketCodec.ClientPacket.ResyncRequest
         assertEquals(SeatId.WEST, decoded.seat)
         assertEquals(41L, decoded.lastAppliedMoveSeq)
         assertEquals(97L, decoded.lastAppliedStateSeq)
@@ -877,10 +877,10 @@ class OnlineProtocolTest {
             proxySeats = setOf(SeatId.EAST),
             snapshotSeat = SeatId.WEST,
         )
-        assertTrue(DakSyncCodec.isSnapshotCheckpointFor(json, SeatId.WEST))
-        assertFalse(DakSyncCodec.isSnapshotCheckpointFor(json, SeatId.EAST))
-        assertEquals(SeatId.WEST, DakSyncCodec.extractSnapshotSeat(json))
-        assertEquals(setOf(SeatId.EAST), DakSyncCodec.extractProxySeats(json))
+        assertTrue(DakPacketCodec.isSnapshotCheckpointFor(json, SeatId.WEST))
+        assertFalse(DakPacketCodec.isSnapshotCheckpointFor(json, SeatId.EAST))
+        assertEquals(SeatId.WEST, DakPacketCodec.extractSnapshotSeat(json))
+        assertEquals(setOf(SeatId.EAST), DakPacketCodec.extractProxySeats(json))
         // Hidden trump never leaks in a snapshot: no suit, no card.
         assertFalse(json.contains("revealedCard"))
         assertFalse(json.contains("\"suit\":\"CLUBS\""))

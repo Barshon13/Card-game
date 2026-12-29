@@ -24,9 +24,6 @@ class RemoteAdsManagerTest {
         assertFalse(cfg.rewardedThemeEnabled)
         assertFalse(cfg.showOnHome)
         assertFalse(cfg.showAfterMatch)
-        assertEquals("", cfg.bannerAdUnitId)
-        assertEquals("", cfg.interstitialAdUnitId)
-        assertEquals("", cfg.rewardedAdUnitId)
         assertFalse(cfg.isDisplayable)
         // No force/soft update from defaults.
         assertEquals(BuildConfig.VERSION_CODE, cfg.minRequiredVersionCode)
@@ -35,7 +32,7 @@ class RemoteAdsManagerTest {
 
     @Test
     fun `update config defaults are ads off`() {
-        val cfg = UpdateConfig()
+        val cfg = RemoteAdConfig()
         assertFalse(cfg.admobEnabled)
         assertFalse(cfg.bannerEnabled)
         assertFalse(cfg.rewardedThemeEnabled)
@@ -52,33 +49,28 @@ class RemoteAdsManagerTest {
         assertFalse(cfg.showBannerOnHome)
         assertFalse(cfg.showInterstitialAfterMatch)
         assertFalse(cfg.rewardedThemeEnabled)
-        assertEquals("", cfg.bannerAdUnitId)
-        assertEquals("", cfg.interstitialAdUnitId)
-        assertEquals("", cfg.rewardedAdUnitId)
     }
 
     @Test
     fun `partial json only enables explicitly set flags`() {
         val cfg = RemoteAdsManager.parseJson(
-            """{"admobEnabled":true,"bannerAdUnitId":"ca-app-pub-5199665754619722/6076513556"}""",
+            """{"admobEnabled":true}""",
         )
         assertTrue(cfg.admobEnabled)
-        assertEquals("ca-app-pub-5199665754619722/6076513556", cfg.bannerAdUnitId)
         // Everything not mentioned stays off / blank (no test-ID fallback).
         assertFalse(cfg.bannerEnabled)
         assertFalse(cfg.showBannerOnHome)
         assertFalse(cfg.showInterstitialAfterMatch)
         assertFalse(cfg.rewardedThemeEnabled)
-        assertEquals("", cfg.interstitialAdUnitId)
-        assertEquals("", cfg.rewardedAdUnitId)
     }
 
     @Test
-    fun `blank unit ids stay blank`() {
+    fun `legacy admob unit ids in json are ignored`() {
         val cfg = RemoteAdsManager.parseJson(
-            """{"admobEnabled":true,"bannerEnabled":true,"bannerAdUnitId":"  "}""",
+            """{"admobEnabled":true,"bannerEnabled":true,"bannerAdUnitId":"ca-app-pub-1/2"}""",
         )
-        assertEquals("", cfg.bannerAdUnitId)
+        assertTrue(cfg.admobEnabled)
+        assertTrue(cfg.bannerEnabled)
     }
 
     @Test
@@ -125,7 +117,6 @@ class RemoteAdsManagerTest {
             bannerEnabled = true,
             showBannerOnHome = true,
             rewardedThemeEnabled = true,
-            bannerAdUnitId = "ca-app-pub-5199665754619722/6076513556",
             minRequiredVersionCode = 21,
             latestVersionCode = 25,
             title = "DAK",
@@ -136,7 +127,6 @@ class RemoteAdsManagerTest {
         assertEquals(original.bannerEnabled, restored.bannerEnabled)
         assertEquals(original.showBannerOnHome, restored.showBannerOnHome)
         assertEquals(original.rewardedThemeEnabled, restored.rewardedThemeEnabled)
-        assertEquals(original.bannerAdUnitId, restored.bannerAdUnitId)
         assertEquals(original.minRequiredVersionCode, restored.minRequiredVersionCode)
         assertEquals(original.latestVersionCode, restored.latestVersionCode)
         assertEquals(original.title, restored.title)
@@ -241,15 +231,12 @@ class RemoteAdsManagerTest {
             bannerEnabled = true,
             showInterstitialAfterMatch = true,
             rewardedThemeEnabled = true,
-            bannerAdUnitId = "ca-app-pub-1/2",
-            interstitialAdUnitId = "ca-app-pub-1/3",
-            rewardedAdUnitId = "ca-app-pub-1/4",
         )
-        assertFalse(cfg.isAdMobEnabled)
+        assertFalse(cfg.isDirectAdsEnabled)
         assertFalse(cfg.isBannerEnabled)
         assertFalse(cfg.isInterstitialEnabled)
         assertFalse(cfg.isRewardedEnabled)
-        assertFalse(cfg.anyAdMobPlacementEnabled)
+        assertFalse(cfg.anyPlacementEnabled)
     }
 
     @Test
@@ -261,12 +248,10 @@ class RemoteAdsManagerTest {
             admobEnabled = true,
             bannerEnabled = true,
             rewardedThemeEnabled = true,
-            bannerAdUnitId = "",
-            rewardedAdUnitId = "",
         )
         assertTrue(cfg.isBannerEnabled)
         assertTrue(cfg.isRewardedEnabled)
-        assertTrue(cfg.anyAdMobPlacementEnabled)
+        assertTrue(cfg.anyPlacementEnabled)
     }
 
     @Test
@@ -278,18 +263,13 @@ class RemoteAdsManagerTest {
             bannerEnabled = true,
             showInterstitialAfterMatch = true,
             rewardedThemeEnabled = true,
-            bannerAdUnitId = "ca-app-pub-9/9",
-            interstitialAdUnitId = "ca-app-pub-9/8",
-            rewardedAdUnitId = "ca-app-pub-9/7",
             minRequiredVersionCode = 26,
             latestVersionCode = 27,
         )
         val merged = RemoteAdConfig.mergeRemoteConfigFallback(base, candidate)
         assertFalse(merged.enabled)
         assertFalse(merged.admobEnabled)
-        assertFalse(merged.anyAdMobPlacementEnabled)
-        assertEquals("", merged.bannerAdUnitId)
-        assertEquals("", merged.rewardedAdUnitId)
+        assertFalse(merged.anyPlacementEnabled)
         // Update-version fields may still come from Remote Config.
         assertEquals(26, merged.minRequiredVersionCode)
         assertEquals(27, merged.latestVersionCode)
@@ -301,16 +281,14 @@ class RemoteAdsManagerTest {
             enabled = true,
             admobEnabled = true,
             bannerEnabled = true,
-            bannerAdUnitId = "ca-app-pub-1/2",
         )
         val merged = RemoteAdConfig.mergeRemoteConfigFallback(
             base,
             RemoteAdConfig(enabled = true, admobEnabled = false),
         )
-        assertFalse(merged.isAdMobEnabled)
+        assertFalse(merged.isDirectAdsEnabled)
         assertFalse(merged.isBannerEnabled)
         // Unit IDs still come from the GitHub-derived base.
-        assertEquals("ca-app-pub-1/2", merged.bannerAdUnitId)
     }
 
     @Test
@@ -471,7 +449,7 @@ class RemoteAdsManagerTest {
         assertEquals("Hello", nested.announcementText)
         assertTrue(nested.maintenanceEnabled)
         assertEquals("Back soon", nested.maintenanceMessage)
-        assertFalse(nested.isAdMobEnabled)
+        assertFalse(nested.isDirectAdsEnabled)
 
         val flat = RemoteAdsManager.parseJson(
             """{"announcementEnabled":true,"announcementText":"Hi",
@@ -507,25 +485,13 @@ class RemoteAdsManagerTest {
     }
 
     @Test
-    fun `foreign publisher unit ids are dropped to blank`() {
+    fun `direct placements enabled by flags alone without legacy unit ids`() {
         val cfg = RemoteAdsManager.parseJson(
             """{"enabled":true,"admobEnabled":true,"bannerEnabled":true,
-               "bannerAdUnitId":"ca-app-pub-1234567890123456/6076513556",
-               "interstitialAdUnitId":"ca-app-pub-5199665754619722/3287853631",
-               "rewardedAdUnitId":"ca-app-pub-5199665754619722/not-digits"}""",
+               "bannerAdUnitId":"ca-app-pub-1234567890123456/6076513556"}""",
         )
-        assertEquals("", cfg.bannerAdUnitId)
-        // v48: foreign/blank legacy unit IDs are dropped, but direct
-        // Unity/Vungle placements stay enabled by the flags alone.
+        // v48+: direct Unity/Vungle placements need no AdMob unit ID.
         assertTrue(cfg.isBannerEnabled)
-        assertEquals("ca-app-pub-5199665754619722/3287853631", cfg.interstitialAdUnitId)
-        assertEquals("", cfg.rewardedAdUnitId)
-        assertEquals(
-            "ca-app-pub-5199665754619722/1280637398",
-            RemoteAdConfig.sanitizeAdUnitId(" ca-app-pub-5199665754619722/1280637398 "),
-        )
-        assertEquals("", RemoteAdConfig.sanitizeAdUnitId(null))
-        assertEquals("", RemoteAdConfig.sanitizeAdUnitId("ca-app-pub-5199665754619722/"))
     }
 
     @Test

@@ -87,9 +87,6 @@ data class AdminConfig(
     val rewardedThemeEnabled: Boolean = true,
     val rewardedCooldownSec: Int = 900,
     val rewardedDailyCap: Int = 8,
-    val bannerAdUnitId: String = "", // legacy AdMob, blank since v48
-    val interstitialAdUnitId: String = "", // legacy AdMob, blank since v48
-    val rewardedAdUnitId: String = "", // legacy AdMob, blank since v48
     val unityBannerPlacement: String = "DAK_BANNER",
     val unityInterstitialPlacement: String = "DAK_INTERSTITIAL",
     val unityRewardedPlacement: String = "DAK_REWARDED",
@@ -100,7 +97,7 @@ data class AdminConfig(
     val vungleInterstitialPlacement: String = "DAK_INTERSTITIAL-8998352",
     val vungleRewardedPlacement: String = "DAK_REWARDED-8122290",
     val minRequiredVersionCode: Int = 48,
-    val latestVersionCode: Int = 51,
+    val latestVersionCode: Int = 53,
     /** Version actually serving on Play; Force above this locks players out. */
     val playLiveVersionCode: Int = 50,
     val updateTitle: String = "Update Available",
@@ -114,6 +111,12 @@ data class AdminConfig(
     val maintenanceMessage: String = "",
     val title: String = "DAK 2v2 Card Game",
     val subtitle: String = "Play Solo, Online Room & Offline Bluetooth",
+    // Sponsor fields: carried through load/save so an Admin save never
+    // blanks a sponsor set in RTDB / remote-ads.json.
+    val imageUrl: String = "",
+    val clickUrl: String = "",
+    val showOnHome: Boolean = false,
+    val showAfterMatch: Boolean = false,
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "enabled" to enabled,
@@ -125,9 +128,6 @@ data class AdminConfig(
         "rewardedThemeEnabled" to rewardedThemeEnabled,
         "rewardedCooldownSec" to rewardedCooldownSec,
         "rewardedDailyCap" to rewardedDailyCap,
-        "bannerAdUnitId" to bannerAdUnitId.trim(),
-        "interstitialAdUnitId" to interstitialAdUnitId.trim(),
-        "rewardedAdUnitId" to rewardedAdUnitId.trim(),
         "unityBannerPlacement" to unityBannerPlacement.trim(),
         "unityInterstitialPlacement" to unityInterstitialPlacement.trim(),
         "unityRewardedPlacement" to unityRewardedPlacement.trim(),
@@ -142,10 +142,10 @@ data class AdminConfig(
         "updateMessage" to updateMessage.trim().take(240),
         "title" to title,
         "subtitle" to subtitle,
-        "imageUrl" to "",
-        "clickUrl" to "",
-        "showOnHome" to false,
-        "showAfterMatch" to false,
+        "imageUrl" to imageUrl.trim(),
+        "clickUrl" to clickUrl.trim(),
+        "showOnHome" to showOnHome,
+        "showAfterMatch" to showAfterMatch,
         "announcement" to mapOf(
             "enabled" to announcementEnabled,
             "text" to announcementText.trim().take(300),
@@ -204,9 +204,6 @@ data class AdminConfig(
                 rewardedThemeEnabled = bool("rewardedThemeEnabled", d.rewardedThemeEnabled),
                 rewardedCooldownSec = int("rewardedCooldownSec", d.rewardedCooldownSec).coerceIn(60, 3600),
                 rewardedDailyCap = int("rewardedDailyCap", d.rewardedDailyCap).coerceIn(1, 20),
-                bannerAdUnitId = str("bannerAdUnitId", d.bannerAdUnitId),
-                interstitialAdUnitId = str("interstitialAdUnitId", d.interstitialAdUnitId),
-                rewardedAdUnitId = str("rewardedAdUnitId", d.rewardedAdUnitId),
                 unityBannerPlacement = str("unityBannerPlacement", d.unityBannerPlacement),
                 unityInterstitialPlacement = str("unityInterstitialPlacement", d.unityInterstitialPlacement),
                 unityRewardedPlacement = str("unityRewardedPlacement", d.unityRewardedPlacement),
@@ -229,6 +226,10 @@ data class AdminConfig(
                 maintenanceMessage = maint.child("message").getValue(String::class.java) ?: "",
                 title = str("title", d.title).ifBlank { d.title },
                 subtitle = str("subtitle", d.subtitle).ifBlank { d.subtitle },
+                imageUrl = str("imageUrl", d.imageUrl),
+                clickUrl = str("clickUrl", d.clickUrl),
+                showOnHome = bool("showOnHome", d.showOnHome),
+                showAfterMatch = bool("showAfterMatch", d.showAfterMatch),
             )
         }
     }
@@ -1412,10 +1413,6 @@ private fun ControlTab(
         TextField("Vungle Banner", config.vungleBannerPlacement) { onChange(config.copy(vungleBannerPlacement = it)) }
         TextField("Vungle Interstitial", config.vungleInterstitialPlacement) { onChange(config.copy(vungleInterstitialPlacement = it)) }
         TextField("Vungle Rewarded", config.vungleRewardedPlacement) { onChange(config.copy(vungleRewardedPlacement = it)) }
-        SectionTitle("🆔", "Ad unit ID (legacy AdMob, v48-এ লাগে না)")
-        TextField("Banner", config.bannerAdUnitId) { onChange(config.copy(bannerAdUnitId = it)) }
-        TextField("Interstitial", config.interstitialAdUnitId) { onChange(config.copy(interstitialAdUnitId = it)) }
-        TextField("Rewarded", config.rewardedAdUnitId) { onChange(config.copy(rewardedAdUnitId = it)) }
     }
 
     GlassCard(Modifier.fillMaxWidth()) {

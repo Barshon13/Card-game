@@ -8,8 +8,6 @@ object DakPureEngine {
 
     private const val OPPOSITE_TEAM_FIXED_TARGET = 5
 
-    private fun normalizeTargetScore(score: Int): Int =
-        (((score.coerceIn(15, 500) + 2) / 5) * 5).coerceIn(15, 500)
 
     /**
      * Pure deterministic state reducer:
@@ -263,7 +261,7 @@ object DakPureEngine {
             ?: if (action.keepHistory) state.teamScores else (0 to 0)
         val baseHistory = if (action.keepHistory) state.roundHistory else emptyList()
         val rawTarget = if (action.targetScore > 0) action.targetScore else state.targetScore
-        val target = if (rawTarget > 0) normalizeTargetScore(rawTarget) else 50
+        val target = if (rawTarget > 0) normalizeMatchTargetScore(rawTarget) else 50
 
         val newState = PureGameState(
             roundNumber = action.roundNumber.coerceAtLeast(1),
@@ -863,7 +861,7 @@ object DakPureEngine {
         )
 
         val nextDealerSeat = PureGameState.nextCounterClockwiseSeat(state.dealerSeat)
-        val effectiveTarget = if (state.targetScore > 0) normalizeTargetScore(state.targetScore) else 50
+        val effectiveTarget = if (state.targetScore > 0) normalizeMatchTargetScore(state.targetScore) else 50
         val reachedTarget = (newScore0 >= effectiveTarget || newScore1 >= effectiveTarget) &&
             newScore0 != newScore1
         val matchWinner = if (reachedTarget) (if (newScore0 > newScore1) 0 else 1) else null

@@ -424,14 +424,14 @@ fun LaunchWelcomeScreen(
                                 )
                                 Text(
                                     text = strings.readyForQuickHand,
-                                    color = Color(0xFFE5F2EB),
+                                    color = DakColors.MintCream,
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 if (savedScore != 0) {
                                     Text(
                                         text = "${strings.scorePrefix}: $savedScore pts",
-                                        color = Color(0xFF9ED0B6),
+                                        color = DakColors.MintSoft,
                                         style = DakTabularStyle,
                                         fontSize = 10.5.sp,
                                         fontWeight = FontWeight.Bold,
@@ -479,7 +479,7 @@ fun LaunchWelcomeScreen(
                             interactionSource = ctaInteraction,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = DakColors.GoldBright,
-                                contentColor = Color(0xFF261403),
+                                contentColor = DakColors.OnGoldText,
                             ),
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
@@ -544,12 +544,12 @@ fun LaunchWelcomeScreen(
                                         .size(20.dp)
                                         .clip(CircleShape)
                                         .background(DakColors.GoldBright)
-                                        .border(1.5.dp, Color(0xFF061B12), CircleShape),
+                                        .border(1.5.dp, DakColors.BgPanel, CircleShape),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.PhotoCamera,
                                         contentDescription = strings.uploadPhoto,
-                                        tint = Color(0xFF261403),
+                                        tint = DakColors.OnGoldText,
                                         modifier = Modifier.size(11.dp),
                                     )
                                 }
@@ -594,11 +594,11 @@ fun LaunchWelcomeScreen(
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = DakColors.GoldBright,
                                         unfocusedBorderColor = Color.White.copy(alpha = 0.28f),
-                                        errorBorderColor = Color(0xFFEF4444),
+                                        errorBorderColor = DakColors.TimerRed,
                                         focusedTextColor = Color.White,
                                         unfocusedTextColor = Color.White,
-                                        focusedContainerColor = Color(0xFF051810),
-                                        unfocusedContainerColor = Color(0xFF051810),
+                                        focusedContainerColor = DakColors.BgInk,
+                                        unfocusedContainerColor = DakColors.BgInk,
                                     ),
                                     modifier = Modifier.fillMaxWidth().height(50.dp),
                                 )
@@ -613,14 +613,14 @@ fun LaunchWelcomeScreen(
                                             isProcessingPhoto -> "Preparing photo preview..."
                                             else -> "Tap avatar to add a photo (optional)"
                                         },
-                                        color = if (rejectedInvalidChars) Color(0xFFFCA5A5) else Color(0xFF9ED0B6),
+                                        color = if (rejectedInvalidChars) DakColors.DangerSoft else DakColors.MintSoft,
                                         fontSize = 9.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
                                         text = "${strings.num(nameDraft.length)}/${strings.num(WELCOME_MAX_USERNAME_LENGTH)}",
-                                        color = Color(0xFF9ED0B6),
+                                        color = DakColors.MintSoft,
                                         style = DakTabularStyle,
                                         fontSize = 9.5.sp,
                                         fontWeight = FontWeight.Bold,
@@ -636,7 +636,7 @@ fun LaunchWelcomeScreen(
                         ) {
                             Text(
                                 text = strings.badgeLabel,
-                                color = Color(0xFF9ED0B6),
+                                color = DakColors.MintSoft,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                             )
@@ -674,7 +674,7 @@ fun LaunchWelcomeScreen(
                             interactionSource = ctaInteraction,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = DakColors.GoldBright,
-                                contentColor = Color(0xFF261403),
+                                contentColor = DakColors.OnGoldText,
                                 disabledContainerColor = Color(0xFF1A3A2A),
                                 disabledContentColor = Color(0xFF6B8E7B),
                             ),

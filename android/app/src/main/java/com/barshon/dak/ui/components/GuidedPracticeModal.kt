@@ -102,7 +102,7 @@ fun GuidedPracticeModal(
                 )
                 Text(
                     text = "${step.ordinal + 1} / ${GuidedPractice.steps.size}",
-                    color = Color(0xFFA8CCB9),
+                    color = DakColors.MintMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                 )
@@ -330,7 +330,7 @@ private fun PracticeTitle(text: String) {
 
 @Composable
 private fun PracticeBody(text: String) {
-    Text(text = text, color = Color(0xFFE5F2EB), fontSize = 13.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium)
+    Text(text = text, color = DakColors.MintCream, fontSize = 13.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium)
 }
 
 @Composable
@@ -339,7 +339,7 @@ private fun PracticePrimaryButton(text: String, onClick: () -> Unit) {
         onClick = onClick,
         colors = ButtonDefaults.buttonColors(
             containerColor = DakColors.GoldBright,
-            contentColor = Color(0xFF261403),
+            contentColor = DakColors.OnGoldText,
         ),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth().height(46.dp),
@@ -358,8 +358,8 @@ private fun PracticeChoiceButton(
     Button(
         onClick = onClick,
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (primary) DakColors.GoldBright else Color(0xFF153426),
-            contentColor = if (primary) Color(0xFF261403) else Color.White,
+            containerColor = if (primary) DakColors.GoldBright else DakColors.PanelMid,
+            contentColor = if (primary) DakColors.OnGoldText else Color.White,
         ),
         shape = RoundedCornerShape(12.dp),
         modifier = modifier.height(46.dp),
@@ -421,7 +421,7 @@ private fun PracticeTable(plays: List<Pair<SeatId, Card>>, bn: Boolean) {
                         SeatId.WEST -> if (bn) "পশ্চিম" else "West"
                         SeatId.SOUTH -> if (bn) "আপনি" else "You"
                     },
-                    color = Color(0xFFA8CCB9),
+                    color = DakColors.MintMuted,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                 )

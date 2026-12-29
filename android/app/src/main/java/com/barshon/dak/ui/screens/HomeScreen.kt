@@ -2,14 +2,8 @@ package com.barshon.dak.ui.screens
 
 import android.graphics.Bitmap
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,7 +44,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,7 +74,7 @@ import com.barshon.dak.engine.minutesLeft
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.barshon.dak.network.DakMessagingService
 import com.barshon.dak.network.RemoteAdsManager
-import com.barshon.dak.network.RemoteSponsorAd
+import com.barshon.dak.network.RemoteAdConfig
 import com.barshon.dak.ui.components.DirectBannerBar
 import com.barshon.dak.ui.components.AvatarPortrait
 import com.barshon.dak.ui.components.MiniTableThemeSwatch
@@ -115,7 +108,7 @@ fun HomeScreen(
     activeTableTheme: TableTheme = TableTheme.LIQUID_GLASS,
     unlockedThemeExpiresAtEpochMs: Map<TableTheme, Long> = emptyMap(),
     dailyChallenge: DailyChallengeState = DailyChallengeState(),
-    remoteAd: RemoteSponsorAd = RemoteSponsorAd(),
+    remoteAd: RemoteAdConfig = RemoteAdConfig(),
     remoteAdBitmap: Bitmap? = null,
     // True while any modal overlay covers Home. The Home banner (the only
     // banner placement) is removed from composition then, so its AdView is
@@ -930,7 +923,7 @@ private fun TableThemeQuickCard(
         ) {
             Text(
                 text = badgeLabel,
-                color = if (isVipActive) Color(0xFF86EFAC) else DakColors.GoldBright,
+                color = if (isVipActive) DakColors.SuccessSoft else DakColors.GoldBright,
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.Black,
                 maxLines = 1,
