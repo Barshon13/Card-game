@@ -566,3 +566,4 @@ object DakResumeRepair {
         ) to emptyList()
     }
 }
+ private fun isCanonicalCard(card: Card): Boolean = card.rank in 2..14 && card.id == card.suit.name + "_" + card.rank
