@@ -118,6 +118,7 @@ fun AdminConfig.toRemoteAdsJson(): String {
         appendLine("  \"unityBannerPlacement\": ${q(unityBannerPlacement)},")
         appendLine("  \"unityInterstitialPlacement\": ${q(unityInterstitialPlacement)},")
         appendLine("  \"unityRewardedPlacement\": ${q(unityRewardedPlacement)},")
+        appendLine("  \"fullscreenVungleFirst\": $fullscreenVungleFirst,")
         appendLine("  \"minRequiredVersionCode\": $minRequiredVersionCode,")
         appendLine("  \"latestVersionCode\": $latestVersionCode,")
         appendLine("  \"updateTitle\": ${q(updateTitle.take(80))},")

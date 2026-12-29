@@ -143,6 +143,22 @@ class RemoteAdsManagerTest {
     }
 
     @Test
+    fun `fullscreen vungle first defaults on and remote can flip it`() {
+        // v50: Unity rewarded ran ~180s; missing field keeps Vungle-first.
+        assertEquals(true, RemoteAdConfig().fullscreenVungleFirst)
+        assertEquals(true, RemoteAdsManager.parseJson("{}").fullscreenVungleFirst)
+        assertEquals(
+            false,
+            RemoteAdsManager.parseJson("{\"fullscreenVungleFirst\":false}")
+                .fullscreenVungleFirst,
+        )
+        val restored = RemoteAdsManager.parseJson(
+            RemoteAdConfig(fullscreenVungleFirst = false).toJsonString(),
+        )
+        assertEquals(false, restored.fullscreenVungleFirst)
+    }
+
+    @Test
     fun `sane version codes pass through`() {
         val (min, latest) = RemoteAdConfig.sanitizeVersionCodes(21, 25, 25)
         assertEquals(21, min)
