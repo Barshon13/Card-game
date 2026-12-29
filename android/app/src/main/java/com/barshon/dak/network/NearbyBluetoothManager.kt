@@ -433,7 +433,7 @@ class NearbyBluetoothManager(
                 return@addOnFailureListener
             }
             isAdvertising = false
-            android.util.Log.w("DakNearby", "advertising failed: ${it.message}")
+            android.util.Log.w("DakNearby", "advertising failed: ${err.message}")
             onError("Bluetooth / Nearby advertising failed — check Bluetooth and try again.")
         }
     }
