@@ -269,7 +269,10 @@ class NearbyBluetoothManager(
 
     private fun acceptEndpoint(endpointId: String) {
         clientOrNull?.acceptConnection(endpointId, payloadCallback)
-            ?.addOnFailureListener { onError(it.message ?: "Failed to accept nearby connection") }
+            ?.addOnFailureListener {
+                android.util.Log.w("DakNearby", "accept failed: ${it.message}")
+                onError("Failed to accept the nearby connection — please try again.")
+            }
     }
 
     /** Host decision for a pending guest (see [onConnectionApprovalRequested]). */
@@ -419,7 +422,8 @@ class NearbyBluetoothManager(
             onStarted()
         }.addOnFailureListener {
             isAdvertising = false
-            onError(it.message ?: "Bluetooth / Nearby advertising failed")
+            android.util.Log.w("DakNearby", "advertising failed: ${it.message}")
+            onError("Bluetooth / Nearby advertising failed — check Bluetooth and try again.")
         }
     }
 
@@ -490,7 +494,8 @@ class NearbyBluetoothManager(
             }
             onStarted()
         }.addOnFailureListener {
-            onError(it.message ?: "Bluetooth / Nearby scan failed")
+            android.util.Log.w("DakNearby", "scan failed: ${it.message}")
+            onError("Bluetooth / Nearby scan failed — check Bluetooth and try again.")
         }
     }
 
@@ -507,7 +512,8 @@ class NearbyBluetoothManager(
             connectionLifecycleCallback,
         ).addOnFailureListener {
             if (expectedGuestEndpointId == endpointId) expectedGuestEndpointId = null
-            onError(it.message ?: "Connect request failed")
+            android.util.Log.w("DakNearby", "connect request failed: ${it.message}")
+            onError("Connect request failed — stay close to the host and try again.")
         }
     }
 

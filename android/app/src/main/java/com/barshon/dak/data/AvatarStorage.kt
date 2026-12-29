@@ -163,26 +163,42 @@ object AvatarStorage {
     }
 
     /**
-     * Persists the 256x256 bitmap as `filesDir/custom_avatar.jpg` and returns its `< 8 KB` Base64 thumbnail.
+     * Persists the 256x256 bitmap as `filesDir/custom_avatar.jpg` and
+     * returns its `< 8 KB` Base64 thumbnail, or null when the save
+     * did not actually land on disk. Callers must treat null as
+     * "keep the previous avatar": returning a thumbnail for a failed
+     * write showed the new photo for the session, then silently
+     * reverted to the old/missing file on the next launch.
      */
-    fun saveCustomAvatarBitmap(context: Context, bitmap256: Bitmap): String {
+    fun saveCustomAvatarBitmap(context: Context, bitmap256: Bitmap): String? {
+        if (bitmap256.isRecycled) return null
         val square = if (bitmap256.width == LOCAL_SIZE_PX && bitmap256.height == LOCAL_SIZE_PX) {
             bitmap256
         } else {
             val sq = centerCropSquare(bitmap256)
             Bitmap.createScaledBitmap(sq, LOCAL_SIZE_PX, LOCAL_SIZE_PX, true)
         }
+        // Encode first: a thumbnail that cannot be produced must not
+        // leave a saved file the UI never adopts.
+        val encoded = runCatching { encodeAvatarBase64(square) }.getOrNull()
+        if (encoded.isNullOrBlank()) {
+            Log.w("AvatarStorage", "avatar encode failed; not saving")
+            return null
+        }
         val destFile = customAvatarFile(context)
         val tmpFile = File(context.filesDir, "${CUSTOM_AVATAR_FILE}.tmp")
-        runCatching {
+        val saved = runCatching {
             FileOutputStream(tmpFile).use { out ->
-                square.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                check(square.compress(Bitmap.CompressFormat.JPEG, 90, out)) {
+                    "avatar JPEG compress failed"
+                }
                 out.flush()
             }
+            check(tmpFile.length() > 0L) { "avatar temp file is empty" }
             // Do not delete the old avatar first: if the rename fails the
             // previous photo must survive. renameTo can fail across some
-            // OEM filesystems; fall back to a copy, and log either failure
-            // instead of silently keeping a stale/missing avatar.
+            // OEM filesystems; fall back to a copy, and verify the
+            // destination either way instead of assuming success.
             if (!tmpFile.renameTo(destFile)) {
                 Log.w("AvatarStorage", "avatar rename failed, falling back to copy")
                 tmpFile.inputStream().use { input ->
@@ -190,8 +206,14 @@ object AvatarStorage {
                 }
                 tmpFile.delete()
             }
-        }.onFailure { Log.w("AvatarStorage", "avatar save failed: ${it.message}") }
-        return encodeAvatarBase64(square)
+            check(destFile.exists() && destFile.length() > 0L) {
+                "avatar destination missing/empty after save"
+            }
+        }.onFailure {
+            Log.w("AvatarStorage", "avatar save failed: ${it.message}")
+            runCatching { tmpFile.delete() }
+        }.isSuccess
+        return if (saved) encoded else null
     }
 
     fun deleteCustomAvatar(context: Context) {

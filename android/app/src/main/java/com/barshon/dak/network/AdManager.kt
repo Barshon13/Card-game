@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import com.unity3d.ads.IUnityAdsInitializationListener
 import com.unity3d.ads.IUnityAdsLoadListener
 import com.unity3d.ads.IUnityAdsShowListener
@@ -25,11 +26,16 @@ import com.vungle.ads.VungleError
 import com.vungle.ads.InterstitialAd as VungleInterstitialAd
 import com.vungle.ads.RewardedAd as VungleRewardedAd
 
-/** Why a rewarded ad cannot be shown right now (honest UI, no eternal "loading"). */
+/**
+ * Why a rewarded ad cannot be shown right now (honest UI, no eternal
+ * "loading"). There is no consent-denied case: since v48 there is no
+ * UMP/CMP/ConsentManager in the app and no consent status is forwarded
+ * to Unity/Vungle (see docs/DIRECT_ADS_V48.md), so nothing here may
+ * claim consent was asked or denied.
+ */
 enum class RewardedUnavailableReason {
     ADS_DISABLED,
     BLANK_UNIT_ID,
-    CONSENT_DENIED,
     NOT_LOADED_YET,
     LOAD_FAILED,
     SHOW_FAILED,
@@ -46,7 +52,6 @@ fun RewardedUnavailableReason.userMessage(
     RewardedUnavailableReason.BLANK_UNIT_ID,
     RewardedUnavailableReason.NO_ACTIVITY,
     -> strings.adUnavailable
-    RewardedUnavailableReason.CONSENT_DENIED -> strings.adConsentToast
     RewardedUnavailableReason.NOT_LOADED_YET -> strings.adNotReadyToast
     RewardedUnavailableReason.LOAD_FAILED,
     RewardedUnavailableReason.SHOW_FAILED,
@@ -252,6 +257,42 @@ object AdManager {
     @Volatile private var unityInitializing = false
     @Volatile private var vungleInitializing = false
 
+    // Init/load timeouts: an SDK that never calls back must not wedge
+    // its initializing/isLoading flag (and with it every future init or
+    // preload) for the whole process. Attempt counters stop a stale
+    // attempt's timeout/callback resetting a newer attempt.
+    private const val INIT_TIMEOUT_MS = 30_000L
+    private const val LOAD_TIMEOUT_MS = 30_000L
+    private val unityInitAttempt = AtomicInteger(0)
+    private val vungleInitAttempt = AtomicInteger(0)
+
+    /**
+     * Exactly-once settle guard for one fullscreen load. The timeout
+     * settles as a failure (waterfall/retry proceeds); a late SDK
+     * callback after that is ignored instead of marking a second
+     * network ready behind the waterfall's back.
+     */
+    private class LoadGuard(
+        private val handler: Handler,
+        timeoutMs: Long,
+        onTimeout: () -> Unit,
+    ) {
+        private val settled = AtomicBoolean(false)
+        private val timeout = Runnable {
+            if (settled.compareAndSet(false, true)) onTimeout()
+        }
+
+        init {
+            handler.postDelayed(timeout, timeoutMs)
+        }
+
+        fun settle(): Boolean {
+            val won = settled.compareAndSet(false, true)
+            if (won) handler.removeCallbacks(timeout)
+            return won
+        }
+    }
+
     private val _isInitializedState = MutableStateFlow(false)
 
     /** True once at least one network initialized. Banner loads gate on this. */
@@ -285,12 +326,47 @@ object AdManager {
     @Volatile private var appContextRef: Context? = null
 
     // Loaded fullscreen ads: at most one network holds each placement.
+    // The placement ID each ready ad was loaded under is kept beside
+    // it: a remote placement rename must invalidate the stale ready
+    // ad instead of showing it under (or as) the new placement.
     @Volatile private var unityInterstitialReady = false
+    @Volatile private var unityInterstitialPlacementId: String? = null
     @Volatile private var vungleInterstitial: VungleInterstitialAd? = null
+    @Volatile private var vungleInterstitialPlacementId: String? = null
     @Volatile private var isLoadingInterstitial = false
     @Volatile private var unityRewardedReady = false
+    @Volatile private var unityRewardedPlacementId: String? = null
     @Volatile private var vungleRewarded: VungleRewardedAd? = null
+    @Volatile private var vungleRewardedPlacementId: String? = null
     @Volatile private var isLoadingRewarded = false
+
+    /** Drops ready ads loaded under a placement ID that is no longer current. */
+    private fun invalidateStaleReadyAds() {
+        if (unityInterstitialReady &&
+            unityInterstitialPlacementId != unityInterstitialPlacement()
+        ) {
+            unityInterstitialReady = false
+            unityInterstitialPlacementId = null
+        }
+        if (vungleInterstitial != null &&
+            vungleInterstitialPlacementId != vungleInterstitialPlacement()
+        ) {
+            vungleInterstitial = null
+            vungleInterstitialPlacementId = null
+        }
+        if (unityRewardedReady &&
+            unityRewardedPlacementId != unityRewardedPlacement()
+        ) {
+            unityRewardedReady = false
+            unityRewardedPlacementId = null
+        }
+        if (vungleRewarded != null &&
+            vungleRewardedPlacementId != vungleRewardedPlacement()
+        ) {
+            vungleRewarded = null
+            vungleRewardedPlacementId = null
+        }
+    }
 
     @Volatile private var lastInterstitialShownElapsedMs: Long = 0L
     @Volatile private var lastInterstitialShownWallMs: Long = 0L
@@ -365,12 +441,34 @@ object AdManager {
         }
         if (!unityInitialized && !unityInitializing) {
             unityInitializing = true
+            val attempt = unityInitAttempt.incrementAndGet()
+            // No callback within the window: reset the flag so a later
+            // initializeIfAllowed can retry, and release preloads to
+            // the other network instead of waiting forever.
+            val initTimeout = Runnable {
+                if (attempt == unityInitAttempt.get() &&
+                    !unityInitialized && unityInitializing
+                ) {
+                    unityInitializing = false
+                    Log.w(TAG, "Unity init timed out; reset for retry")
+                    recordAdLoadError(
+                        AdPlacement.INTERSTITIAL, -3,
+                        "Unity init timed out with no SDK callback; reset",
+                    )
+                    preloadInterstitial(appContext)
+                    preloadRewardedAd(appContext)
+                }
+            }
+            mainHandler.postDelayed(initTimeout, INIT_TIMEOUT_MS)
             runCatching {
                 UnityAds.initialize(
                     appContext, UNITY_GAME_ID, false,
                     object : IUnityAdsInitializationListener {
                         override fun onInitializationComplete() {
-                            unityInitializing = false
+                            mainHandler.removeCallbacks(initTimeout)
+                            if (attempt == unityInitAttempt.get()) {
+                                unityInitializing = false
+                            }
                             unityInitialized = true
                             _isInitializedState.value = true
                             Log.d(TAG, "Unity Ads initialized (direct, real ads)")
@@ -382,6 +480,10 @@ object AdManager {
                             error: UnityAds.UnityAdsInitializationError,
                             message: String,
                         ) {
+                            mainHandler.removeCallbacks(initTimeout)
+                            // A stale attempt's failure must not clear
+                            // a newer attempt's in-flight flag.
+                            if (attempt != unityInitAttempt.get() || unityInitialized) return
                             unityInitializing = false
                             Log.w(TAG, "Unity init failed: $error $message")
                             recordAdLoadError(
@@ -395,16 +497,38 @@ object AdManager {
                     },
                 )
             }.onFailure {
-                unityInitializing = false
+                mainHandler.removeCallbacks(initTimeout)
+                if (attempt == unityInitAttempt.get()) unityInitializing = false
                 Log.w(TAG, "Unity init exception: ${it.message}")
             }
         }
         if (!vungleInitialized && !vungleInitializing) {
             vungleInitializing = true
+            val attempt = vungleInitAttempt.incrementAndGet()
+            val initTimeout = Runnable {
+                if (attempt == vungleInitAttempt.get() &&
+                    !vungleInitialized && vungleInitializing
+                ) {
+                    vungleInitializing = false
+                    Log.w(TAG, "Vungle init timed out; reset for retry")
+                    recordAdLoadError(
+                        AdPlacement.INTERSTITIAL, -3,
+                        "Vungle init timed out with no SDK callback; reset",
+                    )
+                    // Release preloads waiting for Vungle-first:
+                    // they now fall through to Unity.
+                    preloadInterstitial(appContext, forceUnityFirst = true)
+                    preloadRewardedAd(appContext, forceUnityFirst = true)
+                }
+            }
+            mainHandler.postDelayed(initTimeout, INIT_TIMEOUT_MS)
             runCatching {
                 VungleAds.init(appContext, VUNGLE_APP_ID, object : InitializationListener {
                     override fun onSuccess() {
-                        vungleInitializing = false
+                        mainHandler.removeCallbacks(initTimeout)
+                        if (attempt == vungleInitAttempt.get()) {
+                            vungleInitializing = false
+                        }
                         vungleInitialized = true
                         _isInitializedState.value = true
                         Log.d(TAG, "Vungle initialized (direct, real ads)")
@@ -413,6 +537,8 @@ object AdManager {
                     }
 
                     override fun onError(vungleError: VungleError) {
+                        mainHandler.removeCallbacks(initTimeout)
+                        if (attempt != vungleInitAttempt.get() || vungleInitialized) return
                         vungleInitializing = false
                         Log.w(TAG, "Vungle init failed: ${vungleError.localizedMessage}")
                         recordAdLoadError(
@@ -426,7 +552,8 @@ object AdManager {
                     }
                 })
             }.onFailure {
-                vungleInitializing = false
+                mainHandler.removeCallbacks(initTimeout)
+                if (attempt == vungleInitAttempt.get()) vungleInitializing = false
                 Log.w(TAG, "Vungle init exception: ${it.message}")
             }
         }
@@ -535,11 +662,15 @@ object AdManager {
         }.getOrNull()
     }
 
-    private fun interstitialReady(): Boolean =
-        unityInterstitialReady || (vungleInterstitial?.canPlayAd() == true)
+    private fun interstitialReady(): Boolean {
+        invalidateStaleReadyAds()
+        return unityInterstitialReady || (vungleInterstitial?.canPlayAd() == true)
+    }
 
-    private fun rewardedReady(): Boolean =
-        unityRewardedReady || (vungleRewarded?.canPlayAd() == true)
+    private fun rewardedReady(): Boolean {
+        invalidateStaleReadyAds()
+        return unityRewardedReady || (vungleRewarded?.canPlayAd() == true)
+    }
 
     /**
      * Waterfall preload. Order (v50): Vungle first for fullscreen
@@ -612,23 +743,39 @@ object AdManager {
             onFail(-1, "Unity not initialized")
             return
         }
+        val placementId = unityInterstitialPlacement()
+        val guard = LoadGuard(mainHandler, LOAD_TIMEOUT_MS) {
+            onFail(-3, "Unity interstitial load timed out; reset")
+        }
         runCatching {
-            UnityAds.load(unityInterstitialPlacement(), object : IUnityAdsLoadListener {
+            UnityAds.load(placementId, object : IUnityAdsLoadListener {
                 override fun onUnityAdsAdLoaded(placementId: String) {
+                    if (!guard.settle()) return
                     unityInterstitialReady = true
+                    unityInterstitialPlacementId = placementId
                     isLoadingInterstitial = false
                     interstitialRetryAttempt = 0
                     recordAdLoadSuccess(AdPlacement.INTERSTITIAL)
                     Log.d(TAG, "Unity interstitial loaded")
+                    // Placement renamed mid-load: drop the stale ad
+                    // and load under the current placement instead.
+                    if (placementId != unityInterstitialPlacement()) {
+                        invalidateStaleReadyAds()
+                        preloadInterstitial(context)
+                    }
                 }
 
                 override fun onUnityAdsFailedToLoad(
                     placementId: String,
                     error: UnityAds.UnityAdsLoadError,
                     message: String,
-                ) = onFail(error.ordinal, "Unity $error: $message")
+                ) {
+                    if (guard.settle()) onFail(error.ordinal, "Unity $error: $message")
+                }
             })
-        }.onFailure { onFail(-1, "Unity exception: ${it.message}") }
+        }.onFailure {
+            if (guard.settle()) onFail(-1, "Unity exception: ${it.message}")
+        }
     }
 
     private fun loadVungleInterstitial(
@@ -639,19 +786,33 @@ object AdManager {
             onFail(-1, "Vungle not initialized")
             return
         }
+        val placementId = vungleInterstitialPlacement()
+        val guard = LoadGuard(mainHandler, LOAD_TIMEOUT_MS) {
+            onFail(-3, "Vungle interstitial load timed out; reset")
+        }
         runCatching {
-            val ad = VungleInterstitialAd(context, vungleInterstitialPlacement(), AdConfig())
+            val ad = VungleInterstitialAd(context, placementId, AdConfig())
             ad.adListener = object : InterstitialAdListener {
                 override fun onAdLoaded(baseAd: BaseAd) {
+                    if (!guard.settle()) return
                     vungleInterstitial = ad
+                    vungleInterstitialPlacementId = placementId
                     isLoadingInterstitial = false
                     interstitialRetryAttempt = 0
                     recordAdLoadSuccess(AdPlacement.INTERSTITIAL)
                     Log.d(TAG, "Vungle interstitial loaded")
+                    if (placementId != vungleInterstitialPlacement()) {
+                        invalidateStaleReadyAds()
+                        preloadInterstitial(context)
+                    }
                 }
 
                 override fun onAdFailedToLoad(baseAd: BaseAd, adError: VungleError) {
-                    vungleInterstitial = null
+                    if (!guard.settle()) return
+                    if (vungleInterstitial === ad) {
+                        vungleInterstitial = null
+                        vungleInterstitialPlacementId = null
+                    }
                     Log.w(TAG, "Vungle interstitial failed: ${adError.code} ${adError.localizedMessage}")
                     onFail(adError.code, "Vungle: ${adError.localizedMessage}")
                 }
@@ -664,7 +825,9 @@ object AdManager {
                 override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) {}
             }
             ad.load()
-        }.onFailure { onFail(-1, "Vungle exception: ${it.message}") }
+        }.onFailure {
+            if (guard.settle()) onFail(-1, "Vungle exception: ${it.message}")
+        }
     }
 
     private fun scheduleInterstitialRetry() {
@@ -756,9 +919,14 @@ object AdManager {
         }
         if (unityInterstitialReady) {
             unityInterstitialReady = false
+            // Show under the ID the ad was loaded with, even if the
+            // remote placement flipped after the ready check.
+            val loadedPlacementId = unityInterstitialPlacementId
+                ?: unityInterstitialPlacement()
+            unityInterstitialPlacementId = null
             runCatching {
                 UnityAds.show(
-                    activity, unityInterstitialPlacement(), UnityAdsShowOptions(),
+                    activity, loadedPlacementId, UnityAdsShowOptions(),
                     object : IUnityAdsShowListener {
                         override fun onUnityAdsShowStart(placementId: String) =
                             onInterstitialShown()
@@ -790,6 +958,7 @@ object AdManager {
         } else {
             val ad = vungleInterstitial
             vungleInterstitial = null
+            vungleInterstitialPlacementId = null
             if (ad == null) {
                 finishOnce()
                 return
@@ -898,24 +1067,38 @@ object AdManager {
             onFail(-1, "Unity not initialized")
             return
         }
+        val placementId = unityRewardedPlacement()
+        val guard = LoadGuard(mainHandler, LOAD_TIMEOUT_MS) {
+            onFail(-3, "Unity rewarded load timed out; reset")
+        }
         runCatching {
-            UnityAds.load(unityRewardedPlacement(), object : IUnityAdsLoadListener {
+            UnityAds.load(placementId, object : IUnityAdsLoadListener {
                 override fun onUnityAdsAdLoaded(placementId: String) {
+                    if (!guard.settle()) return
                     unityRewardedReady = true
+                    unityRewardedPlacementId = placementId
                     isLoadingRewarded = false
                     rewardedLoadFailed = false
                     rewardedRetryAttempt = 0
                     recordAdLoadSuccess(AdPlacement.REWARDED)
                     Log.d(TAG, "Unity rewarded loaded")
+                    if (placementId != unityRewardedPlacement()) {
+                        invalidateStaleReadyAds()
+                        preloadRewardedAd(context)
+                    }
                 }
 
                 override fun onUnityAdsFailedToLoad(
                     placementId: String,
                     error: UnityAds.UnityAdsLoadError,
                     message: String,
-                ) = onFail(error.ordinal, "Unity $error: $message")
+                ) {
+                    if (guard.settle()) onFail(error.ordinal, "Unity $error: $message")
+                }
             })
-        }.onFailure { onFail(-1, "Unity exception: ${it.message}") }
+        }.onFailure {
+            if (guard.settle()) onFail(-1, "Unity exception: ${it.message}")
+        }
     }
 
     private fun loadVungleRewarded(
@@ -926,20 +1109,34 @@ object AdManager {
             onFail(-1, "Vungle not initialized")
             return
         }
+        val placementId = vungleRewardedPlacement()
+        val guard = LoadGuard(mainHandler, LOAD_TIMEOUT_MS) {
+            onFail(-3, "Vungle rewarded load timed out; reset")
+        }
         runCatching {
-            val ad = VungleRewardedAd(context, vungleRewardedPlacement(), AdConfig())
+            val ad = VungleRewardedAd(context, placementId, AdConfig())
             ad.adListener = object : RewardedAdListener {
                 override fun onAdLoaded(baseAd: BaseAd) {
+                    if (!guard.settle()) return
                     vungleRewarded = ad
+                    vungleRewardedPlacementId = placementId
                     isLoadingRewarded = false
                     rewardedLoadFailed = false
                     rewardedRetryAttempt = 0
                     recordAdLoadSuccess(AdPlacement.REWARDED)
                     Log.d(TAG, "Vungle rewarded loaded")
+                    if (placementId != vungleRewardedPlacement()) {
+                        invalidateStaleReadyAds()
+                        preloadRewardedAd(context)
+                    }
                 }
 
                 override fun onAdFailedToLoad(baseAd: BaseAd, adError: VungleError) {
-                    vungleRewarded = null
+                    if (!guard.settle()) return
+                    if (vungleRewarded === ad) {
+                        vungleRewarded = null
+                        vungleRewardedPlacementId = null
+                    }
                     Log.w(TAG, "Vungle rewarded failed: ${adError.code} ${adError.localizedMessage}")
                     onFail(adError.code, "Vungle: ${adError.localizedMessage}")
                 }
@@ -953,7 +1150,9 @@ object AdManager {
                 override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) {}
             }
             ad.load()
-        }.onFailure { onFail(-1, "Vungle exception: ${it.message}") }
+        }.onFailure {
+            if (guard.settle()) onFail(-1, "Vungle exception: ${it.message}")
+        }
     }
 
     private fun scheduleRewardedRetry() {
@@ -1091,9 +1290,12 @@ object AdManager {
 
         if (unityRewardedReady) {
             unityRewardedReady = false
+            val loadedPlacementId = unityRewardedPlacementId
+                ?: unityRewardedPlacement()
+            unityRewardedPlacementId = null
             runCatching {
                 UnityAds.show(
-                    activity, unityRewardedPlacement(), UnityAdsShowOptions(),
+                    activity, loadedPlacementId, UnityAdsShowOptions(),
                     object : IUnityAdsShowListener {
                         override fun onUnityAdsShowStart(placementId: String) = onShown()
                         override fun onUnityAdsShowClick(placementId: String) {}
@@ -1118,6 +1320,7 @@ object AdManager {
         } else {
             val ad = vungleRewarded
             vungleRewarded = null
+            vungleRewardedPlacementId = null
             if (ad == null) {
                 if (settleOnce()) {
                     onUnavailable(RewardedUnavailableReason.NOT_LOADED_YET)

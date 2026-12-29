@@ -26,9 +26,9 @@ To provide offline gameplay, online 2v2 multiplayer rooms, and local Bluetooth p
 
 - **Anonymous Usage Counts, Crash Reports & Feedback:** The App keeps anonymous daily counters (first opens, daily opens, completed matches) and anonymous completed-match events (mode, start/end time, duration, target score, rounds, team scores and winning team) with no name, user or device identifier, or room code attached. If the App crashes, a report containing the time, app version, device model, Android version and the technical error details is sent to the developer to fix the bug. If you send feedback from Settings, only the category, your message, and the optional contact you choose to include are sent.
 
-- **App Verification Data:** We use **Firebase App Check** with the **Google Play Integrity API** to verify that requests to our online services come from the genuine DAK app installed from Google Play. This processes app and device integrity signals only to prevent abuse, bots, and unauthorized access to online rooms.
+- **App Verification Data:** We use **Firebase App Check** with the **Google Play Integrity API**, which processes app and device integrity signals to help detect abuse, bots, and unauthorized access to online rooms.
 
-- **Advertising Data:** We use **Unity Ads** and **Liftoff Monetize (Vungle)** to display non-intrusive ads on the Home Screen, after matches, and optional rewarded ads you choose to watch. These ad networks may collect and share your device's Advertising ID and IP address to serve relevant or non-personalized ads and to measure ad performance. Where required, consent is asked before personalized advertising. You can reset or delete your Advertising ID anytime in your device settings.
+- **Advertising Data:** We use **Unity Ads** and **Liftoff Monetize (Vungle)** to display non-intrusive ads on the Home Screen, after matches, and optional rewarded ads you choose to watch. These ad networks may collect and share your device's Advertising ID and IP address to serve relevant or non-personalized ads and to measure ad performance, subject to each network's own regional settings and policies. You can reset or delete your Advertising ID anytime in your device settings.
 
 - **Notifications:** If you allow notifications, the App uses **Firebase Cloud Messaging** to send game-related notifications (such as update or match alerts). A notification token is generated for your device; you can turn notifications off anytime in your device settings.
 
@@ -39,7 +39,7 @@ To provide offline gameplay, online 2v2 multiplayer rooms, and local Bluetooth p
 We use the collected information solely to:
 
 - Operate and synchronize real-time 2v2 Online and Bluetooth matches.
-- Secure online rooms using anonymous guest IDs and app verification, so only genuine players can join matches.
+- Secure online rooms using anonymous guest IDs and app-integrity signals that help detect abuse.
 - Save your local game progress, settings, and match statistics on your device.
 - Enforce fair-play and anti-cheat protections (such as screen-capture prevention during online matches).
 - Monitor app performance, fix bugs, understand how the game is played, and display ads to keep the game free.

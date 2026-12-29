@@ -497,10 +497,44 @@ class RemoteAdsManagerTest {
     @Test
     fun `sponsor urls are https only`() {
         assertTrue(RemoteAdConfig.isSafeHttpsUrl("https://example.com/ad.png"))
+        assertTrue(RemoteAdConfig.isSafeHttpsUrl("https://cdn.example.co.uk:443/ad.png"))
+        assertTrue(RemoteAdConfig.isSafeHttpsUrl("https://8.8.8.8/ad.png"))
+        assertTrue(RemoteAdConfig.isSafeHttpsUrl("https://[2606:4700:4700::1111]/ad.png"))
         assertFalse(RemoteAdConfig.isSafeHttpsUrl("http://example.com/ad.png"))
         assertFalse(RemoteAdConfig.isSafeHttpsUrl("javascript:alert(1)"))
         assertFalse(RemoteAdConfig.isSafeHttpsUrl(""))
         assertFalse(RemoteAdConfig.isSafeHttpsUrl(null))
+        // Userinfo lookalikes and non-443 ports.
+        assertFalse(RemoteAdConfig.isSafeHttpsUrl("https://example.com@evil.example/"))
+        assertFalse(RemoteAdConfig.isSafeHttpsUrl("https://user:pass@example.com/"))
+        assertFalse(RemoteAdConfig.isSafeHttpsUrl("https://example.com:8443/ad.png"))
+        assertFalse(RemoteAdConfig.isSafeHttpsUrl("https://example.com:80/ad.png"))
+        // Loopback / private / link-local / CGNAT / reserved IPv4,
+        // including inet_aton spellings resolvers still honour.
+        for (host in listOf(
+            "127.0.0.1", "127.1", "2130706433", "0177.0.0.1", "0x7f000001",
+            "10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+            "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+            "255.255.255.255", "192.0.2.1", "198.51.100.1", "203.0.113.1",
+        )) {
+            assertFalse(host, RemoteAdConfig.isSafeHttpsUrl("https://$host/ad.png"))
+        }
+        // Single-label and internal-suffix hostnames.
+        for (host in listOf(
+            "localhost", "router", "printer.local", "nas.home",
+            "db.internal", "host.lan", "metadata.google.internal",
+        )) {
+            assertFalse(host, RemoteAdConfig.isSafeHttpsUrl("https://$host/ad.png"))
+        }
+        // Non-global IPv6: loopback, ULA, link-local, multicast,
+        // IPv4-mapped, documentation, Teredo/6to4 tunnelling.
+        for (host in listOf(
+            "[::1]", "[::]", "[fd00::1]", "[fe80::1]", "[ff02::1]",
+            "[::ffff:127.0.0.1]", "[::ffff:8.8.8.8]", "[2001:db8::1]",
+            "[2001::1]", "[2002:7f00:1::1]",
+        )) {
+            assertFalse(host, RemoteAdConfig.isSafeHttpsUrl("https://$host/ad.png"))
+        }
         val cfg = RemoteAdsManager.parseJson(
             """{"imageUrl":"http://example.com/a.png","clickUrl":"https://example.com"}""",
         )

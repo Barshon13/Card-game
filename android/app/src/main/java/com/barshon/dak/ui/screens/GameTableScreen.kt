@@ -492,7 +492,7 @@ fun GameTableScreen(
             )
 
             // 5b. 1-Time Offline Single-Player Undo (Rewarded Video Ad).
-            // While ads are off / consent denied / no unit ID, the chip
+            // While ads are off / not loaded, the chip
             // still shows — honestly locked — instead of vanishing or
             // promising an ad that can never load.
             if (
@@ -598,7 +598,7 @@ fun GameTableScreen(
             }
 
             // 5c. Hint (Rewarded Video Ad), offline human trick turn
-            // only. Locked chip when ads are off/consent denied (honest,
+            // only. Locked chip when ads are off/not loaded (honest,
             // like undo); hidden once this turn's hint is granted so a
             // second ad cannot be spent on the same turn. Cooldown
             // (900s) + daily cap (8) are enforced inside AdManager; an

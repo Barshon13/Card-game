@@ -1,38 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Backup decision (audit platform P1-27): allowBackup stays TRUE so
-  non-sensitive state may restore, but identity/session/avatar material
-  NEVER leaves the device via cloud backup or device transfer:
-  - DataStore (dak_prefs) holds player_id + active online session keys in
-    one file, so the whole file is excluded (stats/profile in the same
-    file therefore do not restore either — accepted tradeoff; a restored
-    player_id/session would weaken seat reclaim on another device).
-  - dak_online_session_prefs holds the online session + Bluetooth
+  Backup decision (audit platform P1-27, hardened Phase 3): allowBackup
+  stays TRUE so non-sensitive state may restore, but this is now
+  INCLUDE-ONLY for both cloud backup and device transfer: listing any
+  <include> means ONLY the listed files leave the device. The three
+  listed prefs hold no identity/session material (guided-practice
+  prompted flag, anonymous stats counters/days, soft-update snooze).
+
+  Everything else therefore never leaves the device, in particular:
+  - DataStore (dak_prefs) holds player_id + active online session keys;
+    dak_online_session_prefs holds the online session + Bluetooth
     reclaim token; dak_prefs_backup mirrors player_id.
   - dak_ad_state / dak_remote_ads hold ad counters and the cached remote
-    ads config; restoring them on another device could resurrect stale
-    ads-on / force-update state, so they never leave the device either.
+    ads config (stale ads-on / force-update resurrection).
   - custom_avatar.jpg is the player's photo.
+  - crash_queue/ holds queued crash reports (StatsReporter).
+  - SDK-owned prefs/files/databases (Firebase Auth session store,
+    App Check, Analytics, FCM, Remote Config, Unity Ads, Liftoff/
+    Vungle): several file names embed per-install keys (e.g. the
+    Firebase Auth store) and backup rules support no wildcards, so an
+    exclude list cannot reliably name them — include-only can.
+  Adding a new storage file later means it is NOT backed up until it is
+  explicitly included here and in backup_rules.xml.
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="file" path="datastore/dak_prefs.preferences_pb" />
-        <exclude domain="file" path="custom_avatar.jpg" />
-        <exclude domain="file" path="custom_avatar.jpg.tmp" />
-        <exclude domain="file" path="dak_crash_report.txt" />
-        <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
-        <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
-        <exclude domain="sharedpref" path="dak_ad_state.xml" />
-        <exclude domain="sharedpref" path="dak_remote_ads.xml" />
+        <include domain="sharedpref" path="dak_guided_practice.xml" />
+        <include domain="sharedpref" path="dak_stats.xml" />
+        <include domain="sharedpref" path="dak_update_state.xml" />
     </cloud-backup>
     <device-transfer>
-        <exclude domain="file" path="datastore/dak_prefs.preferences_pb" />
-        <exclude domain="file" path="custom_avatar.jpg" />
-        <exclude domain="file" path="custom_avatar.jpg.tmp" />
-        <exclude domain="file" path="dak_crash_report.txt" />
-        <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
-        <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
-        <exclude domain="sharedpref" path="dak_ad_state.xml" />
-        <exclude domain="sharedpref" path="dak_remote_ads.xml" />
+        <include domain="sharedpref" path="dak_guided_practice.xml" />
+        <include domain="sharedpref" path="dak_stats.xml" />
+        <include domain="sharedpref" path="dak_update_state.xml" />
     </device-transfer>
 </data-extraction-rules>

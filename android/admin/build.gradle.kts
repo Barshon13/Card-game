@@ -22,8 +22,8 @@ android {
         applicationId = "com.barshon.dak.admin"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
     }
 
     // Reuse the Dak release keystore when CI provides it (decoded to
@@ -58,8 +58,17 @@ android {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // Admin holds the GitHub token flow and Firebase admin
+            // access; ship it minified/shrunk like :app instead of
+            // plain bytecode. Broad keeps in proguard-rules.pro mirror
+            // :app (Firebase reflection), so this is size/obfuscation
+            // hardening, not a behaviour change.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
         debug {
             isMinifyEnabled = false

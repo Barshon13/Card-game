@@ -172,11 +172,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // UMP consent is gathered from DakGameRoot only once a loaded
-        // remote config actually enables an AdMob placement — no consent
-        // form for ads that are disabled. That also keeps the form after
-        // setContent/resume (starting UMP earlier can crash on some OEM
-        // ROMs when the SDK touches the activity decor view).
+        // Ads init is gated in DakGameRoot on a loaded remote config
+        // that explicitly enables a placement (fail-closed, P0-5).
+        // Since v48 there is no UMP/CMP consent step in the app:
+        // Unity/Vungle run direct and no consent status is forwarded
+        // (docs/DIRECT_ADS_V48.md) — do not re-add consent claims here
+        // without wiring a real CMP.
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
@@ -231,8 +232,9 @@ class MainActivity : ComponentActivity() {
             "room" -> uri.pathSegments.firstOrNull()
                 ?: uri.getQueryParameter("room")
                 ?: uri.getQueryParameter("code")
-            else -> uri.getQueryParameter("room")
-                ?: uri.pathSegments.firstOrNull()
+            // Only the manifest-declared hosts; an explicit-component
+            // intent from another app gets no extra dak:// shapes.
+            else -> null
         } ?: return null
         val code = OnlineProtocol.normalizeRoomCode(rawCode)
         return code.takeIf { OnlineProtocol.isValidRoomCode(it) }
@@ -248,11 +250,18 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         // Refetch remote config on foreground (process start fetches via
-        // DakGameRoot); fetchConfig's reuse window keeps this cheap, and a
-        // long-lived process can no longer sit on a stale ads/force-update
-        // config forever.
+        // DakGameRoot). Once the last successful fetch is over a minute
+        // old, bypass fetchConfig's 5-minute reuse window: returning
+        // from the background is exactly when a kill-switch/force-update
+        // change must land, not up to 5 minutes later. Fresher than
+        // that (dialog/rotation resume cycles) stays on the reuse path;
+        // never-fetched (age null) already fetches without a bypass.
+        val configAgeMs = RemoteAdsManager.configAgeMs()
+        val bypassReuseWindow = configAgeMs != null && configAgeMs > 60_000L
         lifecycleScope.launch {
-            runCatching { UpdateManager.fetchUpdateConfig(this@MainActivity) }
+            runCatching {
+                UpdateManager.fetchUpdateConfig(this@MainActivity, bypassReuseWindow)
+            }
                 .onFailure { Log.w("DakMain", "foreground config refetch failed: ${it.message}") }
         }
         runCatching { UpdateManager.onActivityResumed(this) }
@@ -354,14 +363,13 @@ fun DakGameRoot(
     val remoteConfigLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
     val fullscreenAdShowing by AdManager.isFullscreenAdShowing.collectAsStateWithLifecycle()
     // Rewarded unlocks are only offered when a loaded config explicitly
-    // enables AdMob + rewarded; otherwise the UI shows them as unavailable
-    // instead of promising a "Watch Ad" that can never load (P0-5).
-    // Includes the master `enabled` switch, a non-blank unit ID, and UMP
-    // consent: blank ID / consent denied / ads off all read as honestly
-    // locked/unavailable in the unlock UI, never as a loadable "Watch Ad".
+    // enables direct ads + rewarded; otherwise the UI shows them as
+    // unavailable instead of promising a "Watch Ad" that can never load
+    // (P0-5). No consent gate exists (no UMP/CMP since v48); ads-off
+    // reads as honestly locked/unavailable, never a loadable "Watch Ad".
     val rewardedAdsEnabled = remoteConfigLoaded &&
         remoteAd.isRewardedEnabled
-    val adConsentEnabled = remoteConfigLoaded && remoteAd.anyPlacementEnabled
+    val adsInitEnabled = remoteConfigLoaded && remoteAd.anyPlacementEnabled
 
     // Items 7/9 settings (bot difficulty + card animations) live in
     // DakPreferences; read them here so UI wiring does not depend on
@@ -408,17 +416,13 @@ fun DakGameRoot(
             state.phase != GamePhase.TITLE && state.phase != GamePhase.MATCH_OVER
     }
 
-    // Consent form only when ads are actually enabled; gatherConsent
-    // itself re-checks and latches after one real gather. Deferred
-    // until after setContent (never before — v21 Helio crash) and
-    // gated to Home (TITLE) so a slow remote config can never pop the
-    // UMP form over a live match/lobby; returning Home re-triggers it,
-    // which also covers a gather that failed on a finishing activity.
-    // Ads initialize only after consent (canRequestAds); if consent is
-    // denied/unavailable, no ads load at all (no non-personalized
-    // request while canRequestAds() is false).
-    LaunchedEffect(adConsentEnabled, state.phase) {
-        if (adConsentEnabled && state.phase == GamePhase.TITLE) {
+    // Direct-network ads initialize only when a loaded config enables
+    // a placement, gated to Home (TITLE) so a slow remote config can
+    // never start SDK init over a live match/lobby; returning Home
+    // re-triggers it. There is no consent step before this (no
+    // UMP/CMP since v48 — see docs/DIRECT_ADS_V48.md).
+    LaunchedEffect(adsInitEnabled, state.phase) {
+        if (adsInitEnabled && state.phase == GamePhase.TITLE) {
             val hostActivity = context as? Activity
             if (hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
                 runCatching { AdManager.initializeIfAllowed(hostActivity.applicationContext) }
@@ -824,7 +828,6 @@ fun DakGameRoot(
                     timedSongUnlocks = state.timedSongUnlocks,
                     songAdViews = state.songAdViews,
                     rewardedThemeEnabled = rewardedAdsEnabled,
-                    adConsentEnabled = adConsentEnabled,
                     animationsEnabled = animationsEnabled,
                     playerUid = userPrefs.playerId,
                     botDifficulty = botDifficulty,

@@ -60,11 +60,17 @@ and init failures.
 ## Privacy / Play Data safety notes
 
 - Removed: Google Mobile Ads + UMP. The UMP consent form and the
-  Settings privacy-options row are gone. Unity Ads presents its own
-  privacy consent flow where required (EEA); Liftoff/Vungle serves
-  limited/non-personalized ads until a consent status is provided.
-  Adding a CMP later = wire consent into `ConsentManager` and forward
-  to Unity (`gdpr.consent` MetaData) / Vungle (`setConsentStatus`).
+  Settings privacy-options row are gone, and there is **no
+  ConsentManager / CMP in the app** (verified in code Phase 3: no
+  `gdpr.consent` MetaData is set for Unity and no `setConsentStatus`
+  is called for Vungle, so no consent status is forwarded to either
+  network). Whether either SDK shows its own consent flow or limits
+  serving by region is SDK/dashboard behaviour, **unverified from
+  this repo** — do not claim in the privacy policy, Play listing, or
+  code comments that consent is asked. Adding a CMP later = create
+  the consent manager, gate `AdManager.initializeIfAllowed` on it,
+  and forward the result to Unity (`gdpr.consent` MetaData) /
+  Vungle (`setConsentStatus`) before init/load.
 - Unity Ads and Liftoff/Vungle collect the Advertising ID, IP
   address, device/app info and ad-interaction data for ad delivery
   and measurement. `PRIVACY_POLICY.md` now names both networks

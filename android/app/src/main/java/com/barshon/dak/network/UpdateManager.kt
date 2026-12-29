@@ -146,7 +146,10 @@ object UpdateManager {
      * of twice racing each other. Fail-closed: until that config resolves
      * (cache or fetch) and explicitly enables ads, nothing initializes.
      */
-    suspend fun fetchUpdateConfig(context: Context? = null): RemoteAdConfig {
+    suspend fun fetchUpdateConfig(
+        context: Context? = null,
+        bypassReuseWindow: Boolean = false,
+    ): RemoteAdConfig {
         if (context != null) {
             loadSoftUpdateSnooze(context)
             runCatching {
@@ -155,7 +158,7 @@ object UpdateManager {
                 }
             }
         }
-        val resolvedAdConfig = RemoteAdsManager.fetchConfig(context)
+        val resolvedAdConfig = RemoteAdsManager.fetchConfig(context, bypassReuseWindow)
         // fetchConfig already synced _config via syncFromRemoteAdConfig.
         if (context != null &&
             RemoteAdsManager.configLoaded.value &&

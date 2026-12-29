@@ -182,7 +182,6 @@ data class DakStrings(
     val adClosedNoUnlock: String,
     val adClosedNoExtension: String,
     val adUnavailable: String,
-    val adConsentToast: String,
     val adNotReadyToast: String,
     val adLoadFailToast: String,
     val adCooldownToast: String,
@@ -192,7 +191,6 @@ data class DakStrings(
     val lockedAdsUnavailable: String,
     val extendHourChip: String,
     val privacyPolicyLabel: String,
-    val privacyAdSettingsLabel: String,
     val rulesTitle: String,
     val victoryLabel: String,
     val defeatLabel: String,
@@ -335,46 +333,157 @@ data class DakStrings(
 
 
     /**
-     * Localizes known engine/network error toasts. Unknown messages (raw
-     * SDK errors) pass through unchanged rather than being hidden.
+     * Localizes known engine/network error toasts and banners.
+     *
+     * Curated English copy from the engine/network layer is translated
+     * for Bengali and passed through for English. Anything that still
+     * looks like a raw SDK exception (Firebase/Nearby wording, class
+     * names, ERROR_* codes) is mapped to a short generic message in
+     * both languages instead of being shown to the player; the raw
+     * text stays in logcat at the call site. Unknown non-SDK text
+     * (host/admin-written reasons) passes through unchanged.
      */
     fun localizeErrorMessage(message: String): String {
-        if (language != AppLanguage.BENGALI) return message
-        val exact = mapOf(
-            "Disconnected from Nearby Host" to "নিয়ারবাই হোস্ট থেকে সংযোগ ছিন্ন হয়েছে",
-            "Bluetooth & Nearby permissions are required for Offline Nearby play." to
-                "অফলাইন নিয়ারবাই খেলতে ব্লুটুথ ও নিয়ারবাই অনুমতি লাগবে।",
-            "Host didn't respond — your move was not applied. Check connection and try again." to
-                "হোস্ট সাড়া দেয়নি — আপনার চাল প্রয়োগ হয়নি। সংযোগ দেখে আবার চেষ্টা করুন।",
-            "The saved match was damaged and could not be resumed." to
-                "সেভ করা ম্যাচটি নষ্ট হয়ে গেছে, চালু করা যায়নি।",
-            "The saved match was damaged and could not be resumed. Starting a new match." to
-                "সেভ করা ম্যাচটি নষ্ট হয়ে গেছে, চালু করা যায়নি। নতুন ম্যাচ শুরু হচ্ছে।",
-            "Connection lost — your move was not sent. Check internet and try again." to
-                "সংযোগ হারিয়েছে — চাল পাঠানো হয়নি। ইন্টারনেট দেখে আবার চেষ্টা করুন।",
-            "This device is not authorized to reclaim that seat" to
-                "এই ডিভাইসের ওই সিট ফিরে পাওয়ার অনুমতি নেই",
-            "Connection rejected or failed" to "সংযোগ প্রত্যাখ্যাত বা ব্যর্থ হয়েছে",
-            "Seat swap failed — the match has already started." to
-                "সিট বদল ব্যর্থ — ম্যাচ ইতিমধ্যে শুরু হয়ে গেছে।",
-            "Seat swap failed — the request is no longer valid." to
-                "সিট বদল ব্যর্থ — অনুরোধটি আর বৈধ নয়।",
-            "Enter a valid 6-character Room Code" to "সঠিক ৬-অক্ষরের রুম কোড দিন",
-            "Move was too large to send — please try again." to
-                "চালটি পাঠানোর জন্য বেশি বড় — আবার চেষ্টা করুন।",
-            "Online play is unavailable right now (Firebase could not start)." to
-                "অনলাইন খেলা এখন বন্ধ (Firebase শুরু হয়নি)।",
-        )
-        exact[message]?.let { return it }
+        val bn = language == AppLanguage.BENGALI
+        fun pick(english: String, bengali: String): String = if (bn) bengali else english
+        if (bn) {
+            val exact = mapOf(
+                "Disconnected from Nearby Host" to "নিয়ারবাই হোস্ট থেকে সংযোগ ছিন্ন হয়েছে",
+                "Bluetooth & Nearby permissions are required for Offline Nearby play." to
+                    "অফলাইন নিয়ারবাই খেলতে ব্লুটুথ ও নিয়ারবাই অনুমতি লাগবে।",
+                "Host didn't respond — your move was not applied. Check connection and try again." to
+                    "হোস্ট সাড়া দেয়নি — আপনার চাল প্রয়োগ হয়নি। সংযোগ দেখে আবার চেষ্টা করুন।",
+                "The saved match was damaged and could not be resumed." to
+                    "সেভ করা ম্যাচটি নষ্ট হয়ে গেছে, চালু করা যায়নি।",
+                "The saved match was damaged and could not be resumed. Starting a new match." to
+                    "সেভ করা ম্যাচটি নষ্ট হয়ে গেছে, চালু করা যায়নি। নতুন ম্যাচ শুরু হচ্ছে।",
+                "Connection lost — your move was not sent. Check internet and try again." to
+                    "সংযোগ হারিয়েছে — চাল পাঠানো হয়নি। ইন্টারনেট দেখে আবার চেষ্টা করুন।",
+                "This device is not authorized to reclaim that seat" to
+                    "এই ডিভাইসের ওই সিট ফিরে পাওয়ার অনুমতি নেই",
+                "Connection rejected or failed" to "সংযোগ প্রত্যাখ্যাত বা ব্যর্থ হয়েছে",
+                "Seat swap failed — the match has already started." to
+                    "সিট বদল ব্যর্থ — ম্যাচ ইতিমধ্যে শুরু হয়ে গেছে।",
+                "Seat swap failed — the request is no longer valid." to
+                    "সিট বদল ব্যর্থ — অনুরোধটি আর বৈধ নয়।",
+                "Enter a valid 6-character Room Code" to "সঠিক ৬-অক্ষরের রুম কোড দিন",
+                "Move was too large to send — please try again." to
+                    "চালটি পাঠানোর জন্য বেশি বড় — আবার চেষ্টা করুন।",
+                "Online play is unavailable right now (Firebase could not start)." to
+                    "অনলাইন খেলা এখন বন্ধ (Firebase শুরু হয়নি)।",
+                "Bluetooth is OFF. Turn Bluetooth on, then try again." to
+                    "ব্লুটুথ বন্ধ আছে। ব্লুটুথ চালু করে আবার চেষ্টা করুন।",
+                "This device has no Bluetooth adapter, so Offline Nearby play is unavailable." to
+                    "এই ডিভাইসে ব্লুটুথ নেই, তাই অফলাইন নিয়ারবাই খেলা যাবে না।",
+            )
+            exact[message]?.let { return it }
+        }
         return when {
-            message.startsWith("Could not save the match") ->
-                "এই ডিভাইসে ম্যাচ সেভ করা যায়নি।"
-            message.startsWith("Could not reach Room #") ->
-                "রুমে পৌঁছানো যায়নি। সংযোগ দেখে আবার চেষ্টা করুন।"
-            message.contains("has expired") -> "রুমটির মেয়াদ শেষ হয়ে গেছে"
-            message.contains("is no longer available") -> "রুমটি আর পাওয়া যাচ্ছে না"
+            // Curated copy that mentions Firebase/a code on purpose:
+            // translate the sentence, keep the short diagnostic suffix.
+            message.startsWith("Online play needs a secure guest sign-in") -> {
+                if (!bn) {
+                    message
+                } else {
+                    val detail = message.substringAfter(" (", "")
+                        .removeSuffix(")")
+                    "অনলাইন খেলতে নিরাপদ গেস্ট লগইন লাগবে, সেটা হয়নি। " +
+                        "ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।" +
+                        if (detail.isBlank()) "" else " ($detail)"
+                }
+            }
+            message.startsWith("Online play is unavailable") ->
+                pick(message, "অনলাইন খেলা এখন বন্ধ। একটু পরে আবার চেষ্টা করুন।")
             message.startsWith("Timed out") ->
-                "সময় শেষ — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।"
+                pick(message, "সময় শেষ — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।")
+            message.startsWith("Could not save the match") ->
+                pick(message, "এই ডিভাইসে ম্যাচ সেভ করা যায়নি।")
+            message.startsWith("Could not create the room") ->
+                pick(message, "রুম তৈরি করা যায়নি — সংযোগ দেখে আবার চেষ্টা করুন।")
+            message.startsWith("Could not join the room") ->
+                pick(message, "রুমে যোগ দেওয়া যায়নি — কোড ও সংযোগ দেখে আবার চেষ্টা করুন।")
+            message.startsWith("Could not reach Room #") ->
+                pick(message, "রুমে পৌঁছানো যায়নি। সংযোগ দেখে আবার চেষ্টা করুন।")
+            message.startsWith("Could not confirm Room #") ->
+                pick(message, "রুম নিশ্চিত করা যায়নি — আবার যোগ দেওয়ার চেষ্টা করুন।")
+            message.startsWith("Online room access was denied") ->
+                pick(message, "অনলাইন রুমে ঢোকার অনুমতি মেলেনি। রুমে আবার যোগ দিয়ে চেষ্টা করুন।")
+            message.startsWith("Connection problem") ->
+                pick(message, "সংযোগে সমস্যা — ইন্টারনেট দেখে আবার চেষ্টা করুন।")
+            message.startsWith("Online connection was interrupted") ->
+                pick(message, "অনলাইন সংযোগ ছিন্ন হয়েছে — ইন্টারনেট দেখে আবার চেষ্টা করুন।")
+            message.startsWith("Online update failed") ->
+                pick(message, "অনলাইন আপডেট হয়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Sync problem") ||
+                message.startsWith("Sync buffer overflowed") ->
+                pick(message, "সিঙ্কে সমস্যা — আবার মিলিয়ে নেওয়া হচ্ছে…")
+            message.startsWith("Host migration failed") ->
+                pick(message, "হোস্ট বদল হয়নি — রুমে আবার যোগ দেওয়ার চেষ্টা করুন।")
+            message.startsWith("Seat rollback failed") ->
+                pick(message, "সিট ফেরত নেওয়া যায়নি — আবার যোগ দেওয়ার চেষ্টা করুন।")
+            message.startsWith("Seat move failed") ->
+                pick(message, "সিট বদল হয়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Seat swap failed") ->
+                pick(message, "সিট বদল হয়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Seat shuffle failed") ->
+                pick(message, "সিট এলোমেলো করা যায়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Room settings failed") ->
+                pick(message, "রুমের সেটিংস বদল হয়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Profile update failed") ->
+                pick(message, "প্রোফাইল আপডেট হয়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Message was not sent") ->
+                pick(message, "বার্তা পাঠানো হয়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Match could not start") ->
+                pick(message, "ম্যাচ শুরু করা যায়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Room could not be closed") ->
+                pick(message, "রুম বন্ধ করা যায়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Failed to accept the nearby connection") ->
+                pick(message, "নিয়ারবাই সংযোগ গ্রহণ করা যায়নি — আবার চেষ্টা করুন।")
+            message.startsWith("Bluetooth / Nearby advertising failed") ->
+                pick(message, "ব্লুটুথ / নিয়ারবাই চালু হয়নি — ব্লুটুথ দেখে আবার চেষ্টা করুন।")
+            message.startsWith("Bluetooth / Nearby scan failed") ->
+                pick(message, "ব্লুটুথ / নিয়ারবাই খোঁজা যায়নি — ব্লুটুথ দেখে আবার চেষ্টা করুন।")
+            message.startsWith("Connect request failed") ->
+                pick(message, "সংযোগের অনুরোধ হয়নি — হোস্টের কাছে থেকে আবার চেষ্টা করুন।")
+            message.startsWith("Bluetooth Nearby is unavailable") ->
+                pick(message, "এই ডিভাইসে ব্লুটুথ নিয়ারবাই পাওয়া যাচ্ছে না। অনলাইন ও একা খেলা চলবে।")
+            message.startsWith("Location is OFF") ->
+                pick(message, "লোকেশন বন্ধ আছে। নিয়ারবাই খুঁজতে লোকেশন চালু করে আবার চেষ্টা করুন।")
+            message.contains("has expired") ->
+                pick(message, "রুমটির মেয়াদ শেষ হয়ে গেছে")
+            message.contains("is no longer available") ->
+                pick(message, "রুমটি আর পাওয়া যাচ্ছে না")
+            message.contains("is full") ->
+                pick(message, "রুমটি ভরে গেছে")
+            message.contains("has already started") ->
+                pick(message, "রুমের ম্যাচ ইতিমধ্যে শুরু হয়ে গেছে")
+            message.contains("newer online protocol") ->
+                pick(message, "এই রুম নতুন সংস্করণের — Google Play থেকে DAK আপডেট করুন।")
+            message.contains("older version of DAK") ->
+                pick(message, "এই রুম পুরনো সংস্করণে তৈরি — হোস্টকে DAK আপডেট করে নতুন রুম খুলতে বলুন।")
+            // Raw SDK exception text that reached the UI anyway.
+            message.contains("permission denied", ignoreCase = true) ||
+                message.contains("PERMISSION_DENIED") ->
+                pick(
+                    "Online room access was denied. Please rejoin the room and try again.",
+                    "অনলাইন রুমে ঢোকার অনুমতি মেলেনি। রুমে আবার যোগ দিয়ে চেষ্টা করুন।",
+                )
+            message.contains("Unable to resolve host", ignoreCase = true) ||
+                message.contains("Failed to connect", ignoreCase = true) ||
+                message.contains("network error", ignoreCase = true) ||
+                message.contains("SocketTimeout", ignoreCase = true) ->
+                pick(
+                    "Connection problem — check your internet and try again.",
+                    "সংযোগে সমস্যা — ইন্টারনেট দেখে আবার চেষ্টা করুন।",
+                )
+            message.contains("Firebase", ignoreCase = true) ||
+                message.contains("com.google.", ignoreCase = true) ||
+                message.contains("Exception") ||
+                message.contains("ERROR_") ->
+                pick(
+                    "Something went wrong online — please try again.",
+                    "অনলাইনে কিছু একটা সমস্যা হয়েছে — আবার চেষ্টা করুন।",
+                )
             else -> message
         }
     }
@@ -624,7 +733,6 @@ val EnglishDakStrings = DakStrings(
     adClosedNoUnlock = "Ad closed before the reward — no unlock granted. Tap to try again.",
     adClosedNoExtension = "Ad closed before the reward — no extension granted.",
     adUnavailable = "Ad unlock is currently unavailable.",
-    adConsentToast = "Ads need your consent first — check Privacy & Ad Settings.",
     adNotReadyToast = "Ad isn't ready yet — tap again in a moment.",
     adLoadFailToast = "Ad couldn't load — check your connection and tap to retry.",
     adCooldownToast = "Please wait a bit before watching another ad — try again later.",
@@ -634,7 +742,6 @@ val EnglishDakStrings = DakStrings(
     lockedAdsUnavailable = "🔒 Locked • Ads unavailable",
     extendHourChip = "🎬 +1h",
     privacyPolicyLabel = "Privacy Policy",
-    privacyAdSettingsLabel = "Privacy & Ad Settings",
     rulesTitle = "DAK — Rules",
     victoryLabel = "VICTORY",
     defeatLabel = "DEFEAT",
@@ -855,7 +962,6 @@ val BengaliDakStrings = DakStrings(
     adClosedNoUnlock = "পুরস্কারের আগেই বিজ্ঞাপন বন্ধ — আনলক হয়নি। আবার ট্যাপ করুন।",
     adClosedNoExtension = "পুরস্কারের আগেই বিজ্ঞাপন বন্ধ — মেয়াদ বাড়েনি।",
     adUnavailable = "বিজ্ঞাপনে আনলক এখন বন্ধ।",
-    adConsentToast = "আগে বিজ্ঞাপনের সম্মতি লাগবে — গোপনীয়তা ও বিজ্ঞাপন সেটিংস দেখুন।",
     adNotReadyToast = "বিজ্ঞাপন এখনো তৈরি নয় — একটু পরে আবার ট্যাপ করুন।",
     adLoadFailToast = "বিজ্ঞাপন লোড হয়নি — সংযোগ দেখে আবার ট্যাপ করুন।",
     adCooldownToast = "আরেকটি বিজ্ঞাপন দেখার আগে একটু অপেক্ষা করুন — পরে আবার চেষ্টা করুন।",
@@ -865,7 +971,6 @@ val BengaliDakStrings = DakStrings(
     lockedAdsUnavailable = "🔒 লক • বিজ্ঞাপন বন্ধ",
     extendHourChip = "🎬 +১ ঘণ্টা",
     privacyPolicyLabel = "গোপনীয়তা নীতি",
-    privacyAdSettingsLabel = "গোপনীয়তা ও বিজ্ঞাপন সেটিংস",
     rulesTitle = "ডাক — নিয়মাবলি",
     victoryLabel = "জয়",
     defeatLabel = "পরাজয়",

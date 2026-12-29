@@ -3,9 +3,7 @@ package com.barshon.dak.ui.components
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.Intent
 import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -51,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import com.barshon.dak.network.AdManager
 import com.barshon.dak.network.AdPlacement
 import com.barshon.dak.network.RemoteAdsManager
@@ -146,8 +145,37 @@ fun DirectBannerBar(
         }, delayMs)
     }
 
-    // One banner view per (network, attempt); destroyed on dispose/swap.
-    val bannerView = remember(network.value, attempt.intValue) {
+    // Current placement IDs, derived from the collected config: a
+    // remote rename changes these keys, so the stale banner view is
+    // disposed and a fresh one loads under the new placement.
+    val unityBannerPlacement = remoteCfg.unityBannerPlacement
+        .ifBlank { AdManager.UNITY_BANNER_PLACEMENT }
+    val vungleBannerPlacement = remoteCfg.vungleBannerPlacement
+        .ifBlank { AdManager.VUNGLE_BANNER_PLACEMENT }
+
+    // Load timeout: a banner SDK that never calls back must waterfall
+    // (Unity -> Vungle) / retry instead of parking "Ad loading…".
+    LaunchedEffect(network.value, attempt.intValue, unityBannerPlacement, vungleBannerPlacement) {
+        delay(15_000L)
+        if (!bannerLoaded.value) {
+            AdManager.recordAdLoadError(
+                AdPlacement.BANNER, -3,
+                "${network.value} banner load timed out; reset",
+            )
+            bannerLoaded.value = false
+            if (network.value == BannerNetwork.UNITY) {
+                network.value = BannerNetwork.VUNGLE
+                attempt.intValue++
+            } else {
+                scheduleRetry(BannerNetwork.UNITY)
+            }
+        }
+    }
+
+    // One banner view per (network, attempt, placement); destroyed on dispose/swap.
+    val bannerView = remember(
+        network.value, attempt.intValue, unityBannerPlacement, vungleBannerPlacement,
+    ) {
         bannerLoaded.value = false
         when (network.value) {
             BannerNetwork.UNITY -> {
@@ -158,7 +186,7 @@ fun DirectBannerBar(
                 } else {
                     BannerView(
                         context.findActivity() ?: return@remember null,
-                        AdManager.unityBannerPlacement(),
+                        unityBannerPlacement,
                         UnityBannerSize(320, 50),
                     ).apply {
                         setListener(object : BannerView.IListener {
@@ -204,7 +232,7 @@ fun DirectBannerBar(
                 } else {
                     VungleBannerView(
                         context,
-                        AdManager.vungleBannerPlacement(),
+                        vungleBannerPlacement,
                         VungleAdSize.BANNER,
                     ).apply {
                         adListener = object : BannerAdListener {
@@ -323,14 +351,9 @@ fun SponsorAdBanner(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
             ) {
-                if (ad.clickUrl.isNotBlank()) {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(ad.clickUrl))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }
-                }
+                // Click-time revalidation lives in openSponsorLink; never
+                // open ad.clickUrl directly from here.
+                RemoteAdsManager.openSponsorLink(context, ad.clickUrl)
             }
             .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {

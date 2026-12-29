@@ -1,6 +1,8 @@
 # Keep attributes, generics, and annotations needed by Firebase, Kotlin reflection, and JSON serializers
 -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
+# Keep line numbers for crash reports, but not real source file names.
 -keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 
 # Keep DAK engine, network, and data models intact for R8 release builds
 -keep class com.barshon.dak.engine.** { *; }

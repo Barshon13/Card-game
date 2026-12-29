@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Pre-Android-12 equivalent of data_extraction_rules.xml (same decision). -->
+<!-- Pre-Android-12 equivalent of data_extraction_rules.xml (same decision):
+     include-only. Listing any <include> means ONLY the listed files are
+     backed up, so identity/session/avatar/crash-queue material and every
+     SDK-owned file (Firebase Auth/App Check/Analytics/FCM/Remote Config,
+     Unity, Vungle — whose prefs/file names include per-install keys and
+     cannot be enumerated, and wildcards are not supported) never leave
+     the device via backup or device transfer. -->
 <full-backup-content>
-    <exclude domain="file" path="datastore/dak_prefs.preferences_pb" />
-    <exclude domain="file" path="custom_avatar.jpg" />
-    <exclude domain="file" path="custom_avatar.jpg.tmp" />
-    <exclude domain="file" path="dak_crash_report.txt" />
-    <exclude domain="sharedpref" path="dak_online_session_prefs.xml" />
-    <exclude domain="sharedpref" path="dak_prefs_backup.xml" />
-    <exclude domain="sharedpref" path="dak_ad_state.xml" />
-    <exclude domain="sharedpref" path="dak_remote_ads.xml" />
+    <include domain="sharedpref" path="dak_guided_practice.xml" />
+    <include domain="sharedpref" path="dak_stats.xml" />
+    <include domain="sharedpref" path="dak_update_state.xml" />
 </full-backup-content>

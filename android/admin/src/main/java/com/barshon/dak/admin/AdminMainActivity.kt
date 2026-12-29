@@ -1,6 +1,7 @@
 package com.barshon.dak.admin
 
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -75,6 +76,39 @@ const val ADMIN_UID = "mtdNbsRRNSTqEArYNyGWZd6SQS82"
 
 private const val DATABASE_URL =
     "https://dak-be904-default-rtdb.asia-southeast1.firebasedatabase.app/"
+
+/**
+ * Short Bengali status copy for a raw Firebase/Auth failure. The raw
+ * SDK message goes to logcat only; the screen shows [prefix] plus a
+ * plain hint (permission / connection / credentials / retry).
+ */
+private fun adminErrorText(prefix: String, raw: String?): String {
+    Log.w("DakAdmin", "$prefix: $raw")
+    val text = raw.orEmpty()
+    val hint = when {
+        text.contains("permission", ignoreCase = true) ||
+            text.contains("PERMISSION_DENIED") ->
+            "অনুমতি মেলেনি — admin account ও rules দেখো"
+        text.contains("password", ignoreCase = true) ||
+            text.contains("credential", ignoreCase = true) ||
+            text.contains("no user record", ignoreCase = true) ||
+            text.contains("badly formatted", ignoreCase = true) ->
+            "email/password ঠিক আছে কিনা দেখো"
+        text.contains("too many", ignoreCase = true) ||
+            text.contains("TOO_MANY", ignoreCase = true) ->
+            "অনেকবার চেষ্টা হয়েছে — একটু পরে আবার করো"
+        text.contains("network", ignoreCase = true) ||
+            text.contains("unavailable", ignoreCase = true) ||
+            text.contains("disconnected", ignoreCase = true) ||
+            text.contains("timeout", ignoreCase = true) ->
+            "internet সংযোগ দেখে আবার চেষ্টা করো"
+        else -> "আবার চেষ্টা করো"
+    }
+    return "$prefix: $hint"
+}
+
+private fun adminErrorText(prefix: String, error: Throwable?): String =
+    adminErrorText(prefix, error?.message)
 
 /** Full /adminConfig shape. Real ads ON by default (v48: Unity+Vungle direct; admobEnabled = direct-ads master, legacy name). minRequired 39, latest 48. */
 data class AdminConfig(
@@ -392,7 +426,7 @@ private fun LoginScreen(auth: FirebaseAuth) {
                         .addOnCompleteListener { task ->
                             busy = false
                             if (!task.isSuccessful) {
-                                error = "Login হয়নি: ${task.exception?.message ?: "unknown"}"
+                                error = adminErrorText("Login হয়নি", task.exception)
                             }
                         }
                 },
@@ -506,7 +540,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                 if (settled) return@addOnFailureListener
                 settled = true
                 configLoaded = false
-                configLoadError = "Config পড়া যায়নি: ${e.message}"
+                configLoadError = adminErrorText("Config পড়া যায়নি", e)
                 status = configLoadError
             }
         kotlinx.coroutines.delay(10_000)
@@ -544,7 +578,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                 }.sortedByDescending { it.createdAt }
             }
             override fun onCancelled(error: DatabaseError) {
-                roomsError = "রুম পড়া যায়নি: ${error.message}"
+                roomsError = adminErrorText("রুম পড়া যায়নি", error.message)
             }
         }
         roomsRef.addValueEventListener(roomsListener)
@@ -563,7 +597,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                 }.sortedBy { it.day }
             }
             override fun onCancelled(error: DatabaseError) {
-                statsError = "হিসাব পড়া যায়নি: ${error.message}"
+                statsError = adminErrorText("হিসাব পড়া যায়নি", error.message)
             }
         }
         statsRef.addValueEventListener(statsListener)
@@ -587,7 +621,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                 }.sortedByDescending { it.timestamp }
             }
             override fun onCancelled(error: DatabaseError) {
-                crashError = "Crash পড়া যায়নি: ${error.message}"
+                crashError = adminErrorText("Crash পড়া যায়নি", error.message)
             }
         }
         crashRef.addValueEventListener(crashListener)
@@ -610,7 +644,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                 }.sortedByDescending { it.timestamp }
             }
             override fun onCancelled(error: DatabaseError) {
-                feedbackError = "মতামত পড়া যায়নি: ${error.message}"
+                feedbackError = adminErrorText("মতামত পড়া যায়নি", error.message)
             }
         }
         feedbackRef.addValueEventListener(feedbackListener)
@@ -639,7 +673,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                 }.sortedByDescending { it.timestamp }
             }
             override fun onCancelled(error: DatabaseError) {
-                matchEventsError = "Match হিসাব পড়া যায়নি: ${error.message}"
+                matchEventsError = adminErrorText("Match হিসাব পড়া যায়নি", error.message)
             }
         }
         matchRef.addValueEventListener(matchListener)
@@ -730,7 +764,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                     }
                     .addOnFailureListener { e2 ->
                         firebaseDone = true; firebaseOk = false
-                        firebaseStatus = "Firebase: Save হয়নি: ${e2.message ?: e.message}"
+                        firebaseStatus = adminErrorText("Firebase: Save হয়নি", e2.message ?: e.message)
                         maybeFinish()
                     }
             }
@@ -926,7 +960,7 @@ private fun AdminHome(auth: FirebaseAuth) {
                     roomToClose = null
                     db.getReference("rooms").child(room.code).removeValue()
                         .addOnSuccessListener { status = "রুম #${room.code} বন্ধ ✓" }
-                        .addOnFailureListener { e -> status = "বন্ধ হয়নি: ${e.message}" }
+                        .addOnFailureListener { e -> status = adminErrorText("বন্ধ হয়নি", e) }
                 }) { Text("বন্ধ করো", color = Danger) }
             },
             dismissButton = {
@@ -1516,13 +1550,13 @@ private fun InboxTab(
                     if (!f.read) {
                         OutlinedButton(onClick = {
                             db.getReference("feedback").child(f.id).child("read").setValue(true)
-                                .addOnFailureListener { e -> onStatus("হয়নি: ${e.message}") }
+                                .addOnFailureListener { e -> onStatus(adminErrorText("হয়নি", e)) }
                         }) { Text("✓ পড়া হয়েছে") }
                     }
                     OutlinedButton(onClick = {
                         db.getReference("feedback").child(f.id).removeValue()
                             .addOnSuccessListener { onStatus("মতামত মুছে গেছে ✓") }
-                            .addOnFailureListener { e -> onStatus("মোছা হয়নি: ${e.message}") }
+                            .addOnFailureListener { e -> onStatus(adminErrorText("মোছা হয়নি", e)) }
                     }) { Text("🗑️ মুছো", color = Danger) }
                 }
             }
@@ -1554,7 +1588,7 @@ private fun InboxTab(
                     OutlinedButton(onClick = {
                         db.getReference("crashReports").child(c.id).removeValue()
                             .addOnSuccessListener { onStatus("Crash মুছে গেছে ✓") }
-                            .addOnFailureListener { e -> onStatus("মোছা হয়নি: ${e.message}") }
+                            .addOnFailureListener { e -> onStatus(adminErrorText("মোছা হয়নি", e)) }
                     }) { Text("🗑️ মুছো", color = Danger) }
                 }
                 if (expandedCrash == c.id) {

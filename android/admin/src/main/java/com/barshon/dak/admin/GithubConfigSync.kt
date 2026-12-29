@@ -7,8 +7,7 @@ import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
@@ -148,6 +147,14 @@ private const val GITHUB_CONTENTS_URL =
     "https://api.github.com/repos/Barshon13/Card-game/contents/remote-ads.json"
 
 /**
+ * Hard cap on a GitHub API response body. The Contents GET for the
+ * ~1 KB remote-ads.json (base64 content + metadata) is a few KB;
+ * anything near this cap is not the expected response and must not
+ * be read whole into memory.
+ */
+private const val MAX_GITHUB_RESPONSE_BYTES = 256 * 1024
+
+/**
  * Update remote-ads.json on main via the Contents API.
  * GET first for the current blob sha (required for updates), then PUT.
  */
@@ -183,7 +190,17 @@ suspend fun syncRemoteAdsToGithub(token: String, config: AdminConfig): GithubSyn
                 GithubSyncResult(false, githubErrorMessage(putCode))
             }
         }.getOrElse { e ->
-            GithubSyncResult(false, "GitHub: ${e.message ?: "network সমস্যা"}")
+            // Raw exception text (hostnames, socket wording) stays out
+            // of the Admin status line; HTTP failures keep their code
+            // via githubErrorMessage above.
+            GithubSyncResult(
+                false,
+                if (e is java.io.IOException) {
+                    "GitHub: internet সংযোগ দেখে আবার Save করো"
+                } else {
+                    "GitHub: sync হয়নি — আবার Save করো"
+                },
+            )
         }
     }
 
@@ -193,7 +210,7 @@ private fun githubErrorMessage(code: Int): String = when (code) {
     404 -> "GitHub: repo/file পাওয়া যায়নি — token-এর repo access দেখো (404)"
     409 -> "GitHub: file বদলে গেছে, আবার Save করো (409)"
     422 -> "GitHub: অনুরোধ গ্রহণ হয়নি (422)"
-    else -> "GitHub: HTTP $code"
+    else -> "GitHub: sync হয়নি — আবার Save করো (HTTP $code)"
 }
 
 private fun githubRequest(
@@ -219,9 +236,26 @@ private fun githubRequest(
             connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         }
         val code = connection.responseCode
+        if (connection.contentLength > MAX_GITHUB_RESPONSE_BYTES) {
+            error("GitHub response too large")
+        }
         val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-        val text = stream?.let {
-            BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() }
+        // Bounded read: contentLength can lie or be absent (chunked),
+        // so enforce the cap while streaming, not just up front.
+        val text = stream?.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > MAX_GITHUB_RESPONSE_BYTES) {
+                    error("GitHub response too large")
+                }
+                out.write(buf, 0, read)
+            }
+            out.toString(Charsets.UTF_8.name())
         } ?: ""
         return code to text
     } finally {

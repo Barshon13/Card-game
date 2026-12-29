@@ -43,16 +43,23 @@ class DakMessagingService : FirebaseMessagingService() {
             com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
                 .installAppCheckProviderFactory(AppCheckProvider.factory())
         }
-        val title = message.notification?.title
+        // Server payload is untrusted input (project abuse): cap
+        // title/body lengths and drop blank/whitespace-only values
+        // to the defaults instead of rendering an empty or
+        // screen-filling notification.
+        val title = (message.notification?.title
             ?: message.data["title"]
-            ?: message.data["updateTitle"]
+            ?: message.data["updateTitle"])
+            ?.trim()?.take(MAX_TITLE_CHARS)?.takeIf { it.isNotBlank() }
             ?: "DAK — Update Available"
-        val body = message.notification?.body
+        val body = (message.notification?.body
             ?: message.data["body"]
             ?: message.data["message"]
-            ?: message.data["updateMessage"]
+            ?: message.data["updateMessage"])
+            ?.trim()?.take(MAX_BODY_CHARS)?.takeIf { it.isNotBlank() }
             ?: "Tap to update DAK on Google Play for the latest multiplayer and gameplay improvements."
-        val targetUrl = message.data["clickUrl"]?.takeIf { BluetoothProtocol.isAllowedClickUrl(it) }
+        val targetUrl = message.data["clickUrl"]
+            ?.takeIf { it.length <= MAX_CLICK_URL_CHARS && BluetoothProtocol.isAllowedClickUrl(it) }
 
         showUpdateNotification(
             context = applicationContext,
@@ -68,6 +75,9 @@ class DakMessagingService : FirebaseMessagingService() {
         private const val CHANNEL_NAME = "DAK Updates & Announcements"
         private const val NOTIFICATION_ID = 4202
         private const val PACKAGE_ID = "com.barshon.dak"
+        private const val MAX_TITLE_CHARS = 80
+        private const val MAX_BODY_CHARS = 500
+        private const val MAX_CLICK_URL_CHARS = 2048
 
         fun ensureNotificationChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -182,11 +192,14 @@ class DakMessagingService : FirebaseMessagingService() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
+            val cappedTitle = title.trim().take(MAX_TITLE_CHARS)
+                .ifBlank { "DAK — Update Available" }
+            val cappedBody = body.trim().take(MAX_BODY_CHARS)
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_dak_launcher)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setContentTitle(cappedTitle)
+                .setContentText(cappedBody)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(cappedBody))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)

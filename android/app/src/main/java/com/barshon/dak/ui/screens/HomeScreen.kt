@@ -156,7 +156,7 @@ fun HomeScreen(
         remoteAd.isDisplayable && remoteAd.showOnHome
     // Reserve the banner slot whenever a banner MAY show (item 4):
     // before the remote config resolves (real ads are ON, so assume a
-    // banner is coming), while consent/init/load is pending or after a
+    // banner is coming), while init/load is pending or after a
     // load failure, and while a modal covers Home (the banner itself is
     // not composed then). Only a resolved config that disables every
     // Home placement releases the space, so content does not jump when

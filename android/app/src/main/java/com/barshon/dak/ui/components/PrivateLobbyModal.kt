@@ -793,7 +793,7 @@ fun PrivateLobbyModal(
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 ) {
                     Text(
-                        text = bannerError,
+                        text = strings.localizeErrorMessage(bannerError),
                         color = DakColors.DangerSoft,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Bold,

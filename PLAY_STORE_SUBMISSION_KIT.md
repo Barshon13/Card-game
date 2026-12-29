@@ -71,8 +71,8 @@ Note: `PRIVACY_POLICY.md` in this repo is a mirror of the Google Sites page — 
 
 ### C. Ads Declaration
 * **Selection:** "Yes, my app contains ads."
-* **Ad Networks:** Google AdMob (`play-services-ads:23.6.0`).
-* **Important Note:** `remote-ads.json` in the repository root has `"admobEnabled": false` and `"enabled": false`, so ads are disabled until monetization is deliberately enabled. Since the P0-5 fix the app is fail-closed: compiled defaults are all-off with blank unit IDs, the last-known-good config is cached, and MobileAds/banner/preload wait for a loaded config that explicitly enables ads. Before ever flipping ads on: set real AdMob App ID in the manifest + real unit IDs in `remote-ads.json` (all of `admobEnabled`, `bannerEnabled`, `showBannerOnHome`, `showInterstitialAfterMatch`, `rewardedThemeEnabled` as intended — missing fields now mean OFF), publish the UMP consent message for the real app, and verify app-ads.txt. *(Console-side items unverified from repo.)*
+* **Ad Networks:** Unity Ads + Liftoff Monetize (Vungle), direct since v48 (AdMob application rejected; Google Mobile Ads + UMP removed — see `docs/DIRECT_ADS_V48.md`). There is no CMP/ConsentManager in the app and no consent status is forwarded to either network; do not declare a consent flow.
+* **Important Note:** Ads are remotely gated and fail-closed (P0-5): compiled defaults are all-off, the last-known-good config is cached, and SDK init/banner/preload wait for a loaded config (RTDB `/adminConfig` primary, `remote-ads.json` fallback) that explicitly enables placements. The legacy `admobEnabled` field is now the direct-networks master switch (name kept for Admin/RTDB compatibility); placements are compiled into `AdManager` with remote overrides. Check the live RTDB/`remote-ads.json` values and app-ads.txt before submission — do not assume ads are off. *(Console-side items unverified from repo.)*
 
 ### D. Content Rating (IARC) Questionnaire
 * **App Category:** Game -> Card Game
@@ -93,7 +93,7 @@ Note: `PRIVACY_POLICY.md` in this repo is a mirror of the Google Sites page — 
 
 ## 4. Exact Data Safety Section Answers (Audited Against Codebase, 2026-12-11)
 
-Declare **collected** for the rows below. "Shared" = transferred to a third party / other users as Play defines it; Firebase/AdMob processing as service providers should be answered per Play's current guidance at submission time — **verify in Play Console, as the form wording changes**.
+Declare **collected** for the rows below. "Shared" = transferred to a third party / other users as Play defines it; Firebase/Unity Ads/Liftoff-Vungle processing as service providers should be answered per Play's current guidance at submission time — **verify in Play Console, as the form wording changes**.
 
 | Data Type | Collected? | Shared? | Encrypted in Transit? | Ephemeral? | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -102,7 +102,7 @@ Declare **collected** for the rows below. "Shared" = transferred to a third part
 | **Messages** (preset quick-chat in room) | Yes | Yes (other players in room) | Yes (HTTPS/WSS) | Yes (room-scoped) | App functionality (in-match communication) |
 | **User IDs** (Firebase anonymous guest UID; random local player ID / seat-reclaim token sent to room) | Yes | Yes (Firebase; room participants see player ID/token in room data) | Yes (HTTPS/WSS) | Guest UID persists per Firebase retention; room data ephemeral | App functionality, security / fraud prevention |
 | **App Activity / App Interactions** (Firebase Analytics: app open, match started/completed) | Yes | Yes (Google Firebase Analytics) | Yes | No (per Firebase retention) | Analytics |
-| **Device or Other IDs** (Analytics device identifiers; AdMob Advertising ID when ads enabled; FCM notification token) | Yes | Yes (Google Firebase / AdMob) | Yes | No (per provider retention; FCM token rotates) | Analytics, advertising & marketing, app functionality (notifications) |
+| **Device or Other IDs** (Analytics device identifiers; Unity Ads/Liftoff-Vungle Advertising ID when ads enabled; FCM notification token) | Yes | Yes (Google Firebase / Unity Ads / Liftoff-Vungle) | Yes | No (per provider retention; FCM token rotates) | Analytics, advertising & marketing, app functionality (notifications) |
 | **Crash Logs & Diagnostics** | Not declared as a separate crash reporter in code; Firebase Analytics may collect diagnostics/app-activity signals — answer per Play's definitions at submission (**unverified** against live console form) | — | — | — | — |
 
 Notes:

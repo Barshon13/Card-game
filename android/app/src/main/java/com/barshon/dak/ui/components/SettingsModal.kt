@@ -103,7 +103,6 @@ data class SettingsModalState(
     val timedSongUnlocks: Map<BackgroundSong, Long> = emptyMap(),
     val songAdViews: Map<BackgroundSong, List<Long>> = emptyMap(),
     val rewardedThemeEnabled: Boolean = false,
-    val adConsentEnabled: Boolean = false,
     val animationsEnabled: Boolean = true,
     val playerUid: String = "",
     val botDifficulty: BotDifficulty = BotDifficulty.HARD,
@@ -147,7 +146,6 @@ fun SettingsModal(
     val timedSongUnlocks = state.timedSongUnlocks
     val songAdViews = state.songAdViews
     val rewardedThemeEnabled = state.rewardedThemeEnabled
-    val adConsentEnabled = state.adConsentEnabled
     val animationsEnabled = state.animationsEnabled
     val playerUid = state.playerUid
     val botDifficulty = state.botDifficulty

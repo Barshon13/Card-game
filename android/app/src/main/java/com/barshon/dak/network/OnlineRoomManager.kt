@@ -179,13 +179,58 @@ class OnlineRoomManager(
         trackedJobs.add(job)
         if (job.isCompleted) trackedJobs.remove(job)
     }
+    /**
+     * Short user-facing copy for a raw Firebase failure. The raw SDK
+     * message (paths, rule text, exception wording) goes to logcat only;
+     * players see [fallback], or a permission/connection hint when the
+     * raw text clearly says which. Bengali wording lives in
+     * DakStrings.localizeErrorMessage, keyed on these English strings.
+     */
+    private fun friendlyOnlineError(raw: String?, fallback: String): String {
+        android.util.Log.w("DakOnline", "$fallback [raw: $raw]")
+        val text = raw.orEmpty()
+        return when {
+            text.contains("permission denied", ignoreCase = true) ||
+                text.contains("PERMISSION_DENIED") ->
+                "Online room access was denied. Please rejoin the room and try again."
+            text.contains("network", ignoreCase = true) ||
+                text.contains("unavailable", ignoreCase = true) ||
+                text.contains("disconnected", ignoreCase = true) ->
+                "Connection problem — check your internet and try again."
+            else -> fallback
+        }
+    }
+
     private fun reportCancelled(gen: Long, error: DatabaseError) {
-        if (isCurrent(gen)) onEvent(OnlineRoomEvent.Error(error.message))
+        if (isCurrent(gen)) {
+            onEvent(
+                OnlineRoomEvent.Error(
+                    friendlyOnlineError(
+                        error.message,
+                        "Online connection was interrupted — check your internet and try again.",
+                    ),
+                ),
+            )
+        }
     }
     private fun reportWriteFailure(gen: Long, what: String, err: Throwable) {
-        if (isCurrent(gen)) {
-            onEvent(OnlineRoomEvent.Error("$what failed: " + (err.localizedMessage ?: err.message ?: "permission denied")))
+        if (!isCurrent(gen)) return
+        // Internal labels ("Escrow write", "Private hand distribution")
+        // are jargon; map the player-visible actions, generic otherwise.
+        val fallback = when (what) {
+            "Seat move", "Seat swap", "Seat swap request", "Seat shuffle",
+            "Room settings", "Profile update" ->
+                "$what failed — please try again."
+            "Move send", "Action rejection send" ->
+                "Connection lost — your move was not sent. Check internet and try again."
+            "Quick chat send" -> "Message was not sent — please try again."
+            "Match start" -> "Match could not start — please try again."
+            "Dismiss room" -> "Room could not be closed — please try again."
+            "Host migration" -> "Host migration failed — please try rejoining the room."
+            "Seat rollback" -> "Seat rollback failed — please try joining again."
+            else -> "Online update failed — please try again."
         }
+        onEvent(OnlineRoomEvent.Error(friendlyOnlineError(err.message, fallback)))
     }
 
     private var activeRoomRef: DatabaseReference? = null
@@ -334,7 +379,8 @@ class OnlineRoomManager(
                 }
             }
         }.onFailure { err ->
-            onEvent(OnlineRoomEvent.Error("Sync apply failed — resyncing: " + (err.message ?: err.javaClass.simpleName)))
+            android.util.Log.w("DakOnline", "sync apply failed: ${err.message}")
+            onEvent(OnlineRoomEvent.Error("Sync problem — resyncing…"))
             triggerGameplayResync(currentGeneration())
         }.isSuccess
     }
@@ -883,7 +929,12 @@ class OnlineRoomManager(
                         } else if (retriesRemaining > 0 && !completed.get()) {
                             attemptCreate(retriesRemaining - 1)
                         } else {
-                            fail(err.localizedMessage ?: err.message ?: err.toString())
+                            fail(
+                                friendlyOnlineError(
+                                    err.message,
+                                    "Could not create the room — check your connection and try again.",
+                                ),
+                            )
                         }
                     }
             }
@@ -958,7 +1009,14 @@ class OnlineRoomManager(
                     currentData: DataSnapshot?,
                 ) {
                     if (error != null && isCurrent(gen)) {
-                        onEvent(OnlineRoomEvent.Error("Seat rollback failed: " + error.message))
+                        onEvent(
+                            OnlineRoomEvent.Error(
+                                friendlyOnlineError(
+                                    error.message,
+                                    "Seat rollback failed — please try joining again.",
+                                ),
+                            ),
+                        )
                     }
                 }
             })
@@ -1062,7 +1120,12 @@ class OnlineRoomManager(
                 ref.updateChildren(updates)
                     .addOnSuccessListener { succeed(assignedSeat, meta.hostSeat, meta.hostId) }
                     .addOnFailureListener { err ->
-                        fail(err.localizedMessage ?: err.message ?: err.toString())
+                        fail(
+                            friendlyOnlineError(
+                                err.message,
+                                "Could not join the room — check the code and your connection, then try again.",
+                            ),
+                        )
                     }
                 return@fetchRoomMeta
             }
@@ -1254,7 +1317,12 @@ class OnlineRoomManager(
                                 }
                             }
                             .addOnFailureListener { err ->
-                                fail(err.localizedMessage ?: err.message ?: err.toString())
+                                fail(
+                                    friendlyOnlineError(
+                                        err.message,
+                                        "Could not join the room — check the code and your connection, then try again.",
+                                    ),
+                                )
                             }
                     }
                 })
@@ -2352,7 +2420,16 @@ class OnlineRoomManager(
                 if (!isCurrent(gen)) return
                 val finalHost = currentData?.getValue(String::class.java)
                 if (error != null || (!committed && finalHost != newHostId)) {
-                    if (error != null) onEvent(OnlineRoomEvent.Error("Host migration failed: " + error.message))
+                    if (error != null) {
+                        onEvent(
+                            OnlineRoomEvent.Error(
+                                friendlyOnlineError(
+                                    error.message,
+                                    "Host migration failed — please try rejoining the room.",
+                                ),
+                            ),
+                        )
+                    }
                     onResult(false, null, emptyList())
                     return
                 }

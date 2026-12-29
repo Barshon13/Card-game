@@ -2,6 +2,8 @@ package com.barshon.dak.network
 
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.barshon.dak.BuildConfig
 import com.google.firebase.FirebaseApp
@@ -13,6 +15,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Privacy-light usage stats, crash reports and user feedback for the
@@ -61,35 +64,127 @@ object StatsReporter {
     private const val MAX_STACK_CHARS = 6_000
     private const val MAX_MESSAGE_CHARS = 500
 
+    /** Queued crashes older than this are dropped, not uploaded stale. */
+    private const val CRASH_QUEUE_TTL_MS = 7L * 24 * 60 * 60 * 1000
+
+    /** A queued crash file larger than this is corrupt/hostile: drop it. */
+    private const val MAX_CRASH_FILE_BYTES = 64L * 1024
+
+    /** Auth/write callbacks that never arrive must not wedge callers. */
+    private const val AUTH_TIMEOUT_MS = 15_000L
+
+    /** Auth (above) plus the write itself; see [increment]. */
+    private const val INCREMENT_TIMEOUT_MS = 30_000L
+    private const val FEEDBACK_TIMEOUT_MS = 15_000L
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // In-flight daily-counter increments, so a flag that is only set
+    // on success (below) cannot double-count while its write is
+    // still pending, and the match cap counts pending writes too.
+    private val pendingIncrements = mutableSetOf<String>()
+    private var pendingMatchIncrements = 0
+
     private fun today(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
-    /** Runs [block] once a Firebase user (anonymous is fine) exists. */
-    private fun withAuth(context: Context, block: () -> Unit) {
+    /**
+     * Runs [block] once a Firebase user (anonymous is fine) exists.
+     * Exactly one of [block]/[onFailure] runs: if sign-in never calls
+     * back, [AUTH_TIMEOUT_MS] settles as failure and a late sign-in
+     * success is ignored instead of writing twice / after the caller
+     * already gave up.
+     */
+    private fun withAuth(
+        context: Context,
+        onFailure: () -> Unit = {},
+        block: () -> Unit,
+    ) {
+        val settled = AtomicBoolean(false)
+        fun failOnce() {
+            if (settled.compareAndSet(false, true)) runCatching(onFailure)
+        }
+        val timeout = Runnable {
+            Log.w(TAG, "anonymous sign-in timed out; reset")
+            failOnce()
+        }
+        mainHandler.postDelayed(timeout, AUTH_TIMEOUT_MS)
         runCatching {
             if (FirebaseApp.getApps(context).isEmpty()) {
                 FirebaseApp.initializeApp(context)
             }
             val auth = FirebaseAuth.getInstance()
             if (auth.currentUser != null) {
-                block()
+                mainHandler.removeCallbacks(timeout)
+                if (settled.compareAndSet(false, true)) {
+                    runCatching(block).onFailure { runCatching(onFailure) }
+                }
             } else {
                 auth.signInAnonymously()
-                    .addOnSuccessListener { runCatching(block) }
+                    .addOnSuccessListener {
+                        mainHandler.removeCallbacks(timeout)
+                        if (settled.compareAndSet(false, true)) {
+                            runCatching(block).onFailure { runCatching(onFailure) }
+                        }
+                    }
                     .addOnFailureListener { e ->
+                        mainHandler.removeCallbacks(timeout)
                         Log.w(TAG, "anonymous sign-in failed: ${e.message}")
+                        failOnce()
                     }
             }
-        }.onFailure { Log.w(TAG, "stats init failed: ${it.message}") }
+        }.onFailure {
+            mainHandler.removeCallbacks(timeout)
+            Log.w(TAG, "stats init failed: ${it.message}")
+            failOnce()
+        }
     }
 
-    private fun increment(context: Context, field: String) {
-        withAuth(context) {
+    /**
+     * Increments one daily counter for [day] (captured by the caller,
+     * so a write landing after midnight still counts the right day).
+     * [onSuccess] runs only after the write is acknowledged — local
+     * "already counted" flags are set there, never optimistically, so
+     * a failed/offline write is retried on a later launch/match
+     * instead of being silently lost. [onFailure] runs exactly once
+     * on auth failure/timeout/write failure.
+     */
+    private fun increment(
+        context: Context,
+        field: String,
+        day: String,
+        onSuccess: () -> Unit = {},
+        onFailure: () -> Unit = {},
+    ) {
+        val settled = AtomicBoolean(false)
+        fun succeedOnce() {
+            if (settled.compareAndSet(false, true)) runCatching(onSuccess)
+        }
+        fun failOnce() {
+            if (settled.compareAndSet(false, true)) runCatching(onFailure)
+        }
+        // The write itself can also hang without a callback; bound it
+        // the same way so pending-increment guards always clear.
+        val timeout = Runnable {
+            Log.w(TAG, "stats increment $field timed out; reset")
+            failOnce()
+        }
+        mainHandler.postDelayed(timeout, INCREMENT_TIMEOUT_MS)
+        withAuth(context, onFailure = {
+            mainHandler.removeCallbacks(timeout)
+            failOnce()
+        }) {
             FirebaseDatabase.getInstance(DATABASE_URL)
-                .getReference("stats/daily/${today()}/$field")
+                .getReference("stats/daily/$day/$field")
                 .setValue(ServerValue.increment(1))
+                .addOnSuccessListener {
+                    mainHandler.removeCallbacks(timeout)
+                    succeedOnce()
+                }
                 .addOnFailureListener { e ->
+                    mainHandler.removeCallbacks(timeout)
                     Log.w(TAG, "stats increment $field failed: ${e.message}")
+                    failOnce()
                 }
         }
     }
@@ -104,13 +199,45 @@ object StatsReporter {
         runCatching {
             val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val day = today()
-            if (!prefs.getBoolean(KEY_FIRST_OPEN_DONE, false)) {
-                prefs.edit().putBoolean(KEY_FIRST_OPEN_DONE, true).apply()
-                increment(appContext, "firstOpens")
+            // Flags are written only on acknowledged success: setting
+            // them before the write lost the count forever whenever
+            // the write failed (offline first launch). Pending guards
+            // stop a repeat call double-counting while in flight.
+            if (!prefs.getBoolean(KEY_FIRST_OPEN_DONE, false) &&
+                synchronized(pendingIncrements) { pendingIncrements.add("firstOpens") }
+            ) {
+                increment(
+                    appContext, "firstOpens", day,
+                    onSuccess = {
+                        synchronized(pendingIncrements) {
+                            pendingIncrements.remove("firstOpens")
+                        }
+                        prefs.edit().putBoolean(KEY_FIRST_OPEN_DONE, true).apply()
+                    },
+                    onFailure = {
+                        synchronized(pendingIncrements) {
+                            pendingIncrements.remove("firstOpens")
+                        }
+                    },
+                )
             }
-            if (prefs.getString(KEY_LAST_OPEN_DAY, null) != day) {
-                prefs.edit().putString(KEY_LAST_OPEN_DAY, day).apply()
-                increment(appContext, "opens")
+            if (prefs.getString(KEY_LAST_OPEN_DAY, null) != day &&
+                synchronized(pendingIncrements) { pendingIncrements.add("opens:$day") }
+            ) {
+                increment(
+                    appContext, "opens", day,
+                    onSuccess = {
+                        synchronized(pendingIncrements) {
+                            pendingIncrements.remove("opens:$day")
+                        }
+                        prefs.edit().putString(KEY_LAST_OPEN_DAY, day).apply()
+                    },
+                    onFailure = {
+                        synchronized(pendingIncrements) {
+                            pendingIncrements.remove("opens:$day")
+                        }
+                    },
+                )
             }
         }.onFailure { Log.w(TAG, "reportOpen failed: ${it.message}") }
         flushPendingCrashes(appContext)
@@ -127,12 +254,37 @@ object StatsReporter {
             } else {
                 0
             }
-            if (count >= MAX_MATCHES_PER_DAY) return
-            prefs.edit()
-                .putString(KEY_MATCH_DAY, day)
-                .putInt(KEY_MATCH_COUNT, count + 1)
-                .apply()
-            increment(appContext, "matches")
+            // Cap counts acknowledged + still-pending writes; the
+            // persisted count itself advances only on success, so a
+            // failed write neither loses the match nor burns cap.
+            val pending = synchronized(pendingIncrements) { pendingMatchIncrements }
+            if (count + pending >= MAX_MATCHES_PER_DAY) return
+            synchronized(pendingIncrements) { pendingMatchIncrements++ }
+            increment(
+                appContext, "matches", day,
+                onSuccess = {
+                    synchronized(pendingIncrements) {
+                        pendingMatchIncrements =
+                            (pendingMatchIncrements - 1).coerceAtLeast(0)
+                    }
+                    // Re-read: other matches may have landed meanwhile.
+                    val current = if (prefs.getString(KEY_MATCH_DAY, null) == day) {
+                        prefs.getInt(KEY_MATCH_COUNT, 0)
+                    } else {
+                        0
+                    }
+                    prefs.edit()
+                        .putString(KEY_MATCH_DAY, day)
+                        .putInt(KEY_MATCH_COUNT, current + 1)
+                        .apply()
+                },
+                onFailure = {
+                    synchronized(pendingIncrements) {
+                        pendingMatchIncrements =
+                            (pendingMatchIncrements - 1).coerceAtLeast(0)
+                    }
+                },
+            )
         }.onFailure { Log.w(TAG, "reportMatch failed: ${it.message}") }
     }
 
@@ -202,8 +354,13 @@ object StatsReporter {
             val dir = File(context.filesDir, CRASH_DIR)
             if (!dir.exists()) dir.mkdirs()
             val existing = dir.listFiles()?.sortedBy { it.name } ?: emptyList()
+            // Expired queue entries are dropped, never uploaded stale.
+            val cutoffMs = System.currentTimeMillis() - CRASH_QUEUE_TTL_MS
+            existing.filter { it.lastModified() in 1 until cutoffMs }
+                .forEach { it.delete() }
             // Keep only the newest few; a crash loop must not fill disk.
-            existing.dropLast(MAX_QUEUED_CRASHES - 1).forEach { it.delete() }
+            existing.filter { it.exists() }
+                .dropLast(MAX_QUEUED_CRASHES - 1).forEach { it.delete() }
             val stack = buildString {
                 appendLine(throwable.toString())
                 throwable.stackTrace.forEach { appendLine("    at $it") }
@@ -235,10 +392,19 @@ object StatsReporter {
     /** Uploads queued crash reports; deletes each only after success. */
     fun flushPendingCrashes(context: Context) {
         val appContext = context.applicationContext
+        val cutoffMs = System.currentTimeMillis() - CRASH_QUEUE_TTL_MS
         val files = runCatching {
             File(appContext.filesDir, CRASH_DIR)
                 .listFiles()?.sortedBy { it.name } ?: emptyList()
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList()).filter { file ->
+            // Expiry + size bound before any read: a crash queued
+            // weeks ago (or a corrupt oversized file) is dropped
+            // instead of uploaded / read whole into memory.
+            val keep = file.length() in 1..MAX_CRASH_FILE_BYTES &&
+                (file.lastModified() == 0L || file.lastModified() >= cutoffMs)
+            if (!keep) runCatching { file.delete() }
+            keep
+        }
         if (files.isEmpty()) return
         withAuth(appContext) {
             val ref = FirebaseDatabase.getInstance(DATABASE_URL)
@@ -246,15 +412,24 @@ object StatsReporter {
             files.forEach { file ->
                 runCatching {
                     val json = JSONObject(file.readText())
+                    // A timestamp past the TTL (file mtime can be
+                    // refreshed by a copy/restore) also expires.
+                    val crashAtMs = json.optLong("timestamp")
+                    if (crashAtMs in 1 until cutoffMs) {
+                        runCatching { file.delete() }
+                        return@runCatching
+                    }
+                    // Re-cap every field on upload: the queue file is
+                    // on-disk input, not trusted to still be bounded.
                     val payload = mapOf<String, Any?>(
-                        "timestamp" to json.optLong("timestamp"),
+                        "timestamp" to crashAtMs,
                         "appVersionCode" to json.optInt("appVersionCode"),
-                        "appVersionName" to json.optString("appVersionName"),
-                        "deviceModel" to json.optString("deviceModel"),
-                        "androidVersion" to json.optString("androidVersion"),
-                        "exceptionClass" to json.optString("exceptionClass"),
-                        "message" to json.optString("message"),
-                        "stackTrace" to json.optString("stackTrace"),
+                        "appVersionName" to json.optString("appVersionName").take(40),
+                        "deviceModel" to json.optString("deviceModel").take(80),
+                        "androidVersion" to json.optString("androidVersion").take(40),
+                        "exceptionClass" to json.optString("exceptionClass").take(200),
+                        "message" to json.optString("message").take(MAX_MESSAGE_CHARS),
+                        "stackTrace" to json.optString("stackTrace").take(MAX_STACK_CHARS),
                     )
                     ref.push().setValue(payload)
                         .addOnSuccessListener { runCatching { file.delete() } }
@@ -321,10 +496,11 @@ object StatsReporter {
             "appVersionName" to BuildConfig.VERSION_NAME,
             "read" to false,
         )
-        var completed = false
+        val completed = AtomicBoolean(false)
+        var timeout: Runnable? = null
         fun finish(result: FeedbackResult) {
-            if (completed) return
-            completed = true
+            if (!completed.compareAndSet(false, true)) return
+            timeout?.let { mainHandler.removeCallbacks(it) }
             if (result == FeedbackResult.Sent) {
                 prefs.edit()
                     .putString(KEY_FEEDBACK_DAY, day)
@@ -334,6 +510,14 @@ object StatsReporter {
             }
             onResult(result)
         }
+        // Timeout/reset: auth or the write never calling back must
+        // still deliver exactly one result (the UI waits on it) and
+        // must not consume the daily rate-limit allowance. A late
+        // success after the timeout no-ops on the completed guard.
+        timeout = Runnable {
+            Log.w(TAG, "feedback send timed out; reset")
+            finish(FeedbackResult.Failed)
+        }.also { mainHandler.postDelayed(it, FEEDBACK_TIMEOUT_MS) }
         runCatching {
             if (FirebaseApp.getApps(appContext).isEmpty()) {
                 FirebaseApp.initializeApp(appContext)

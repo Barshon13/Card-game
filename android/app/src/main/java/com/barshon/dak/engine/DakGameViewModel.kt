@@ -226,7 +226,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private val lastBotReactionAtMs = mutableMapOf<SeatId, Long>()
     private var quickChatCounter = 1L
     private var swapRequestCounter = 1L
-    private val ignoredQuickChatIds = java.util.Collections.synchronizedSet(HashSet<String>())
+    // Own online quick-chat IDs to swallow on echo. Insertion-ordered
+    // and bounded (see sendQuickChat): an echo that never arrives
+    // must not accumulate IDs for the whole process.
+    private val ignoredQuickChatIds =
+        java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+    @Volatile private var lastQuickChatSentElapsedMs: Long = 0L
+    private val lastQuickChatReceivedElapsedBySeat = mutableMapOf<SeatId, Long>()
     private val hostStateSeq = AtomicLong(0L)
     private val hostMoveSeq = AtomicLong(0L)
     @Volatile private var lastAppliedStateSeq = 0L
@@ -1250,7 +1256,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             val app = getApplication<Application>()
             val newAvatarBase64: String? = withContext(Dispatchers.IO) {
                 when {
-                    customAvatarBitmap != null -> AvatarStorage.saveCustomAvatarBitmap(app, customAvatarBitmap)
+                    // Null = save failed on disk: keep the previous
+                    // avatar instead of adopting an unpersisted one.
+                    customAvatarBitmap != null ->
+                        AvatarStorage.saveCustomAvatarBitmap(app, customAvatarBitmap)
+                            ?: _uiState.value.localAvatarBase64
                     removeCustomPhoto -> {
                         AvatarStorage.deleteCustomAvatar(app)
                         null
@@ -1375,6 +1385,22 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val digits = OnlineProtocol.normalizeRoomCode(rawCode)
         if (!OnlineProtocol.isValidRoomCode(digits)) return
         _uiState.update { curr ->
+            // TITLE/lobby only: an invite link (any app can fire one)
+            // must never mutate room state mid-match or while already
+            // in a lobby/room — the old unconditional copy flipped
+            // isHost/channel/join code under a live game, and the
+            // MainActivity consumer discarding the pending code after
+            // TITLE did not undo that mutation. The lobby modal lives
+            // over TITLE, so TITLE + not-connected/not-busy is the
+            // only state an invite may load into.
+            if (curr.phase != GamePhase.TITLE ||
+                curr.privateRoom.isConnected ||
+                curr.privateRoom.isBusy ||
+                curr.privateRoom.isNearbyHosting ||
+                curr.privateRoom.isNearbyScanning
+            ) {
+                return@update curr
+            }
             curr.copy(
                 pendingInviteRoomCode = digits,
                 privateRoom = curr.privateRoom.copy(
@@ -6864,7 +6890,15 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                             packet.seat
                         }
                         if (senderSeat != null && senderSeat != _uiState.value.localSeat) {
-                            showSeatReaction(senderSeat, packet.text)
+                            // Receiver gate (Bluetooth has no manager-level
+                            // one): a modified peer cannot spam reactions.
+                            val nowElapsed = SystemClock.elapsedRealtime()
+                            val lastReceived =
+                                lastQuickChatReceivedElapsedBySeat[senderSeat] ?: 0L
+                            if (nowElapsed - lastReceived >= 800L) {
+                                lastQuickChatReceivedElapsedBySeat[senderSeat] = nowElapsed
+                                showSeatReaction(senderSeat, packet.text)
+                            }
                         }
                     }
                     is DakPacketCodec.ClientPacket.RematchVote -> {
@@ -9925,11 +9959,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun sendQuickChat(text: String) {
-        val cleanText = text.trim()
+        val cleanText = text.trim().take(64)
         if (cleanText.isEmpty()) return
         val curr = _uiState.value
         val room = curr.privateRoom
         if (curr.matchMode != MatchMode.PRIVATE || !room.isConnected) return
+        // Sender gate for BOTH channels (online manager also gates at
+        // 1s, but only after the local reaction already showed, and
+        // Bluetooth had none): a dropped send must not show locally
+        // as if peers received it.
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed - lastQuickChatSentElapsedMs < 1_000L) return
+        lastQuickChatSentElapsedMs = nowElapsed
         sfx.haptic(8)
         val localSeat = curr.localSeat
         showSeatReaction(localSeat, cleanText)
@@ -9937,7 +9978,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             PrivateChannel.ONLINE_ROOM -> {
                 if (OnlineProtocol.isValidRoomCode(room.roomCode)) {
                     val chatId = "${onlineId()}_${System.currentTimeMillis()}_${quickChatCounter++}"
-                    ignoredQuickChatIds.add(chatId)
+                    synchronized(ignoredQuickChatIds) {
+                        ignoredQuickChatIds.add(chatId)
+                        // Bound: evict oldest echoes that never arrived.
+                        while (ignoredQuickChatIds.size > 64) {
+                            val oldest = ignoredQuickChatIds.iterator()
+                            if (!oldest.hasNext()) break
+                            oldest.next()
+                            oldest.remove()
+                        }
+                    }
                     onlineRoomManager.sendQuickChat(room.roomCode, chatId, cleanText)
                 }
             }

@@ -316,16 +316,131 @@ data class RemoteAdConfig(
             )
 
         /**
-         * Sponsor image/click URLs are https-only: cleartext is blocked
-         * by the manifest anyway, so an http sponsor URL could only ever
-         * fail (image) or downgrade the click. Pure JVM parsing so the
-         * rule is unit-testable.
+         * Sponsor image/click URLs: https-only, public destination only.
+         * There is deliberately NO host allowlist (a sponsor may live on
+         * any public host), so the checks below are what stop a hostile
+         * or compromised remote config from pointing the image fetch /
+         * click at the device or LAN: cleartext, userinfo (phishing
+         * lookalike + credential leak), any explicit port other than
+         * 443, single-label / internal-suffix hostnames, and IP literals
+         * that are not global unicast (loopback, private, link-local,
+         * CGNAT, multicast, reserved, documentation, IPv4-mapped /
+         * tunnelling IPv6, and inet_aton spellings such as `127.1`,
+         * `0177.0.0.1`, `0x7f000001` that resolvers still honour).
+         * Pure JVM parsing so the rule is unit-testable. Residual: a
+         * public hostname that resolves (or rebinds) to a private
+         * address is not detectable here without DNS + pinning.
          */
         fun isSafeHttpsUrl(raw: String?): Boolean {
             val trimmed = raw?.trim().orEmpty()
             if (trimmed.isEmpty() || trimmed.length > 2048) return false
+            if (trimmed.any { it <= ' ' || it == '\\' || it.code == 127 }) return false
             val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
-            return uri.scheme?.lowercase() == "https" && !uri.host.isNullOrBlank()
+            if (uri.scheme?.lowercase() != "https") return false
+            if (uri.userInfo != null || uri.rawAuthority?.contains('@') == true) return false
+            if (uri.port != -1 && uri.port != 443) return false
+            val host = uri.host?.lowercase()?.removeSurrounding("[", "]").orEmpty()
+            if (host.isBlank() || '%' in host) return false
+            return if (':' in host) isPublicIpv6Literal(host) else isPublicHostnameOrIpv4(host)
+        }
+
+        private fun isPublicHostnameOrIpv4(host: String): Boolean {
+            val name = host.removeSuffix(".")
+            if (name.isBlank()) return false
+            val labels = name.split('.')
+            if (labels.any { it.isEmpty() }) return false
+            fun isNumericLabel(label: String): Boolean =
+                label.all { it.isDigit() } ||
+                    (label.length > 2 && label.startsWith("0x") &&
+                        label.drop(2).all { it.isDigit() || it in 'a'..'f' })
+            if (labels.all(::isNumericLabel)) {
+                // IP-literal spelling: only canonical dotted-quad decimal
+                // (no leading zeros = no octal ambiguity) may pass, and
+                // only if it is global unicast. `127.1`, `2130706433`,
+                // `0x7f.0.0.1` etc. are rejected outright.
+                if (labels.size != 4) return false
+                val octets = labels.map { label ->
+                    if (label.length > 1 && label.startsWith("0")) return false
+                    label.toIntOrNull()?.takeIf { it in 0..255 } ?: return false
+                }
+                return isPublicIpv4(octets)
+            }
+            // WHATWG "ends in a number" hosts are IP-parse attempts, not names.
+            if (isNumericLabel(labels.last())) return false
+            // Single-label names (localhost, intranet, router) never pass.
+            if (labels.size < 2) return false
+            val internalSuffixes = setOf(
+                "localhost", "local", "internal", "intranet", "home",
+                "lan", "corp", "onion", "invalid", "test", "example",
+            )
+            return labels.last() !in internalSuffixes
+        }
+
+        private fun isPublicIpv4(o: List<Int>): Boolean {
+            val (a, b) = o[0] to o[1]
+            return when {
+                a == 0 || a == 10 || a == 127 -> false // software / private / loopback
+                a == 100 && b in 64..127 -> false // CGNAT 100.64.0.0/10
+                a == 169 && b == 254 -> false // link-local
+                a == 172 && b in 16..31 -> false // private
+                a == 192 && b == 0 -> false // 192.0.0.0/24 + TEST-NET-1 192.0.2.0/24
+                a == 192 && b == 88 && o[2] == 99 -> false // deprecated 6to4 relay
+                a == 192 && b == 168 -> false // private
+                a == 198 && b in 18..19 -> false // benchmarking 198.18.0.0/15
+                a == 198 && b == 51 && o[2] == 100 -> false // TEST-NET-2
+                a == 203 && b == 0 && o[2] == 113 -> false // TEST-NET-3
+                a >= 224 -> false // multicast + reserved + broadcast
+                else -> true
+            }
+        }
+
+        private fun isPublicIpv6Literal(host: String): Boolean {
+            val halves = host.split("::")
+            if (halves.size > 2) return false
+            fun parseSide(side: String): List<Int>? {
+                if (side.isEmpty()) return emptyList()
+                val parts = side.split(':')
+                val groups = mutableListOf<Int>()
+                for ((index, part) in parts.withIndex()) {
+                    if ('.' in part) {
+                        // Embedded IPv4 tail counts as two groups; it is
+                        // only ever accepted inside a global prefix below
+                        // (IPv4-mapped/compatible forms fail the /3 check).
+                        if (index != parts.lastIndex) return null
+                        val octets = part.split('.').map {
+                            it.toIntOrNull()?.takeIf { v -> v in 0..255 } ?: return null
+                        }
+                        if (octets.size != 4) return null
+                        groups += (octets[0] shl 8) or octets[1]
+                        groups += (octets[2] shl 8) or octets[3]
+                    } else {
+                        if (part.isEmpty() || part.length > 4) return null
+                        groups += part.toIntOrNull(16) ?: return null
+                    }
+                }
+                return groups
+            }
+            val head = parseSide(halves[0]) ?: return false
+            val groups = if (halves.size == 2) {
+                val tail = parseSide(halves[1]) ?: return false
+                if (head.size + tail.size >= 8) return false
+                head + List(8 - head.size - tail.size) { 0 } + tail
+            } else {
+                if (head.size != 8) return false
+                head
+            }
+            // Global unicast 2000::/3 only: excludes loopback,
+            // unspecified, ULA, link-local, multicast, IPv4-mapped.
+            if (groups[0] !in 0x2000..0x3fff) return false
+            return when {
+                groups[0] == 0x2001 && groups[1] == 0x0000 -> false // Teredo
+                groups[0] == 0x2001 && groups[1] == 0x0002 && groups[2] == 0 -> false // benchmarking
+                groups[0] == 0x2001 && groups[1] == 0x0db8 -> false // documentation
+                groups[0] == 0x2001 && (groups[1] shr 4) == 0x002 -> false // ORCHIDv2 /28
+                groups[0] == 0x2002 -> false // 6to4 (embeds an IPv4)
+                groups[0] == 0x3fff && (groups[1] shr 12) == 0 -> false // documentation /20
+                else -> true
+            }
         }
     }
 }
@@ -468,7 +583,7 @@ object RemoteAdsManager {
 
     /**
      * Applies the persisted last-known-good config, if any. Call once early
-     * in startup (before consent/ads init). With no cache this is a no-op
+     * in startup (before ads init). With no cache this is a no-op
      * and the all-off defaults stay in effect until the first fetch resolves.
      */
     fun initialize(context: Context) {
@@ -559,21 +674,36 @@ object RemoteAdsManager {
      * Config seeded with the current (cached or all-off default) config; if
      * that also yields nothing explicit, the current config is kept as-is.
      */
-    suspend fun fetchConfig(context: Context? = null): RemoteAdConfig {
+    /**
+     * [bypassReuseWindow] is for foreground resume: the 5-minute reuse
+     * window is right for in-session callers, but a process returning
+     * from the background must not sit on a kill-switch/force-update
+     * config fetched minutes ago just because it is still "recent".
+     * Callers gate the bypass on [configAgeMs] so rapid resume cycles
+     * (dialogs, rotation) do not refetch every time.
+     */
+    suspend fun fetchConfig(
+        context: Context? = null,
+        bypassReuseWindow: Boolean = false,
+    ): RemoteAdConfig {
         if (context != null) initialize(context)
         // Backstop: even if a stage misbehaves past its own cap, the
         // mutex is released and the current config is kept instead of
         // locking config (kill-switch/force-update) process-wide.
         return withTimeoutOrNull(OVERALL_FETCH_TIMEOUT_MS) {
-            fetchConfigLocked(context)
+            fetchConfigLocked(context, bypassReuseWindow)
         } ?: _config.value
     }
 
-    private suspend fun fetchConfigLocked(context: Context?): RemoteAdConfig {
+    private suspend fun fetchConfigLocked(
+        context: Context?,
+        bypassReuseWindow: Boolean = false,
+    ): RemoteAdConfig {
         return fetchMutex.withLock {
             val startGeneration = currentConfigGeneration()
             val now = SystemClock.elapsedRealtime()
-            if (_configLoaded.value &&
+            if (!bypassReuseWindow &&
+                _configLoaded.value &&
                 lastSuccessfulFetchElapsedMs > 0L &&
                 now - lastSuccessfulFetchElapsedMs < FETCH_REUSE_WINDOW_MS
             ) {
@@ -765,52 +895,84 @@ object RemoteAdsManager {
     suspend fun fetchAdImageBitmap(imageUrl: String): Bitmap? = withContext(Dispatchers.IO) {
         if (!RemoteAdConfig.isSafeHttpsUrl(imageUrl)) return@withContext null
         runCatching {
-            val conn = (URL(imageUrl.trim()).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-            }
-            try {
-                if (conn.responseCode !in 200..299) return@runCatching null
-                val contentLength = conn.contentLength
-                if (contentLength > MAX_IMAGE_BYTES) return@runCatching null
-                val bytes = conn.inputStream.use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        total += read
-                        if (total > MAX_IMAGE_BYTES) return@runCatching null
-                        out.write(buf, 0, read)
+            // Redirects are followed manually (max 3 hops) and every hop
+            // is revalidated: automatic following would let a public
+            // sponsor URL bounce the fetch to http or a private/LAN
+            // address that isSafeHttpsUrl rejected as the first URL.
+            var currentUrl = imageUrl.trim()
+            var bytes: ByteArray? = null
+            var hops = 0
+            while (bytes == null) {
+                val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    instanceFollowRedirects = false
+                }
+                try {
+                    when (conn.responseCode) {
+                        in 200..299 -> {
+                            if (conn.contentLength > MAX_IMAGE_BYTES) {
+                                return@runCatching null
+                            }
+                            bytes = conn.inputStream.use { input ->
+                                val out = java.io.ByteArrayOutputStream()
+                                val buf = ByteArray(8192)
+                                var total = 0
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    total += read
+                                    if (total > MAX_IMAGE_BYTES) return@runCatching null
+                                    out.write(buf, 0, read)
+                                }
+                                out.toByteArray()
+                            }
+                        }
+                        301, 302, 303, 307, 308 -> {
+                            if (++hops > 3) return@runCatching null
+                            val location = conn.getHeaderField("Location")
+                                ?: return@runCatching null
+                            val next = runCatching {
+                                java.net.URI(currentUrl).resolve(location.trim()).toString()
+                            }.getOrNull() ?: return@runCatching null
+                            if (!RemoteAdConfig.isSafeHttpsUrl(next)) {
+                                return@runCatching null
+                            }
+                            currentUrl = next
+                        }
+                        else -> return@runCatching null
                     }
-                    out.toByteArray()
+                } finally {
+                    conn.disconnect()
                 }
-                // Bounds before pixels: a sponsor image is remote input.
-                // Reject absurd dimensions (>4096px) outright and sample
-                // accepted images to <=1024px so decode cannot OOM.
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                if (bounds.outWidth !in 1..4096 || bounds.outHeight !in 1..4096) {
-                    return@runCatching null
-                }
-                val opts = BitmapFactory.Options().apply {
-                    inSampleSize = AvatarLimits.sampleSizeForMaxEdge(
-                        bounds.outWidth,
-                        bounds.outHeight,
-                        1024,
-                    )
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            } finally {
-                conn.disconnect()
             }
+            val imageBytes = bytes ?: return@runCatching null
+            // Bounds before pixels: a sponsor image is remote input.
+            // Reject absurd dimensions (>4096px) outright and sample
+            // accepted images to <=1024px so decode cannot OOM.
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+            if (bounds.outWidth !in 1..4096 || bounds.outHeight !in 1..4096) {
+                return@runCatching null
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = AvatarLimits.sampleSizeForMaxEdge(
+                    bounds.outWidth,
+                    bounds.outHeight,
+                    1024,
+                )
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, opts)
         }.getOrNull()
     }
 
+    /**
+     * Click-time revalidation: the ONLY sponsor click path. Callers must
+     * not open [clickUrl] themselves — a config cached/parsed earlier is
+     * rechecked against the current rules at the moment of the tap.
+     */
     fun openSponsorLink(context: Context, clickUrl: String) {
         if (!RemoteAdConfig.isSafeHttpsUrl(clickUrl)) return
         runCatching {
@@ -895,7 +1057,8 @@ object RemoteAdsManager {
             updateMessage = updateMessage,
             title = obj.optString("title", "").trim().take(60),
             subtitle = obj.optString("subtitle", "").trim().take(90),
-            // Sponsor URLs are https-only; anything else drops to blank.
+            // Sponsor URLs must pass isSafeHttpsUrl (https, public host,
+            // no userinfo/non-443 port); anything else drops to blank.
             imageUrl = obj.optString("imageUrl", "").trim()
                 .takeIf { RemoteAdConfig.isSafeHttpsUrl(it) }.orEmpty(),
             clickUrl = obj.optString("clickUrl", "").trim()
