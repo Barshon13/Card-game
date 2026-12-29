@@ -77,3 +77,15 @@ and init failures.
   `AD_ID` permission stays declared.
 - Target audience stays 18+; no child-directed treatment is set on
   either network.
+
+
+## v50 update (2026-12-29)
+
+Unity rewarded ads ran up to ~180 seconds on Barshon's phone, so
+fullscreen placements (interstitial + rewarded) now load **Vungle
+first, Unity fallback**; banner stays Unity-first. The order is
+remote-controlled by `fullscreenVungleFirst` in `remote-ads.json`
+(default `true`, also preserved by Dak Admin Save) — set it to
+`false` to return to Unity-first fullscreen without a new build.
+If Vungle init hangs, fullscreen preload falls back to Unity after
+8 seconds instead of waiting forever.
