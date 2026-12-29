@@ -661,6 +661,28 @@ private fun AdminHome(auth: FirebaseAuth) {
             status = "✗ Force (min) latest-এর চেয়ে বড় হতে পারে না"
             return
         }
+        if (config.minRequiredVersionCode > 100000 || config.latestVersionCode > 100000 ||
+            config.playLiveVersionCode !in 1..100000
+        ) {
+            status = "✗ Force/latest/Play-live 1..100000-এর মধ্যে হতে হবে"
+            return
+        }
+        if (config.announcementStartAt > 0L && config.announcementEndAt > 0L &&
+            config.announcementEndAt <= config.announcementStartAt
+        ) {
+            status = "✗ ঘোষণার শেষ সময় শুরুর পরে হতে হবে"
+            return
+        }
+        val placementPattern = Regex("^([A-Za-z0-9_-]{1,64})?$")
+        if (listOf(
+                config.unityBannerPlacement, config.unityInterstitialPlacement,
+                config.unityRewardedPlacement, config.vungleBannerPlacement,
+                config.vungleInterstitialPlacement, config.vungleRewardedPlacement,
+            ).any { !placementPattern.matches(it.trim()) }
+        ) {
+            status = "✗ Placement ID শুধু A-Z a-z 0-9 _ - (সর্বোচ্চ 64) হতে পারে, নয়তো খালি রাখো"
+            return
+        }
         // Version safety: Force above the Play-live version locks out
         // every older install with no update to take. Confirm first.
         if (!forceConfirmed && config.playLiveVersionCode in 1 until config.minRequiredVersionCode) {
@@ -1561,7 +1583,7 @@ private fun RoomsTab(
         val expiredCount = rooms.count { it.expiresAt in 1..now }
         if (expiredCount > 0) {
             OutlinedButton(onClick = onCloseExpired) {
-                Text("🧹 মেয়াদ-শেষ $expiredCountটা রুম বন্ধ করো", color = Danger)
+                Text("🧹 মেয়াদ-শেষ ${expiredCount}টা রুম বন্ধ করো", color = Danger)
             }
         }
         if (rooms.isEmpty()) Text("কোনো রুম নেই।", color = Muted)

@@ -41,6 +41,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
@@ -281,6 +282,77 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     private var lastClientActionElapsedMs: Long = 0L
     private var resumeCheckInFlight: Boolean = false
 
+    /**
+     * Session generation guard (v51): every private-room session
+     * (online create/join/rejoin, Bluetooth host/discovery) begins a
+     * new generation; teardown ([disconnectPrivateRoom]/[returnToHome])
+     * invalidates it. Async closures capture their generation and
+     * no-op if it is no longer current, and the manager-registered
+     * callbacks (constructed once in init) only run while a session of
+     * their channel is live — a late callback from a torn-down room
+     * can never clobber Home, an offline match or the next room.
+     */
+    private val sessionGeneration = AtomicLong(0L)
+    @Volatile private var activeSessionChannel: PrivateChannel? = null
+
+    /** Single-flight create/join/host/discovery/rejoin start. */
+    private val sessionStartInFlight = AtomicBoolean(false)
+
+    /** Single-flight private-match start (double-tap deal guard). */
+    private val startMatchInFlight = AtomicBoolean(false)
+
+    /** Round already settled by [finishRound]; cleared on [startRound]. */
+    @Volatile private var finishedRoundKey: String? = null
+
+    private fun beginSession(channel: PrivateChannel): Long {
+        activeSessionChannel = channel
+        return sessionGeneration.incrementAndGet()
+    }
+
+    private fun isCurrentSession(generation: Long, channel: PrivateChannel): Boolean =
+        generation == sessionGeneration.get() && activeSessionChannel == channel
+
+    private fun isSessionLive(channel: PrivateChannel): Boolean =
+        activeSessionChannel == channel
+
+    private fun invalidateSession() {
+        activeSessionChannel = null
+        sessionStartInFlight.set(false)
+        startMatchInFlight.set(false)
+        sessionGeneration.incrementAndGet()
+    }
+
+    /**
+     * Claims the single-flight session start; false = a start is
+     * already in flight and this tap must not tear it down. A watchdog
+     * releases the claim if the manager never calls back, so the user
+     * can retry instead of being locked out for the process.
+     */
+    private fun claimSessionStart(): Boolean =
+        sessionStartInFlight.compareAndSet(false, true)
+
+    /**
+     * Begins the claimed session after the starter's teardown of the
+     * previous room (which clears the claim): re-arms the single-flight
+     * flag under the new generation and releases it if the manager
+     * never calls back, so the user can retry instead of being locked
+     * out for the process. Returns the session generation to capture
+     * in the starter's async callbacks.
+     */
+    private fun beginSessionStart(channel: PrivateChannel): Long {
+        val generation = beginSession(channel)
+        sessionStartInFlight.set(true)
+        viewModelScope.launch {
+            delay(45_000L)
+            if (isCurrentSession(generation, channel) &&
+                !_uiState.value.privateRoom.isConnected
+            ) {
+                sessionStartInFlight.set(false)
+            }
+        }
+        return generation
+    }
+
     private data class OfflineUndoSnapshot(
         val uiState: DakUiState,
         val pureState: PureGameState,
@@ -298,13 +370,23 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     init {
         onlineRoomManager = OnlineRoomManager(
             context = application,
-            onStateReceived = { publicJson -> handleRemotePublicState(publicJson) },
-            onPrivateHandReceived = { handJson -> handleRemotePrivateHand(handJson) },
+            onStateReceived = { publicJson ->
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    handleRemotePublicState(publicJson)
+                }
+            },
+            onPrivateHandReceived = { handJson ->
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    handleRemotePrivateHand(handJson)
+                }
+            },
             onPacketReceived = { senderUid, packetJson ->
-                handleIncomingPacket(packetJson, senderUid = senderUid)
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    handleIncomingPacket(packetJson, senderUid = senderUid)
+                }
             },
             onLobbyPlayersChanged = { players, presence, avatars, playerIdsBySeat, botSeats, hostSeat, hostId, teamX, teamY, format ->
-                handleOnlineLobbySync(
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) handleOnlineLobbySync(
                     players = players,
                     presence = presence,
                     avatars = avatars,
@@ -317,9 +399,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     format = format,
                 )
             },
-            onMoveAdded = { seq, moveJson -> handleAuthorityMoveJson(seq, moveJson) },
+            onMoveAdded = { seq, moveJson ->
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    handleAuthorityMoveJson(seq, moveJson)
+                }
+            },
             onRoomStatusChanged = { status ->
-                if (status == "PLAYING" && _uiState.value.phase == GamePhase.TITLE && !isActiveMultiplayerHost()) {
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM) &&
+                    status == "PLAYING" && _uiState.value.phase == GamePhase.TITLE && !isActiveMultiplayerHost()) {
                     val code = _uiState.value.privateRoom.roomCode
                     if (OnlineProtocol.isValidRoomCode(code)) {
                         prefsRepo.saveActiveOnlineSessionSync(
@@ -333,7 +420,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onSwapRequestReceived = { req ->
-                _uiState.update { curr ->
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) _uiState.update { curr ->
                     if (curr.phase != GamePhase.TITLE) {
                         curr.copy(privateRoom = curr.privateRoom.copy(pendingSwapRequest = null))
                     } else {
@@ -342,21 +429,41 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onHostMigrated = { newHostId, newHostSeat ->
-                handleObservedHostMigration(newHostId, newHostSeat)
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    handleObservedHostMigration(newHostId, newHostSeat)
+                }
             },
             onQuickChatReceived = { chatId, seat, text ->
-                if (!ignoredQuickChatIds.remove(chatId)) {
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM) &&
+                    !ignoredQuickChatIds.remove(chatId)
+                ) {
                     showSeatReaction(seat, text)
                 }
             },
             onScreenshotAlertReceived = { alertId, username, ts ->
-                showScreenshotAlertBanner(alertId, username, ts)
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    showScreenshotAlertBanner(alertId, username, ts)
+                }
             },
-            onRoomDismissed = { reason -> handleMatchDismissed(reason) },
-            onVersionMismatch = { msg -> handleVersionMismatch(msg) },
-            onActionRejected = { json -> handleActionRejectedJson(json) },
+            onRoomDismissed = { reason ->
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    handleMatchDismissed(reason)
+                }
+            },
+            onVersionMismatch = { msg ->
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    handleVersionMismatch(msg)
+                }
+            },
+            onActionRejected = { json ->
+                if (isSessionLive(PrivateChannel.ONLINE_ROOM)) {
+                    handleActionRejectedJson(json)
+                }
+            },
             onIdentityResolved = { uid -> onlinePlayerId = uid },
             onError = { err ->
+                if (!isSessionLive(PrivateChannel.ONLINE_ROOM)) return@OnlineRoomManager
+                sessionStartInFlight.set(false)
                 pendingAckTimeoutJob?.cancel()
                 val rollback = optimisticRollbackState
                 optimisticRollbackState = null
@@ -378,6 +485,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         nearbyBluetoothManager = NearbyBluetoothManager(
             context = application,
             onHostFound = { endpointId, hostName ->
+                if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return@NearbyBluetoothManager
                 if (awaitingNearbyReconnect && hostName == nearbyHostName) {
                     awaitingNearbyReconnect = false
                     connectToNearbyHost(NearbyDiscoveredHost(endpointId, hostName))
@@ -397,6 +505,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onHostLost = { endpointId ->
+                if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return@NearbyBluetoothManager
                 _uiState.update { curr ->
                     curr.copy(
                         privateRoom = curr.privateRoom.copy(
@@ -406,6 +515,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onPeerConnected = { endpointId, peerName ->
+                if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return@NearbyBluetoothManager
+                val generation = sessionGeneration.get()
                 val room = _uiState.value.privateRoom
                 if (room.isHost) {
                     val count = nearbyBluetoothManager.connectedCount
@@ -466,13 +577,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     viewModelScope.launch {
                         repeat(8) {
                             delay(2_000L)
-                            if (remoteSeatAssigned || nearbyHostEndpointId != endpointId) return@launch
+                            if (!isCurrentSession(generation, PrivateChannel.BLUETOOTH_NEARBY) ||
+                                remoteSeatAssigned || nearbyHostEndpointId != endpointId
+                            ) return@launch
                             nearbyBluetoothManager.broadcastJson(helloJson)
                         }
                     }
                 }
             },
             onPeerDisconnected = { endpointId ->
+                if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return@NearbyBluetoothManager
                 val lostSeat = nearbyEndpointBySeat.entries.firstOrNull { it.value == endpointId }?.key
                 if (lostSeat != null) {
                     nearbyEndpointBySeat.remove(lostSeat)
@@ -561,8 +675,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             },
-            onPacketReceived = { endpointId, json -> handlePeerJson(json, senderEndpointId = endpointId) },
+            onPacketReceived = { endpointId, json ->
+                if (isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) {
+                    handlePeerJson(json, senderEndpointId = endpointId)
+                }
+            },
             onConnectionApprovalRequested = { endpointId, peerName, digits ->
+                if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return@NearbyBluetoothManager
                 if (pendingNearbyApprovals.none { it.endpointId == endpointId }) {
                     pendingNearbyApprovals.addLast(PendingNearbyApproval(endpointId, peerName, digits))
                 }
@@ -581,7 +700,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onAuthenticationDigits = { peerName, digits ->
-                if (digits.isNotBlank()) {
+                if (isSessionLive(PrivateChannel.BLUETOOTH_NEARBY) && digits.isNotBlank()) {
                     _uiState.update { curr ->
                         curr.copy(
                             privateRoom = curr.privateRoom.copy(
@@ -592,6 +711,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onDiscoveryTimeout = {
+                if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return@NearbyBluetoothManager
+                sessionStartInFlight.set(false)
                 awaitingNearbyReconnect = false
                 _uiState.update { curr ->
                     curr.copy(
@@ -611,7 +732,8 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 // disconnected rejoining guests repeatedly). The seat
                 // itself is still gated by the reclaim token.
                 val st = _uiState.value
-                st.privateRoom.isHost &&
+                isSessionLive(PrivateChannel.BLUETOOTH_NEARBY) &&
+                    st.privateRoom.isHost &&
                     st.phase != GamePhase.TITLE &&
                     st.phase != GamePhase.MATCH_OVER &&
                     remoteHumanSeats.any { seat ->
@@ -620,6 +742,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     }
             },
             onLatencyMeasured = { endpointId, rttMs ->
+                if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return@NearbyBluetoothManager
                 val state = _uiState.value
                 val seat = if (state.privateRoom.isHost) {
                     nearbyEndpointBySeat.entries.firstOrNull { it.value == endpointId }?.key
@@ -631,6 +754,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onError = { err ->
+                if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return@NearbyBluetoothManager
+                sessionStartInFlight.set(false)
+                nearbyConnectingEndpointId = null
                 _uiState.update { curr ->
                     curr.copy(
                         privateRoom = curr.privateRoom.copy(
@@ -850,20 +976,29 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     hasCheckedPendingOnlineSession = true
                     val pending = prefsRepo.getActiveOnlineSessionSync() ?: prefs.activeOnlineSession
                     if (pending != null && OnlineProtocol.isValidRoomCode(pending.roomCode) && _uiState.value.phase == GamePhase.TITLE) {
+                        val generationAtCheck = sessionGeneration.get()
                         onlineRoomManager.checkRoomActive(
                             code = pending.roomCode,
                             playerId = onlineId(),
                         ) { isActive, status, isDismissed, reason, seat, hostId, _, outcome ->
+                            if (generationAtCheck != sessionGeneration.get()) {
+                                return@checkRoomActive
+                            }
                             if (outcome == OnlineProtocol.RoomCheckOutcome.UNKNOWN) {
                                 // Transient auth/network failure: keep the
                                 // saved session and retry shortly.
                                 viewModelScope.launch {
                                     delay(20_000L)
-                                    if (_uiState.value.phase != GamePhase.TITLE) return@launch
+                                    if (generationAtCheck != sessionGeneration.get() ||
+                                        _uiState.value.phase != GamePhase.TITLE
+                                    ) return@launch
                                     onlineRoomManager.checkRoomActive(
                                         code = pending.roomCode,
                                         playerId = onlineId(),
                                     ) { active2, status2, dismissed2, reason2, seat2, hostId2, _, outcome2 ->
+                                        if (generationAtCheck != sessionGeneration.get()) {
+                                            return@checkRoomActive
+                                        }
                                         when {
                                             outcome2 ==
                                                 OnlineProtocol.RoomCheckOutcome.UNKNOWN ->
@@ -957,11 +1092,17 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val codeToCheck = connectedOnlineCode ?: savedSession?.roomCode?.takeIf { OnlineProtocol.isValidRoomCode(it) } ?: return
 
         resumeCheckInFlight = true
+        val generationAtCheck = sessionGeneration.get()
         onlineRoomManager.checkRoomActive(
             code = codeToCheck,
             playerId = onlineId(),
         ) { isActive, status, isDismissed, reason, seat, hostId, _, outcome ->
             resumeCheckInFlight = false
+            // User left/started something else while the check ran:
+            // never rejoin or dismiss over the newer session.
+            if (generationAtCheck != sessionGeneration.get()) {
+                return@checkRoomActive
+            }
             val latest = _uiState.value
             if (outcome == OnlineProtocol.RoomCheckOutcome.UNKNOWN) {
                 // Keep the saved session; a later resume retries.
@@ -1386,6 +1527,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         if (curr.matchMode != MatchMode.OFFLINE || curr.hasUsedOfflineRewardedUndo) return false
         sfx.hapticTurnOrReveal()
         cancelActiveJobs()
+        finishedRoundKey = null
         offlineUndoSnapshot = null
         _pureState.value = snap.pureState
         deckQueue = snap.deckQueue.toMutableList()
@@ -1932,7 +2074,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
+        if (!claimSessionStart()) return
         disconnectPrivateRoom(keepInputs = true)
+        val generation = beginSessionStart(PrivateChannel.ONLINE_ROOM)
         val curr = _uiState.value
         val room = curr.privateRoom
         val hostName = curr.localPlayerName.trim()
@@ -1963,6 +2107,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             teamXName = room.teamXName,
             teamYName = room.teamYName,
             onCreated = { code ->
+                if (!isCurrentSession(generation, PrivateChannel.ONLINE_ROOM)) {
+                    return@createRoom
+                }
+                sessionStartInFlight.set(false)
                 prefsRepo.saveActiveOnlineSessionSync(
                     roomCode = code,
                     playerId = onlineId(),
@@ -2030,7 +2178,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
+        if (!claimSessionStart()) return
         disconnectPrivateRoom(keepInputs = true)
+        val generation = beginSessionStart(PrivateChannel.ONLINE_ROOM)
         val cleanCode = OnlineProtocol.normalizeRoomCode(codeInput)
         val currSnapshot = _uiState.value
         val playerName = currSnapshot.localPlayerName.ifBlank { "Friend" }
@@ -2056,6 +2206,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             playerName = playerName,
             avatarBase64 = localAvatarB64,
             onJoined = { assignedSeat, hostSeat, hostId ->
+                if (!isCurrentSession(generation, PrivateChannel.ONLINE_ROOM)) {
+                    return@joinRoom
+                }
+                sessionStartInFlight.set(false)
                 remoteSeatAssigned = true
                 val isActualHost = hostId == onlineId()
                 playerIdBySeat[assignedSeat] = onlineId()
@@ -2112,8 +2266,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * 3. OFFLINE BLUETOOTH / NEARBY (Google Nearby Connections P2P_STAR): Host starts advertising.
      */
     fun startNearbyHost() {
+        if (!claimSessionStart()) return
         sfx.haptic(14)
         disconnectPrivateRoom(keepInputs = true)
+        val generation = beginSessionStart(PrivateChannel.BLUETOOTH_NEARBY)
         val curr = _uiState.value
         val hostName = curr.localPlayerName.ifBlank { "DAK Host" }
         val format = curr.privateRoom.format
@@ -2147,6 +2303,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
 
         nearbyBluetoothManager.startHosting(hostName = hostName) {
+            if (!isCurrentSession(generation, PrivateChannel.BLUETOOTH_NEARBY)) {
+                return@startHosting
+            }
+            sessionStartInFlight.set(false)
             val (seats, bots) = buildInitialHostSeats(SeatId.SOUTH, hostName, format, emptyMap())
             val presence = seats.keys.associateWith { true }
             _uiState.update { state ->
@@ -2182,8 +2342,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * 6. OFFLINE BLUETOOTH / NEARBY (Google Nearby Connections P2P_STAR): Client discovers nearby Hosts.
      */
     fun startNearbyDiscovery() {
+        val roomNow = _uiState.value.privateRoom
+        if (isSessionLive(PrivateChannel.BLUETOOTH_NEARBY) &&
+            roomNow.isNearbyScanning && !roomNow.isHost
+        ) return
+        if (!claimSessionStart()) return
         sfx.haptic(12)
         disconnectPrivateRoom(keepInputs = true)
+        val generation = beginSessionStart(PrivateChannel.BLUETOOTH_NEARBY)
         _uiState.update {
             it.copy(
                 privateRoom = it.privateRoom.copy(
@@ -2201,6 +2367,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
 
         nearbyBluetoothManager.startDiscovery {
+            if (!isCurrentSession(generation, PrivateChannel.BLUETOOTH_NEARBY)) {
+                return@startDiscovery
+            }
+            sessionStartInFlight.set(false)
             _uiState.update { state ->
                 state.copy(
                     privateRoom = state.privateRoom.copy(
@@ -2218,11 +2388,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
      * 7. OFFLINE BLUETOOTH / NEARBY: Client taps a discovered Host to connect (1-tap).
      */
     fun connectToNearbyHost(host: NearbyDiscoveredHost) {
+        if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return
         if (nearbyConnectingEndpointId != null) return
+        val generation = sessionGeneration.get()
         nearbyConnectingEndpointId = host.endpointId
         viewModelScope.launch {
             delay(25_000L)
-            if (nearbyConnectingEndpointId == host.endpointId &&
+            if (isCurrentSession(generation, PrivateChannel.BLUETOOTH_NEARBY) &&
+                nearbyConnectingEndpointId == host.endpointId &&
                 !_uiState.value.privateRoom.isConnected
             ) {
                 nearbyConnectingEndpointId = null
@@ -2284,6 +2457,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val room = _uiState.value.privateRoom
         if (room.channel != PrivateChannel.BLUETOOTH_NEARBY || room.isHost) return
         if (room.isNearbyScanning) return
+        if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) {
+            beginSession(PrivateChannel.BLUETOOTH_NEARBY)
+        }
+        val generation = sessionGeneration.get()
         sfx.haptic(12)
         awaitingNearbyReconnect = true
         _uiState.update { curr ->
@@ -2297,6 +2474,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         nearbyBluetoothManager.startDiscoveryForRejoin {
+            if (!isCurrentSession(generation, PrivateChannel.BLUETOOTH_NEARBY)) {
+                return@startDiscoveryForRejoin
+            }
             _uiState.update { state ->
                 state.copy(
                     privateRoom = state.privateRoom.copy(
@@ -2321,11 +2501,24 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Full session teardown (v51): invalidates the session generation
+     * first (every captured callback from this room no-ops from here),
+     * cancels every session job/queue, clears every per-session map
+     * and flag, stops both transports, and resets the room UI. Used by
+     * every starter (keepInputs = true, previous room only) and by
+     * [returnToHome]. Nothing from the old room may leak into Home,
+     * an offline match or the next room.
+     */
     fun disconnectPrivateRoom(keepInputs: Boolean = false) {
+        invalidateSession()
+        cancelActiveJobs()
         hostWatchdogJob?.cancel()
         hostWatchdogJob = null
         guestStaleWatchdogJob?.cancel()
         guestStaleWatchdogJob = null
+        guestAnimDrainJob?.cancel()
+        guestAnimDrainJob = null
         clearGuestInboundQueue()
         proxySeats.clear()
         disconnectGraceJobs.values.forEach { it.cancel() }
@@ -2334,7 +2527,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         peerOfflineDebounceJobs.clear()
         peerOfflineSinceElapsedMs.clear()
         pendingAckTimeoutJob?.cancel()
+        pendingAckTimeoutJob = null
         ignoredQuickChatIds.clear()
+        pendingNearbyApprovals.clear()
+        nearbyConnectingEndpointId = null
+        awaitingNearbyReconnect = false
         onlineRoomManager.disconnect()
         nearbyBluetoothManager.stopAll()
         peerSeatByPlayerId.clear()
@@ -2349,15 +2546,18 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         myBluetoothReclaimToken = null
         myBluetoothReclaimHostId = ""
         nearbyHostName = ""
-        prefsRepo.clearBluetoothReclaimSync()
         nearbyHostEndpointId = null
-        awaitingNearbyReconnect = false
+        prefsRepo.clearBluetoothReclaimSync()
         nearbyEndpointBySeat.clear()
         remoteHumanSeats.clear()
         playerIdBySeat.clear()
         avatarCache.clear()
         lastBroadcastHandSigBySeat.clear()
         pendingHandSigBySeat.clear()
+        lastRejectionSentMsBySeat.clear()
+        lastRejectionBroadcastMs = 0L
+        lastSnapshotSentMsBySeat.clear()
+        deckQueue.clear()
         remoteSeatAssigned = false
         optimisticRollbackState = null
         lastAppliedStateSeq = 0L
@@ -2368,6 +2568,20 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         lastHostActivityElapsedMs = 0L
         hostOfflineSinceElapsedMs = 0L
         migrationInFlight = false
+        migrationAttempts = 0
+        nextMigrationAttemptElapsedMs = 0L
+        authoritativeHandsKnown = true
+        gapDrainInProgress = false
+        lastResyncRequestElapsedMs = 0L
+        pendingSnapshotStateSeq = 0L
+        pendingSnapshotSinceElapsedMs = 0L
+        lastSnapshotHandVersionApplied = 0L
+        lastGuestPlayAppliedAtMs = 0L
+        adPausedTurnRemainingMs = null
+        adPausedTurnSeat = null
+        adPausedTurnPhase = null
+        resumeCheckInFlight = false
+        finishedRoundKey = null
         if (!keepInputs) {
             viewModelScope.launch { prefsRepo.clearActiveOnlineSession() }
         }
@@ -2407,7 +2621,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                     localSeat = SeatId.SOUTH,
                     botSeats = bots,
                     pendingSwapRequest = null,
+                    pendingNearbyApprovalEndpointId = null,
+                    pendingNearbyApprovalName = "",
+                    pendingNearbyApprovalDigits = "",
+                    nearbyReconnectAvailable = false,
+                    isVersionMismatchError = false,
                     roomCode = if (keepInputs) room.roomCode else "",
+                    joinCodeInput = if (keepInputs) room.joinCodeInput else "",
                     statusMessage = null,
                     errorMessage = null,
                     joinedSeats = seats,
@@ -2490,8 +2710,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         broadcastAuthoritativeStateIfNeeded()
+        val generation = sessionGeneration.get()
         disconnectGraceJobs[seat] = viewModelScope.launch {
             delay(graceMs)
+            if (generation != sessionGeneration.get() ||
+                activeSessionChannel == null
+            ) return@launch
             val curr = _uiState.value
             if (!isActiveMultiplayerHost() || curr.phase == GamePhase.TITLE || curr.phase == GamePhase.MATCH_OVER) return@launch
             if (curr.peerOnlineStatus[seat] == true) return@launch
@@ -2586,7 +2810,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handleMatchDismissed(reason: String) {
+        val generation = sessionGeneration.get()
         viewModelScope.launch {
+            // A dismissal queued before the user already left/restarted
+            // must not tear down the newer session.
+            if (generation != sessionGeneration.get()) return@launch
+            invalidateSession()
             prefsRepo.clearActiveOnlineSession()
             cancelActiveJobs()
             hostWatchdogJob?.cancel()
@@ -2600,10 +2829,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             peerOfflineDebounceJobs.clear()
             peerOfflineSinceElapsedMs.clear()
             pendingAckTimeoutJob?.cancel()
+            guestAnimDrainJob?.cancel()
+            guestAnimDrainJob = null
+            clearGuestInboundQueue()
+            pendingNearbyApprovals.clear()
+            nearbyConnectingEndpointId = null
+            awaitingNearbyReconnect = false
+            nearbyHostEndpointId = null
             onlineRoomManager.disconnect()
             nearbyBluetoothManager.stopAll()
             peerSeatByPlayerId.clear()
             pendingBluetoothSwaps.clear()
+            lastRejectionSentMsBySeat.clear()
+            lastSnapshotSentMsBySeat.clear()
             nearbyEndpointBySeat.clear()
             remoteHumanSeats.clear()
             playerIdBySeat.clear()
@@ -2669,7 +2907,13 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                         localSeat = SeatId.SOUTH,
                         botSeats = bots,
                         pendingSwapRequest = null,
+                        pendingNearbyApprovalEndpointId = null,
+                        pendingNearbyApprovalName = "",
+                        pendingNearbyApprovalDigits = "",
+                        nearbyReconnectAvailable = false,
+                        isVersionMismatchError = false,
                         roomCode = "",
+                        joinCodeInput = "",
                         statusMessage = null,
                         errorMessage = null,
                         joinedSeats = seats,
@@ -2686,7 +2930,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handleVersionMismatch(message: String) {
+        invalidateSession()
         pendingAckTimeoutJob?.cancel()
+        pendingNearbyApprovals.clear()
+        nearbyConnectingEndpointId = null
+        awaitingNearbyReconnect = false
         optimisticRollbackState = null
         prefsRepo.clearActiveOnlineSessionSync()
         _uiState.update { curr ->
@@ -2723,7 +2971,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun rejoinSavedOnlineSessionFor(session: SavedOnlineSession) {
+        if (!claimSessionStart()) return
         clearGuestInboundQueue()
+        val generation = beginSessionStart(PrivateChannel.ONLINE_ROOM)
         val playerName = _uiState.value.localPlayerName.ifBlank { "Friend" }
         _uiState.update { it.copy(rejoinPromptSession = null) }
 
@@ -2749,7 +2999,14 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
             playerName = playerName,
             avatarBase64 = _uiState.value.localAvatarBase64,
         ) { payload ->
+            if (!isCurrentSession(generation, PrivateChannel.ONLINE_ROOM)) {
+                return@rejoinRoom
+            }
+            sessionStartInFlight.set(false)
             viewModelScope.launch(bgCodecDispatcher) {
+                if (!isCurrentSession(generation, PrivateChannel.ONLINE_ROOM)) {
+                    return@launch
+                }
                 remoteHumanSeats.clear()
                 lastBroadcastHandSigBySeat.clear()
                 val mySeat = payload.localSeat
@@ -3215,8 +3472,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
 
     private fun schedulePendingAckWatchdog() {
         pendingAckTimeoutJob?.cancel()
+        val generation = sessionGeneration.get()
         pendingAckTimeoutJob = viewModelScope.launch {
             delay(4_000L)
+            if (generation != sessionGeneration.get() ||
+                activeSessionChannel == null
+            ) return@launch
             if (isRemoteClient() && _uiState.value.isWaitingForHostAck) {
                 val rollback = optimisticRollbackState
                 optimisticRollbackState = null
@@ -3250,6 +3511,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         teamY: String,
         format: PrivateFormat,
     ) {
+        if (!isSessionLive(PrivateChannel.ONLINE_ROOM)) return
         val currState = _uiState.value
         val mySeatNow = playerIdsBySeat.entries.firstOrNull { it.value == onlineId() }?.key
             ?: currState.localSeat
@@ -3376,6 +3638,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handlePeerJson(json: String, senderEndpointId: String?) {
+        if (!isSessionLive(PrivateChannel.BLUETOOTH_NEARBY)) return
         // BT decode cap: a Nearby BYTES payload can never legitimately
         // exceed the transport cap; drop anything larger before parsing
         // (name/avatar/card-list caps are applied at their use sites).
@@ -3388,16 +3651,50 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         val moveType = obj.optString("t")
         val type = obj.optString("type")
         if (!BluetoothProtocol.isPacketAllowedForRole(roomNow.isHost, type, moveType)) return
-        // Sender must be an endpoint we actually seated (host side) or the
-        // host endpoint we connected to (guest side). JoinHello is the one
-        // exception: it is how a guest gets seated, after host approval.
-        if (senderEndpointId != null && type != "JOIN_HELLO" && type != "JOIN") {
-            val knownSender = if (roomNow.isHost) {
-                senderEndpointId in nearbyEndpointBySeat.values
+        // Mismatched-sender rejection (v51), whenever the endpoint is
+        // known: host side the sender must be the endpoint seated at
+        // the seat/playerId the packet claims (a seated guest cannot
+        // bid/play/chat/swap as another seat, and a JoinHello cannot
+        // claim a playerId already seated on a different endpoint);
+        // guest side the sender must be the host endpoint we connected
+        // to. JoinHello from an unseated endpoint stays allowed: it is
+        // how a guest gets seated, after host approval + token gate.
+        if (senderEndpointId != null) {
+            if (roomNow.isHost) {
+                val senderSeat = nearbyEndpointBySeat.entries
+                    .firstOrNull { it.value == senderEndpointId }?.key
+                if (type == "JOIN_HELLO" || type == "JOIN") {
+                    val claimedPlayerId = obj.optString("playerId").trim()
+                    val claimedSeat = peerSeatByPlayerId[claimedPlayerId]
+                    val claimedEndpoint = claimedSeat?.let { nearbyEndpointBySeat[it] }
+                    if (claimedEndpoint != null && claimedEndpoint != senderEndpointId) {
+                        return
+                    }
+                    if (senderSeat != null && claimedPlayerId.isNotBlank() &&
+                        playerIdBySeat[senderSeat]?.let { it != claimedPlayerId } == true
+                    ) return
+                } else {
+                    if (senderSeat == null) return
+                    val claimedSeat = when (type) {
+                        "SWAP_RESPONSE" -> obj.optString("toSeat")
+                        "SWAP_REQUEST", "MOVE_SEAT" -> obj.optString("fromSeat")
+                        else -> obj.optString("seat")
+                    }
+                    if (claimedSeat.isNotBlank() && claimedSeat != senderSeat.name) {
+                        return
+                    }
+                    val claimedPlayerId = obj.optString("playerId").trim()
+                        .ifBlank { obj.optString("fromPlayerId").trim() }
+                    if (claimedPlayerId.isNotBlank() &&
+                        playerIdBySeat[senderSeat]?.let { it != claimedPlayerId } == true
+                    ) return
+                }
             } else {
-                nearbyHostEndpointId == null || senderEndpointId == nearbyHostEndpointId
+                val knownHostEndpoint = nearbyHostEndpointId
+                if (knownHostEndpoint != null && senderEndpointId != knownHostEndpoint) {
+                    return
+                }
             }
-            if (!knownSender) return
         }
         // Fast path: AuthorityMove compact packet uses `"t"` field
         if (moveType.isNotBlank()) {
@@ -3693,6 +3990,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     // ---- Serial guest inbound queue / snapshot resync / stale watchdog ----
 
     private fun enqueueGuestInbound(event: GuestInbound, front: Boolean = false) {
+        if (activeSessionChannel == null) return
         var overflowed = false
         synchronized(guestInboundLock) {
             if (guestInboundQueue.size >= 512) {
@@ -3723,6 +4021,12 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 if (next == null) guestInboundDrainJob = null
                 next
             } ?: return
+            // Queued under a torn-down session: drop, never apply onto
+            // Home/offline/the next room.
+            if (activeSessionChannel == null) {
+                clearGuestInboundQueue()
+                return
+            }
             paceGuestInbound(event)
             when (event) {
                 is GuestInbound.Move ->
@@ -6329,7 +6633,11 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         senderEndpointId: String? = null,
         senderUid: String? = null,
     ) {
+        val generation = sessionGeneration.get()
         viewModelScope.launch(bgCodecDispatcher) {
+            if (generation != sessionGeneration.get() ||
+                activeSessionChannel == null
+            ) return@launch
             val decodedPacket = DakSyncCodec.decodeClientPacket(packetJson) ?: return@launch
             val packetTs = DakSyncCodec.extractClientPacketTs(packetJson)
             val clientSeq = runCatching { JSONObject(packetJson).optLong("seq", 0L) }.getOrDefault(0L)
@@ -6391,6 +6699,9 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             withContext(Dispatchers.Main.immediate) {
+                if (generation != sessionGeneration.get() ||
+                    activeSessionChannel == null
+                ) return@withContext
                 when (packet) {
                     is DakSyncCodec.ClientPacket.JoinHello -> {
                         val curr = _uiState.value
@@ -7943,6 +8254,19 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun startPrivateMatch() {
+        // Single-flight start: only from the lobby, only once. A
+        // double-tap previously re-dealt (new seed) over the first
+        // deal and re-marked the match started.
+        if (_uiState.value.phase != GamePhase.TITLE) return
+        if (!startMatchInFlight.compareAndSet(false, true)) return
+        try {
+            startPrivateMatchLocked()
+        } finally {
+            startMatchInFlight.set(false)
+        }
+    }
+
+    private fun startPrivateMatchLocked() {
         sfx.haptic(16)
         val curr = _uiState.value
         val room = curr.privateRoom
@@ -8007,6 +8331,16 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun startNextRound() {
+        if (isRemoteClient() || _uiState.value.phase != GamePhase.ROUND_SUMMARY) return
+        if (!startMatchInFlight.compareAndSet(false, true)) return
+        try {
+            startNextRoundLocked()
+        } finally {
+            startMatchInFlight.set(false)
+        }
+    }
+
+    private fun startNextRoundLocked() {
         if (isRemoteClient() || _uiState.value.phase != GamePhase.ROUND_SUMMARY) return
         sfx.haptic(14)
         val curr = _uiState.value
@@ -8149,29 +8483,20 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         // fire after the match is gone, then clear transient round state.
         cancelActiveJobs()
         sfx.stopAllSounds()
-        hostWatchdogJob?.cancel()
-        hostWatchdogJob = null
-        guestStaleWatchdogJob?.cancel()
-        guestStaleWatchdogJob = null
-        proxySeats.clear()
-        disconnectGraceJobs.values.forEach { it.cancel() }
-        disconnectGraceJobs.clear()
-        pendingAckTimeoutJob?.cancel()
+        // Full teardown on EVERY Home exit (v51), not only from a
+        // private match: a lobby/scan/connect attempt that never became
+        // PRIVATE, or session remnants after an involuntary disconnect,
+        // must not keep transports, jobs, approvals or a live session
+        // generation running behind Home. disconnectPrivateRoom
+        // invalidates the generation and clears all of it.
+        disconnectPrivateRoom(keepInputs = false)
         optimisticRollbackState = null
         offlineUndoSnapshot = null
         deckQueue.clear()
-        lastAppliedStateSeq = 0L
-        lastAppliedMoveSeq = 0L
-        lastAppliedPrivateHandVersion = 0L
-        remoteSeatAssigned = false
-        hostMoveSeq.set(0L)
-        hostClockOffsetMs = 0L
         hasRecordedCurrentMatchStats = false
         lostTrumpTrickInCurrentMatch = false
         statsRecordedForRound = 0
-        if (_uiState.value.matchMode == MatchMode.PRIVATE) {
-            disconnectPrivateRoom(keepInputs = false)
-        }
+        finishedRoundKey = null
         _uiState.update {
             it.copy(
                 phase = GamePhase.TITLE,
@@ -8220,7 +8545,10 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
                 dealFlights = emptyList(),
                 selectedCardId = null,
                 screenshotAlert = null,
+                peerOnlineStatus = emptyMap(),
                 peerDisconnectDeadlinesMs = emptyMap(),
+                peerPingMs = emptyMap(),
+                remoteHumanSeats = emptySet(),
             )
         }
     }
@@ -8270,6 +8598,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         keepHistory: Boolean,
     ) {
         cancelActiveJobs()
+        finishedRoundKey = null
         lastBroadcastHandSigBySeat.clear()
         roundCardMemory.reset()
         offlineUndoSnapshot = null
@@ -9290,6 +9619,21 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
         pureRoundEnded: DomainEvent.RoundEnded? = null,
     ) {
         val snap = _uiState.value
+        // Single-flight/idempotent finish: a duplicate call (trick
+        // resolution + checkpoint replay) must not double-count the
+        // round score, history or stats. Phase guard covers the
+        // settled state; the key covers a same-round re-entry before
+        // the summary phase is observed. Cleared by startRound and
+        // by the offline rewarded undo restore.
+        if (snap.phase == GamePhase.ROUND_SUMMARY ||
+            snap.phase == GamePhase.MATCH_OVER ||
+            snap.phase == GamePhase.TITLE
+        ) return
+        val roundKey = "${snap.matchMode}:${snap.roundNumber}:" +
+            "${snap.roundHistory.size}:${snap.cumulativePoints[TeamId.X] ?: 0}:" +
+            "${snap.cumulativePoints[TeamId.Y] ?: 0}"
+        if (finishedRoundKey == roundKey) return
+        finishedRoundKey = roundKey
         val callingTeam = snap.highestBidder?.team ?: TeamId.X
         val bid = snap.highestBid ?: 7
         val tricksX = snap.roundTricksWon[TeamId.X] ?: 0
@@ -9822,6 +10166,7 @@ class DakGameViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
+        invalidateSession()
         super.onCleared()
         sfx.release()
         cancelActiveJobs()

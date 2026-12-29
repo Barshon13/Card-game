@@ -147,6 +147,10 @@ class NearbyBluetoothManager(
     private val endpointSendChannels = ConcurrentHashMap<String, Channel<ByteArray>>()
     private val endpointLastSeenElapsedMs = ConcurrentHashMap<String, Long>()
     @Volatile private var isHostRole: Boolean = false
+    // Guest: the ONLY endpoint we tapped (connectToHost). Any other
+    // initiator is rejected, never auto-accepted (a nearby stranger
+    // could otherwise connect to a discovering guest and inject packets).
+    @Volatile private var expectedGuestEndpointId: String? = null
     @Volatile private var hostAdvertisedName: String = ""
     @Volatile private var isAdvertising: Boolean = false
     private var pingLoopJob: Job? = null
@@ -231,6 +235,9 @@ class NearbyBluetoothManager(
 
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
+            // Mismatched/unknown sender: only connected (host-approved or
+            // tapped-host) endpoints may deliver payloads.
+            if (endpointId !in connectedEndpoints) return
             if (payload.type != Payload.Type.BYTES) return
             val bytes = payload.asBytes() ?: return
             endpointLastSeenElapsedMs[endpointId] = SystemClock.elapsedRealtime()
@@ -267,7 +274,15 @@ class NearbyBluetoothManager(
 
     /** Host decision for a pending guest (see [onConnectionApprovalRequested]). */
     fun respondToConnectionApproval(endpointId: String, approved: Boolean) {
-        pendingApprovals.remove(endpointId)?.cancel()
+        // Strict: only an endpoint actually awaiting approval can be
+        // accepted through here; anything else is rejected outright.
+        val approvalJob = pendingApprovals.remove(endpointId)
+        if (approvalJob == null) {
+            pendingEndpointNames.remove(endpointId)
+            runCatching { clientOrNull?.rejectConnection(endpointId) }
+            return
+        }
+        approvalJob.cancel()
         if (approved) {
             acceptEndpoint(endpointId)
         } else {
@@ -315,6 +330,12 @@ class NearbyBluetoothManager(
                     info.endpointName,
                     runCatching { info.authenticationDigits }.getOrDefault(""),
                 )
+            } else if (endpointId != expectedGuestEndpointId) {
+                // Guest side, but NOT the host we tapped: reject the
+                // mismatched initiator instead of auto-accepting it.
+                pendingEndpointNames.remove(endpointId)
+                runCatching { clientOrNull?.rejectConnection(endpointId) }
+                android.util.Log.w("DakNearby", "Rejected unexpected initiator $endpointId")
             } else {
                 // Guest side: we tapped this host ourselves. Surface the
                 // authentication digits so the player can confirm they
@@ -329,6 +350,28 @@ class NearbyBluetoothManager(
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
             pendingApprovals.remove(endpointId)?.cancel()
+            val expected = expectedGuestEndpointId
+            if (!isHostRole && expected != null && endpointId == expected) {
+                expectedGuestEndpointId = null
+            }
+            if (result.status.isSuccess &&
+                ((!isHostRole && endpointId != expected) ||
+                    (isHostRole && endpointId !in pendingEndpointNames))
+            ) {
+                // Success for an endpoint we never tapped (guest) or never
+                // approved/auto-approved (host): drop it, do not register.
+                pendingEndpointNames.remove(endpointId)
+                runCatching { clientOrNull?.disconnectFromEndpoint(endpointId) }
+                return
+            }
+            if (!result.status.isSuccess &&
+                ((!isHostRole && endpointId != expected) ||
+                    (isHostRole && endpointId !in pendingEndpointNames))
+            ) {
+                // Rejected mismatched/unknown endpoint: no user error.
+                pendingEndpointNames.remove(endpointId)
+                return
+            }
             if (result.status.isSuccess) {
                 connectedEndpoints.add(endpointId)
                 endpointLastSeenElapsedMs[endpointId] = SystemClock.elapsedRealtime()
@@ -455,11 +498,15 @@ class NearbyBluetoothManager(
     fun connectToHost(playerName: String, endpointId: String) {
         val c = client() ?: return
         isHostRole = false
+        // Record the tapped endpoint BEFORE requesting: onConnectionInitiated
+        // auto-accepts this endpointId and no other.
+        expectedGuestEndpointId = endpointId
         c.requestConnection(
             playerName.ifBlank { "Friend" },
             endpointId,
             connectionLifecycleCallback,
         ).addOnFailureListener {
+            if (expectedGuestEndpointId == endpointId) expectedGuestEndpointId = null
             onError(it.message ?: "Connect request failed")
         }
     }
@@ -513,6 +560,7 @@ class NearbyBluetoothManager(
      * onDisconnected after a watchdog drop cannot notify twice.
      */
     private fun handleEndpointGone(endpointId: String) {
+        if (expectedGuestEndpointId == endpointId) expectedGuestEndpointId = null
         val wasConnected = connectedEndpoints.remove(endpointId)
         pendingEndpointNames.remove(endpointId)
         pendingApprovals.remove(endpointId)?.cancel()
@@ -552,6 +600,7 @@ class NearbyBluetoothManager(
     }
 
     fun disconnectEndpoint(endpointId: String) {
+        if (expectedGuestEndpointId == endpointId) expectedGuestEndpointId = null
         connectedEndpoints.remove(endpointId)
         pendingEndpointNames.remove(endpointId)
         pendingApprovals.remove(endpointId)?.cancel()
@@ -577,6 +626,7 @@ class NearbyBluetoothManager(
         endpointLastSeenElapsedMs.clear()
         connectedEndpoints.clear()
         pendingEndpointNames.clear()
+        expectedGuestEndpointId = null
         isHostRole = false
     }
 }

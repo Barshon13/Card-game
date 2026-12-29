@@ -449,6 +449,24 @@ object RemoteAdsManager {
 
     private val fetchMutex = Mutex()
 
+    /**
+     * Version gate for every config apply (v51). [fetchMutex] alone did
+     * not stop a stale writer overwriting a newer config: the startup
+     * cache read ([initialize]), the RTDB live listener and
+     * [updateConfigInternal] all applied outside it, and a slow fetch
+     * could land after the listener had already applied a newer admin
+     * config (and then persist the stale one as last-known-good).
+     * Every apply now runs under [configGate] and bumps
+     * [configGeneration]; a fetch captures the generation it started
+     * from and may only apply/persist if it is still current, and the
+     * cache may only apply onto generation 0 (nothing newer applied).
+     */
+    private val configGate = Any()
+    private var configGeneration: Long = 0L
+
+    private fun currentConfigGeneration(): Long =
+        synchronized(configGate) { configGeneration }
+
     /** Fire-and-forget scope for show-time staleness rechecks. */
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -468,8 +486,13 @@ object RemoteAdsManager {
      * and the all-off defaults stay in effect until the first fetch resolves.
      */
     fun initialize(context: Context) {
-        if (cacheLoadAttempted) return
-        cacheLoadAttempted = true
+        // Atomic claim + stale-cache gate: if a fetch/listener already
+        // applied a newer config (generation > 0), the persisted cache
+        // must never overwrite it, however late this call arrives.
+        synchronized(configGate) {
+            if (cacheLoadAttempted || configGeneration > 0L) return
+            cacheLoadAttempted = true
+        }
         val prefs = runCatching {
             context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull() ?: return
@@ -487,14 +510,47 @@ object RemoteAdsManager {
             fetchedAtMs,
             System.currentTimeMillis(),
         )
-        appliedCacheFetchedAtMs = if (effective === cached) fetchedAtMs else 0L
-        applyConfig(effective)
+        synchronized(configGate) {
+            if (configGeneration > 0L) return
+            appliedCacheFetchedAtMs = if (effective === cached) fetchedAtMs else 0L
+            applyConfigLocked(effective)
+        }
     }
 
-    private fun applyConfig(resolved: RemoteAdConfig) {
+    /** Caller must hold [configGate]. Bumps the generation. */
+    private fun applyConfigLocked(resolved: RemoteAdConfig) {
+        configGeneration++
         _config.value = resolved
         _configLoaded.value = true
         UpdateManager.syncFromRemoteAdConfig(resolved)
+    }
+
+    /** Unconditional newest apply (live listener / internal update). */
+    private fun applyConfig(resolved: RemoteAdConfig) {
+        synchronized(configGate) { applyConfigLocked(resolved) }
+    }
+
+    /**
+     * Applies [resolved] only if no newer config landed since
+     * [expectedGeneration] was captured; apply+persist are atomic
+     * under the gate so a stale fetch can neither overwrite nor
+     * persist over a newer listener config. Returns the config now
+     * in effect (the newer one when this write was dropped).
+     */
+    private fun applyConfigIfCurrent(
+        expectedGeneration: Long,
+        resolved: RemoteAdConfig,
+        persistContext: Context? = null,
+    ): RemoteAdConfig = synchronized(configGate) {
+        if (configGeneration != expectedGeneration) {
+            _config.value
+        } else {
+            applyConfigLocked(resolved)
+            if (persistContext != null) {
+                persistLastKnownGood(persistContext, resolved)
+            }
+            resolved
+        }
     }
 
     private fun persistLastKnownGood(context: Context?, resolved: RemoteAdConfig) {
@@ -529,6 +585,7 @@ object RemoteAdsManager {
 
     private suspend fun fetchConfigLocked(context: Context?): RemoteAdConfig {
         return fetchMutex.withLock {
+            val startGeneration = currentConfigGeneration()
             val now = SystemClock.elapsedRealtime()
             if (_configLoaded.value &&
                 lastSuccessfulFetchElapsedMs > 0L &&
@@ -542,9 +599,11 @@ object RemoteAdsManager {
                 if (adminFetched != null) {
                     lastSuccessfulFetchElapsedMs = SystemClock.elapsedRealtime()
                     appliedCacheFetchedAtMs = 0L
-                    applyConfig(adminFetched)
-                    persistLastKnownGood(context, adminFetched)
-                    return@withContext adminFetched
+                    // Dropped (returning the newer config) if the live
+                    // listener applied while this fetch was in flight.
+                    return@withContext applyConfigIfCurrent(
+                        startGeneration, adminFetched, context,
+                    )
                 }
                 // 2) GitHub remote-ads.json fallback, stage-capped so a
                 // trickling/hung response cannot hold the fetch mutex.
@@ -592,9 +651,7 @@ object RemoteAdsManager {
                 if (fetched != null) {
                     lastSuccessfulFetchElapsedMs = SystemClock.elapsedRealtime()
                     appliedCacheFetchedAtMs = 0L
-                    applyConfig(fetched)
-                    persistLastKnownGood(context, fetched)
-                    fetched
+                    applyConfigIfCurrent(startGeneration, fetched, context)
                 } else {
                     // GitHub unreachable: Remote Config may only turn ads
                     // further off and supply update-version fields (see
@@ -620,8 +677,9 @@ object RemoteAdsManager {
                     val fallback = runCatching {
                         UpdateManager.fetchFirebaseRemoteConfigFallback(base)
                     }.getOrDefault(base)
-                    applyConfig(fallback)
-                    fallback
+                    // Never persisted (see above) and never over a
+                    // newer listener config that landed mid-fetch.
+                    applyConfigIfCurrent(startGeneration, fallback)
                 }
             }
         }
@@ -669,8 +727,12 @@ object RemoteAdsManager {
                         val updated = parseAdminSnapshot(snap) ?: return
                         lastSuccessfulFetchElapsedMs = SystemClock.elapsedRealtime()
                         appliedCacheFetchedAtMs = 0L
-                        applyConfig(updated)
-                        persistLastKnownGood(context, updated)
+                        // Newest writer: apply+persist atomically so an
+                        // in-flight stale fetch cannot interleave.
+                        synchronized(configGate) {
+                            applyConfigLocked(updated)
+                            persistLastKnownGood(context, updated)
+                        }
                     }
 
                     override fun onCancelled(

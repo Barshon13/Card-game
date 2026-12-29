@@ -918,12 +918,17 @@ object DakSyncCodec {
 
         // Reconstruct deterministic counter-clockwise right-hand bidding order from dealerSeat
         val orderArr = obj.optJSONArray("biddingOrder")
-        val order = if (orderArr != null && orderArr.length() == 4) {
-            mutableListOf<SeatId>().apply {
-                for (i in 0 until orderArr.length()) {
-                    add(SeatId.valueOf(orderArr.getString(i)))
-                }
+        val parsedOrder = if (orderArr != null && orderArr.length() == 4) {
+            (0 until orderArr.length()).mapNotNull {
+                runCatching { SeatId.valueOf(orderArr.getString(it)) }.getOrNull()
             }
+        } else {
+            emptyList()
+        }
+        // Duplicate/invalid seats are rejected: fall back to the
+        // deterministic order for this dealer.
+        val order = if (parsedOrder.size == 4 && parsedOrder.toSet().size == 4) {
+            parsedOrder
         } else {
             com.barshon.dak.engine.DakRulesAndAi.getOrderStartingRightOf(dealerSeat)
         }
@@ -1217,7 +1222,7 @@ object DakSyncCodec {
             currentBidderIndex = currentBidderIndex,
             currentBidderSeat = parsedBidderSeat,
             bids = bidsMap,
-            highestBid = if (!obj.has("highestBid") || obj.isNull("highestBid")) null else obj.optInt("highestBid"),
+            highestBid = if (!obj.has("highestBid") || obj.isNull("highestBid")) null else obj.optInt("highestBid").coerceIn(0, 10),
             highestBidder = obj.optString("highestBidder").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
             activeTurnSeat = activeTurnSeat,
             trickNumber = trickNumber,
@@ -1227,12 +1232,12 @@ object DakSyncCodec {
             currentTrickPlays = plays,
             trickResolution = trickRes,
             roundTricksWon = mapOf(
-                TeamId.X to (tricksObj?.optInt("X", 0) ?: 0),
-                TeamId.Y to (tricksObj?.optInt("Y", 0) ?: 0),
+                TeamId.X to (tricksObj?.optInt("X", 0) ?: 0).coerceIn(0, 13),
+                TeamId.Y to (tricksObj?.optInt("Y", 0) ?: 0).coerceIn(0, 13),
             ),
             cumulativePoints = mapOf(
-                TeamId.X to (ptsObj?.optInt("X", 0) ?: 0),
-                TeamId.Y to (ptsObj?.optInt("Y", 0) ?: 0),
+                TeamId.X to (ptsObj?.optInt("X", 0) ?: 0).coerceIn(-1000, 1000),
+                TeamId.Y to (ptsObj?.optInt("Y", 0) ?: 0).coerceIn(-1000, 1000),
             ),
             roundHistory = history,
             matchTargetScore = obj.optInt("matchTargetScore", current.matchTargetScore)
@@ -1507,6 +1512,8 @@ object DakSyncCodec {
             }
         }
 
+        if (order.size != 4 || order.toSet().size != 4) return null
+
         val bidsMap = mutableMapOf<SeatId, BidEntry>()
         obj.optJSONObject("bids")?.let { bObj ->
             for (seat in SeatId.entries) {
@@ -1632,7 +1639,7 @@ object DakSyncCodec {
             biddingOrder = order,
             currentBidderIndex = obj.optInt("currentBidderIndex", 0),
             bids = bidsMap,
-            highestBid = if (obj.isNull("highestBid")) null else obj.optInt("highestBid"),
+            highestBid = if (obj.isNull("highestBid")) null else obj.optInt("highestBid").coerceIn(0, 10),
             highestBidder = obj.optString("highestBidder").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
             activeTurnSeat = obj.optString("activeTurnSeat").takeIf { it.isNotEmpty() && it != "null" }?.let(SeatId::valueOf),
             selectedCardId = null,
@@ -1652,12 +1659,12 @@ object DakSyncCodec {
             lastCompletedTrick = lastTrick,
             trickResolution = savedTrickResolution,
             roundTricksWon = mapOf(
-                TeamId.X to (tricksObj?.optInt("X", 0) ?: 0),
-                TeamId.Y to (tricksObj?.optInt("Y", 0) ?: 0),
+                TeamId.X to (tricksObj?.optInt("X", 0) ?: 0).coerceIn(0, 13),
+                TeamId.Y to (tricksObj?.optInt("Y", 0) ?: 0).coerceIn(0, 13),
             ),
             cumulativePoints = mapOf(
-                TeamId.X to (ptsObj?.optInt("X", 0) ?: 0),
-                TeamId.Y to (ptsObj?.optInt("Y", 0) ?: 0),
+                TeamId.X to (ptsObj?.optInt("X", 0) ?: 0).coerceIn(-1000, 1000),
+                TeamId.Y to (ptsObj?.optInt("Y", 0) ?: 0).coerceIn(-1000, 1000),
             ),
             roundHistory = history,
             lastRoundScore = lastScore,

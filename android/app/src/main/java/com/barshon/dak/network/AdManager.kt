@@ -261,6 +261,20 @@ object AdManager {
     val isVungleInitialized: Boolean get() = vungleInitialized
 
     private val interstitialShowInFlight = AtomicBoolean(false)
+    private val rewardedShowInFlight = AtomicBoolean(false)
+
+    // Single-flight show guards (v51): a fullscreen SDK that never calls
+    // back must not wedge the placement (and the caller's continuation)
+    // for the whole process. The settled timeout below fires the same
+    // exactly-once terminal path as a real close/failure and resets
+    // every in-flight flag; a late SDK callback then no-ops on the
+    // settled guard. Timeouts are generous (Unity rewarded ran ~180s).
+    private const val INTERSTITIAL_SHOW_TIMEOUT_MS = 180_000L
+    private const val REWARDED_SHOW_TIMEOUT_MS = 240_000L
+
+    /** Guards [interstitialShowInFlight] claim + pending continuations. */
+    private val interstitialShowLock = Any()
+    private val pendingInterstitialContinuations = mutableListOf<() -> Unit>()
 
     /** One interstitial opportunity per finished match; see v46 notes. */
     @Volatile private var matchOverArmed: Boolean = false
@@ -676,7 +690,16 @@ object AdManager {
      * the remote cooldown. Exactly one [onContinue] fires.
      */
     fun showInterstitialIfReady(activity: Activity?, onContinue: () -> Unit) {
-        if (interstitialShowInFlight.get()) return
+        // Single-flight: a duplicate call joins the in-flight show; its
+        // continuation fires exactly once when that show settles (close,
+        // failure or timeout) instead of being dropped (caller hang) or
+        // starting a second fullscreen ad.
+        synchronized(interstitialShowLock) {
+            if (interstitialShowInFlight.get()) {
+                pendingInterstitialContinuations.add(onContinue)
+                return
+            }
+        }
         if (!matchOverArmed) {
             onContinue()
             return
@@ -698,16 +721,41 @@ object AdManager {
             onContinue()
             return
         }
-        if (!interstitialShowInFlight.compareAndSet(false, true)) return
+        synchronized(interstitialShowLock) {
+            if (!interstitialShowInFlight.compareAndSet(false, true)) {
+                pendingInterstitialContinuations.add(onContinue)
+                return
+            }
+        }
         var handled = false
+        var showTimeout: Runnable? = null
         fun finishOnce() {
-            if (!handled) {
+            val continuations: List<() -> Unit>
+            synchronized(interstitialShowLock) {
+                if (handled) return
                 handled = true
                 interstitialShowInFlight.set(false)
-                _isFullscreenAdShowing.value = false
-                onContinue()
-                preloadInterstitial(activity.applicationContext)
+                continuations = listOf(onContinue) + pendingInterstitialContinuations
+                pendingInterstitialContinuations.clear()
             }
+            showTimeout?.let { mainHandler.removeCallbacks(it) }
+            _isFullscreenAdShowing.value = false
+            continuations.forEach { runCatching { it() } }
+            preloadInterstitial(activity.applicationContext)
+        }
+        showTimeout = Runnable {
+            recordAdLoadError(
+                AdPlacement.INTERSTITIAL, -2,
+                "Interstitial show timed out with no SDK callback; reset",
+            )
+            finishOnce()
+        }.also { mainHandler.postDelayed(it, INTERSTITIAL_SHOW_TIMEOUT_MS) }
+        var shownPersisted = false
+        fun onInterstitialShown() {
+            if (shownPersisted) return
+            shownPersisted = true
+            _isFullscreenAdShowing.value = true
+            persistInterstitialShown(activity.applicationContext)
         }
         if (unityInterstitialReady) {
             unityInterstitialReady = false
@@ -715,10 +763,8 @@ object AdManager {
                 UnityAds.show(
                     activity, unityInterstitialPlacement(), UnityAdsShowOptions(),
                     object : IUnityAdsShowListener {
-                        override fun onUnityAdsShowStart(placementId: String) {
-                            _isFullscreenAdShowing.value = true
-                            persistInterstitialShown(activity.applicationContext)
-                        }
+                        override fun onUnityAdsShowStart(placementId: String) =
+                            onInterstitialShown()
 
                         override fun onUnityAdsShowClick(placementId: String) {}
 
@@ -753,10 +799,7 @@ object AdManager {
             }
             ad.adListener = object : InterstitialAdListener {
                 override fun onAdLoaded(baseAd: BaseAd) {}
-                override fun onAdStart(baseAd: BaseAd) {
-                    _isFullscreenAdShowing.value = true
-                    persistInterstitialShown(activity.applicationContext)
-                }
+                override fun onAdStart(baseAd: BaseAd) = onInterstitialShown()
 
                 override fun onAdImpression(baseAd: BaseAd) {}
                 override fun onAdEnd(baseAd: BaseAd) = finishOnce()
@@ -997,18 +1040,35 @@ object AdManager {
             return
         }
 
+        // Single-flight: claim before touching the SDK so a double-tap
+        // can never show (or grant) twice. The duplicate call still gets
+        // exactly one terminal callback.
+        if (!rewardedShowInFlight.compareAndSet(false, true)) {
+            onUnavailable(RewardedUnavailableReason.SHOW_FAILED)
+            return
+        }
         var rewardGranted = false
         var settled = false
+        var shownPersisted = false
+        var showTimeout: Runnable? = null
+        fun settleOnce(): Boolean {
+            if (settled) return false
+            settled = true
+            showTimeout?.let { mainHandler.removeCallbacks(it) }
+            rewardedShowInFlight.set(false)
+            _isFullscreenAdShowing.value = false
+            _isRewardedAdReady.value = false
+            return true
+        }
         fun onShown() {
+            if (shownPersisted) return
+            shownPersisted = true
             _isFullscreenAdShowing.value = true
             persistRewardedShown(activity.applicationContext)
         }
         fun onClosed() {
-            _isFullscreenAdShowing.value = false
-            _isRewardedAdReady.value = false
+            if (!settleOnce()) return
             preloadRewardedAd(activity.applicationContext)
-            if (settled) return
-            settled = true
             if (rewardGranted) {
                 if (rewardKey != null) clearPendingReward(activity.applicationContext)
                 onRewardEarned()
@@ -1017,14 +1077,22 @@ object AdManager {
             }
         }
         fun onShowFailed(code: Int, message: String) {
+            if (!settleOnce()) return
             recordAdLoadError(AdPlacement.REWARDED, code, message)
-            _isFullscreenAdShowing.value = false
-            _isRewardedAdReady.value = false
             preloadRewardedAd(activity.applicationContext)
-            if (settled) return
-            settled = true
             onUnavailable(RewardedUnavailableReason.SHOW_FAILED)
         }
+        // Settled timeout/reset: no terminal SDK callback within the
+        // window settles as a close (granting if the reward already
+        // landed) and frees the flight; late callbacks no-op above,
+        // except a late grantReward still persists the pending reward.
+        showTimeout = Runnable {
+            recordAdLoadError(
+                AdPlacement.REWARDED, -2,
+                "Rewarded show timed out with no SDK callback; reset",
+            )
+            onClosed()
+        }.also { mainHandler.postDelayed(it, REWARDED_SHOW_TIMEOUT_MS) }
         fun grantReward() {
             rewardGranted = true
             if (rewardKey != null) persistPendingReward(activity.applicationContext, rewardKey)
@@ -1060,7 +1128,9 @@ object AdManager {
             val ad = vungleRewarded
             vungleRewarded = null
             if (ad == null) {
-                onUnavailable(RewardedUnavailableReason.NOT_LOADED_YET)
+                if (settleOnce()) {
+                    onUnavailable(RewardedUnavailableReason.NOT_LOADED_YET)
+                }
                 return
             }
             ad.adListener = object : RewardedAdListener {
