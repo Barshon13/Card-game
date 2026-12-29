@@ -59,8 +59,8 @@ android {
         applicationId = "com.barshon.dak"
         minSdk = 24 // Android 7.0+ (was 26/Android 8; 21 failed CI manifest merge, a dependency needs >21)
         targetSdk = 36
-        versionCode = 49
-        versionName = "1.3.8"
+        versionCode = 50
+        versionName = "1.3.9"
 
         vectorDrawables {
             useSupportLibrary = true
