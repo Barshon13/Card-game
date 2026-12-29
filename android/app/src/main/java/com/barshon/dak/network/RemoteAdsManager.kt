@@ -54,6 +54,15 @@ data class RemoteAdConfig(
     val unityBannerPlacement: String = "",
     val unityInterstitialPlacement: String = "",
     val unityRewardedPlacement: String = "",
+    /**
+     * v50: fullscreen (interstitial + rewarded) waterfall order.
+     * Unity rewarded ran up to ~180s on Barshon's phone, so Vungle
+     * (shorter ads) loads first and Unity is the fallback. Banner is
+     * unaffected (Unity first, SponsorAdBanner). Remote/Admin can
+     * flip this back to Unity-first without a new build; missing
+     * field (old Admin save) keeps the Vungle-first default.
+     */
+    val fullscreenVungleFirst: Boolean = true,
     val minRequiredVersionCode: Int = BuildConfig.VERSION_CODE,
     val latestVersionCode: Int = BuildConfig.VERSION_CODE,
     val updateTitle: String = DEFAULT_UPDATE_TITLE,
@@ -122,6 +131,7 @@ data class RemoteAdConfig(
         .put("unityBannerPlacement", unityBannerPlacement)
         .put("unityInterstitialPlacement", unityInterstitialPlacement)
         .put("unityRewardedPlacement", unityRewardedPlacement)
+        .put("fullscreenVungleFirst", fullscreenVungleFirst)
         .put("minRequiredVersionCode", minRequiredVersionCode)
         .put("latestVersionCode", latestVersionCode)
         .put("updateTitle", updateTitle)
@@ -825,6 +835,7 @@ object RemoteAdsManager {
             unityBannerPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityBannerPlacement", "")),
             unityInterstitialPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityInterstitialPlacement", "")),
             unityRewardedPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityRewardedPlacement", "")),
+            fullscreenVungleFirst = obj.optBoolean("fullscreenVungleFirst", true),
             minRequiredVersionCode = minReq,
             latestVersionCode = latest,
             updateTitle = updateTitle,
