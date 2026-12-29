@@ -1024,3 +1024,4 @@ fun dakStringsFor(language: AppLanguage): DakStrings = when (language) {
 }
 
 val LocalDakStrings = staticCompositionLocalOf { EnglishDakStrings }
+ val DakStrings.selectedLabel: String get() = if (language == AppLanguage.BENGALI) "বাছাই করা" else "selected"
