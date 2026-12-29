@@ -488,3 +488,4 @@ object DakPacketCodec {
         }
         seats
 }
+.getOrNull()}
