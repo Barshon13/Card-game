@@ -93,10 +93,11 @@ fun DirectBannerBar(
     val remoteCfg by RemoteAdsManager.config.collectAsStateWithLifecycle()
     val configLoaded by RemoteAdsManager.configLoaded.collectAsStateWithLifecycle()
     val isAdsInitialized by AdManager.isInitializedState.collectAsStateWithLifecycle()
-    val eligible = configLoaded && remoteCfg.isBannerEnabled
+    val eligible = configLoaded && remoteCfg.isBannerEnabled &&
+        (remoteCfg.unityEnabled || remoteCfg.vungleEnabled)
 
-    LaunchedEffect(eligible, isAdsInitialized) {
-        if (eligible && !isAdsInitialized) {
+    LaunchedEffect(eligible, isAdsInitialized, remoteCfg.unityEnabled, remoteCfg.vungleEnabled) {
+        if (eligible) {
             AdManager.initializeIfAllowed(context)
         }
         if (eligible) {
@@ -124,7 +125,11 @@ fun DirectBannerBar(
     }
 
     val retryHandler = remember { Handler(Looper.getMainLooper()) }
-    val network = remember { mutableStateOf(BannerNetwork.UNITY) }
+    val network = remember(remoteCfg.unityEnabled, remoteCfg.vungleEnabled) {
+        mutableStateOf(
+            if (remoteCfg.unityEnabled) BannerNetwork.UNITY else BannerNetwork.VUNGLE,
+        )
+    }
     val attempt = remember { mutableIntStateOf(0) }
     val consecutiveFailures = remember { mutableIntStateOf(0) }
     val bannerLoaded = remember { mutableStateOf(false) }
@@ -163,11 +168,13 @@ fun DirectBannerBar(
                 "${network.value} banner load timed out; reset",
             )
             bannerLoaded.value = false
-            if (network.value == BannerNetwork.UNITY) {
+            if (network.value == BannerNetwork.UNITY && remoteCfg.vungleEnabled) {
                 network.value = BannerNetwork.VUNGLE
                 attempt.intValue++
             } else {
-                scheduleRetry(BannerNetwork.UNITY)
+                scheduleRetry(
+                    if (remoteCfg.unityEnabled) BannerNetwork.UNITY else BannerNetwork.VUNGLE,
+                )
             }
         }
     }
@@ -179,9 +186,10 @@ fun DirectBannerBar(
         bannerLoaded.value = false
         when (network.value) {
             BannerNetwork.UNITY -> {
-                if (!AdManager.isUnityInitialized) {
-                    // Unity init failed/pending: go straight to Vungle.
-                    network.value = BannerNetwork.VUNGLE
+                if (!remoteCfg.unityEnabled || !AdManager.isUnityInitialized) {
+                    // Unity off/init failed: go straight to Vungle if enabled.
+                    if (remoteCfg.vungleEnabled) network.value = BannerNetwork.VUNGLE
+                    else scheduleRetry(BannerNetwork.UNITY)
                     null
                 } else {
                     BannerView(
@@ -217,8 +225,10 @@ fun DirectBannerBar(
                                 )
                                 // Waterfall: swap to Vungle immediately.
                                 bannerLoaded.value = false
-                                network.value = BannerNetwork.VUNGLE
-                                attempt.intValue++
+                                if (remoteCfg.vungleEnabled) {
+                                    network.value = BannerNetwork.VUNGLE
+                                    attempt.intValue++
+                                } else scheduleRetry(BannerNetwork.UNITY)
                             }
                         })
                         load()
@@ -226,8 +236,10 @@ fun DirectBannerBar(
                 }
             }
             BannerNetwork.VUNGLE -> {
-                if (!AdManager.isVungleInitialized) {
-                    scheduleRetry(BannerNetwork.UNITY)
+                if (!remoteCfg.vungleEnabled || !AdManager.isVungleInitialized) {
+                    scheduleRetry(
+                        if (remoteCfg.unityEnabled) BannerNetwork.UNITY else BannerNetwork.VUNGLE,
+                    )
                     null
                 } else {
                     VungleBannerView(
@@ -259,7 +271,9 @@ fun DirectBannerBar(
                                     "Vungle banner: ${adError.localizedMessage}",
                                 )
                                 bannerLoaded.value = false
-                                scheduleRetry(BannerNetwork.UNITY)
+                                scheduleRetry(
+                                    if (remoteCfg.unityEnabled) BannerNetwork.UNITY else BannerNetwork.VUNGLE,
+                                )
                             }
 
                             override fun onAdFailedToPlay(baseAd: BaseAd, adError: VungleError) {
@@ -268,7 +282,9 @@ fun DirectBannerBar(
                                     "Vungle banner show: ${adError.localizedMessage}",
                                 )
                                 bannerLoaded.value = false
-                                scheduleRetry(BannerNetwork.UNITY)
+                                scheduleRetry(
+                                    if (remoteCfg.unityEnabled) BannerNetwork.UNITY else BannerNetwork.VUNGLE,
+                                )
                             }
                         }
                         load()

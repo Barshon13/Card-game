@@ -47,6 +47,14 @@ data class RemoteAdConfig(
     val rewardedThemeEnabled: Boolean = false,
     val rewardedCooldownSec: Int = DEFAULT_REWARDED_COOLDOWN_SEC,
     val rewardedDailyCap: Int = DEFAULT_REWARDED_DAILY_CAP,
+    /** v57 network switches. Default: Vungle only, Unity off. Missing
+     * fields in an old Admin/RTDB save keep that default. */
+    val unityEnabled: Boolean = false,
+    val vungleEnabled: Boolean = true,
+    /** Remote app/game IDs for the already-integrated SDKs; blank = compiled ID.
+     * A brand-new network still needs its SDK in a new build. */
+    val unityGameId: String = "",
+    val vungleAppId: String = "",
     /** Unity placement overrides (v49); blank = compiled dashboard ID. */
     val unityBannerPlacement: String = "",
     val unityInterstitialPlacement: String = "",
@@ -114,8 +122,13 @@ data class RemoteAdConfig(
         get() = isDirectAdsEnabled && rewardedThemeEnabled
 
     /** True when at least one placement could actually load an ad. */
+    val isUnityEnabled: Boolean get() = isDirectAdsEnabled && unityEnabled
+    val isVungleEnabled: Boolean get() = isDirectAdsEnabled && vungleEnabled
+
+    /** True when at least one placement could actually load an ad. */
     val anyPlacementEnabled: Boolean
-        get() = isBannerEnabled || isInterstitialEnabled || isRewardedEnabled
+        get() = (isUnityEnabled || isVungleEnabled) &&
+            (isBannerEnabled || isInterstitialEnabled || isRewardedEnabled)
 
     val hasValidClickUrl: Boolean
         get() = isSafeHttpsUrl(clickUrl)
@@ -140,6 +153,10 @@ data class RemoteAdConfig(
         .put("rewardedThemeEnabled", rewardedThemeEnabled)
         .put("rewardedCooldownSec", rewardedCooldownSec)
         .put("rewardedDailyCap", rewardedDailyCap)
+        .put("unityEnabled", unityEnabled)
+        .put("vungleEnabled", vungleEnabled)
+        .put("unityGameId", unityGameId)
+        .put("vungleAppId", vungleAppId)
         .put("unityBannerPlacement", unityBannerPlacement)
         .put("unityInterstitialPlacement", unityInterstitialPlacement)
         .put("unityRewardedPlacement", unityRewardedPlacement)
@@ -1043,6 +1060,10 @@ object RemoteAdsManager {
             rewardedThemeEnabled = rewardedThemeEnabled,
             rewardedCooldownSec = rewardedCooldownSec,
             rewardedDailyCap = rewardedDailyCap,
+            unityEnabled = obj.optBoolean("unityEnabled", false),
+            vungleEnabled = obj.optBoolean("vungleEnabled", true),
+            unityGameId = RemoteAdConfig.sanitizePlacementId(obj.optString("unityGameId", "")),
+            vungleAppId = RemoteAdConfig.sanitizePlacementId(obj.optString("vungleAppId", "")),
             unityBannerPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityBannerPlacement", "")),
             unityInterstitialPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityInterstitialPlacement", "")),
             unityRewardedPlacement = RemoteAdConfig.sanitizePlacementId(obj.optString("unityRewardedPlacement", "")),

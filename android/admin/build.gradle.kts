@@ -22,8 +22,8 @@ android {
         applicationId = "com.barshon.dak.admin"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.6"
+        versionCode = 8
+        versionName = "1.7"
     }
 
     // Reuse the Dak release keystore when CI provides it (decoded to

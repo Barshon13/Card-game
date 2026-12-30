@@ -110,6 +110,18 @@
       "updatedAt": {
         ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 9999999999999"
       },
+      "unityEnabled": {
+        ".validate": "newData.isBoolean()"
+      },
+      "vungleEnabled": {
+        ".validate": "newData.isBoolean()"
+      },
+      "unityGameId": {
+        ".validate": "newData.isString() && newData.val().matches(/^([A-Za-z0-9_-]{1,64})?$/)"
+      },
+      "vungleAppId": {
+        ".validate": "newData.isString() && newData.val().matches(/^([A-Za-z0-9_-]{1,64})?$/)"
+      },
       "unityBannerPlacement": {
         ".validate": "newData.isString() && newData.val().matches(/^([A-Za-z0-9_-]{1,64})?$/)"
       },

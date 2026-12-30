@@ -121,6 +121,11 @@ data class AdminConfig(
     val rewardedThemeEnabled: Boolean = true,
     val rewardedCooldownSec: Int = 900,
     val rewardedDailyCap: Int = 8,
+    // v57: Vungle only by default; Unity off until Barshon turns it on.
+    val unityEnabled: Boolean = false,
+    val vungleEnabled: Boolean = true,
+    val unityGameId: String = "800560219",
+    val vungleAppId: String = "6b2feed39f50059c6e7f4ab8",
     val unityBannerPlacement: String = "DAK_BANNER",
     val unityInterstitialPlacement: String = "DAK_INTERSTITIAL",
     val unityRewardedPlacement: String = "DAK_REWARDED",
@@ -131,7 +136,7 @@ data class AdminConfig(
     val vungleInterstitialPlacement: String = "DAK_INTERSTITIAL-8998352",
     val vungleRewardedPlacement: String = "DAK_REWARDED-8122290",
     val minRequiredVersionCode: Int = 48,
-    val latestVersionCode: Int = 53,
+    val latestVersionCode: Int = 57,
     /** Version actually serving on Play; Force above this locks players out. */
     val playLiveVersionCode: Int = 50,
     val updateTitle: String = "Update Available",
@@ -162,6 +167,10 @@ data class AdminConfig(
         "rewardedThemeEnabled" to rewardedThemeEnabled,
         "rewardedCooldownSec" to rewardedCooldownSec,
         "rewardedDailyCap" to rewardedDailyCap,
+        "unityEnabled" to unityEnabled,
+        "vungleEnabled" to vungleEnabled,
+        "unityGameId" to unityGameId.trim(),
+        "vungleAppId" to vungleAppId.trim(),
         "unityBannerPlacement" to unityBannerPlacement.trim(),
         "unityInterstitialPlacement" to unityInterstitialPlacement.trim(),
         "unityRewardedPlacement" to unityRewardedPlacement.trim(),
@@ -202,6 +211,7 @@ data class AdminConfig(
     fun toLegacyMap(): Map<String, Any?> {
         val full = toMap().toMutableMap()
         listOf(
+            "unityEnabled", "vungleEnabled", "unityGameId", "vungleAppId",
             "unityBannerPlacement", "unityInterstitialPlacement", "unityRewardedPlacement",
             "fullscreenVungleFirst", "vungleBannerPlacement", "vungleInterstitialPlacement",
             "vungleRewardedPlacement", "playLiveVersionCode",
@@ -238,6 +248,10 @@ data class AdminConfig(
                 rewardedThemeEnabled = bool("rewardedThemeEnabled", d.rewardedThemeEnabled),
                 rewardedCooldownSec = int("rewardedCooldownSec", d.rewardedCooldownSec).coerceIn(60, 3600),
                 rewardedDailyCap = int("rewardedDailyCap", d.rewardedDailyCap).coerceIn(1, 20),
+                unityEnabled = bool("unityEnabled", d.unityEnabled),
+                vungleEnabled = bool("vungleEnabled", d.vungleEnabled),
+                unityGameId = str("unityGameId", d.unityGameId),
+                vungleAppId = str("vungleAppId", d.vungleAppId),
                 unityBannerPlacement = str("unityBannerPlacement", d.unityBannerPlacement),
                 unityInterstitialPlacement = str("unityInterstitialPlacement", d.unityInterstitialPlacement),
                 unityRewardedPlacement = str("unityRewardedPlacement", d.unityRewardedPlacement),
@@ -710,6 +724,7 @@ private fun AdminHome(auth: FirebaseAuth) {
         }
         val placementPattern = Regex("^([A-Za-z0-9_-]{1,64})?$")
         if (listOf(
+                config.unityGameId, config.vungleAppId,
                 config.unityBannerPlacement, config.unityInterstitialPlacement,
                 config.unityRewardedPlacement, config.vungleBannerPlacement,
                 config.vungleInterstitialPlacement, config.vungleRewardedPlacement,
@@ -1162,7 +1177,8 @@ private fun DashboardTab(
             color = Cream, fontSize = 14.sp,
         )
         Text(
-            "Fullscreen আগে: ${if (config.fullscreenVungleFirst) "Vungle (ছোট)" else "Unity"}" +
+            "Network: Unity ${if (config.unityEnabled) "on" else "off"} · Vungle ${if (config.vungleEnabled) "on" else "off"}" +
+                " · Fullscreen আগে: ${if (config.fullscreenVungleFirst) "Vungle (ছোট)" else "Unity"}" +
                 " · Unity ${config.unityBannerPlacement}/${config.unityInterstitialPlacement}/${config.unityRewardedPlacement}" +
                 " · Vungle ${config.vungleBannerPlacement}/${config.vungleInterstitialPlacement}/${config.vungleRewardedPlacement}",
             color = Muted, fontSize = 12.sp,
@@ -1303,7 +1319,9 @@ private fun ControlTab(
     GlassCard(Modifier.fillMaxWidth()) {
         SectionTitle("📺", "বিজ্ঞাপন")
         ToggleRow("🔌", "সব ads", config.enabled) { onChange(config.copy(enabled = it)) }
-        ToggleRow("🎯", "Ads (Unity+Vungle)", config.admobEnabled) { onChange(config.copy(admobEnabled = it)) }
+        ToggleRow("🎯", "Ads (direct network)", config.admobEnabled) { onChange(config.copy(admobEnabled = it)) }
+        ToggleRow("🟣", "Vungle ads", config.vungleEnabled) { onChange(config.copy(vungleEnabled = it)) }
+        ToggleRow("⚪", "Unity ads", config.unityEnabled) { onChange(config.copy(unityEnabled = it)) }
         ToggleRow("🖼️", "Banner", config.bannerEnabled) { onChange(config.copy(bannerEnabled = it)) }
         ToggleRow("🏠", "Home-এ banner", config.showBannerOnHome) { onChange(config.copy(showBannerOnHome = it)) }
         ToggleRow("🎬", "Match শেষে interstitial", config.showInterstitialAfterMatch) {
@@ -1335,6 +1353,7 @@ private fun ControlTab(
                         enabled = true, admobEnabled = true, bannerEnabled = true,
                         showBannerOnHome = true, showInterstitialAfterMatch = true,
                         rewardedThemeEnabled = true, fullscreenVungleFirst = true,
+                        unityEnabled = false, vungleEnabled = true,
                     )
                 )
             }) { Text("✅ সব ads") }
@@ -1444,6 +1463,10 @@ private fun ControlTab(
     }
 
     GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("🆔", "Ads code (remote — build লাগবে না)")
+        Text("নতুন network যোগ করতে SDKসহ build লাগবে; Unity/Vungle-এর code এখান থেকে বদলানো যাবে।", color = Muted, fontSize = 12.sp)
+        TextField("Unity Game ID", config.unityGameId) { onChange(config.copy(unityGameId = it)) }
+        TextField("Vungle App ID", config.vungleAppId) { onChange(config.copy(vungleAppId = it)) }
         SectionTitle("🆔", "Unity placement ID (remote)")
         TextField("Unity Banner", config.unityBannerPlacement) { onChange(config.copy(unityBannerPlacement = it)) }
         TextField("Unity Interstitial", config.unityInterstitialPlacement) { onChange(config.copy(unityInterstitialPlacement = it)) }

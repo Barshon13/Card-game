@@ -149,6 +149,28 @@ class RemoteAdsManagerTest {
     }
 
     @Test
+    fun `vungle only by default and network codes are remote`() {
+        assertEquals(false, RemoteAdConfig().unityEnabled)
+        assertEquals(true, RemoteAdConfig().vungleEnabled)
+        val missing = RemoteAdsManager.parseJson("{}")
+        assertEquals(false, missing.unityEnabled)
+        assertEquals(true, missing.vungleEnabled)
+        val parsed = RemoteAdsManager.parseJson(
+            "{\"unityEnabled\":true,\"vungleEnabled\":false," +
+                "\"unityGameId\":\"123456\",\"vungleAppId\":\"abc123\"}",
+        )
+        assertEquals(true, parsed.unityEnabled)
+        assertEquals(false, parsed.vungleEnabled)
+        assertEquals("123456", parsed.unityGameId)
+        assertEquals("abc123", parsed.vungleAppId)
+        val restored = RemoteAdsManager.parseJson(parsed.toJsonString())
+        assertEquals(true, restored.unityEnabled)
+        assertEquals(false, restored.vungleEnabled)
+        assertEquals("123456", restored.unityGameId)
+        assertEquals("abc123", restored.vungleAppId)
+    }
+
+    @Test
     fun `vungle placements and announcement schedule parse and round trip`() {
         val parsed = RemoteAdsManager.parseJson(
             "{\"vungleRewardedPlacement\":\"DAK_REWARDED-8122290\"," +

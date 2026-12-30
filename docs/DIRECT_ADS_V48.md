@@ -95,3 +95,17 @@ remote-controlled by `fullscreenVungleFirst` in `remote-ads.json`
 `false` to return to Unity-first fullscreen without a new build.
 If Vungle init hangs, fullscreen preload falls back to Unity after
 8 seconds instead of waiting forever.
+
+## v57 update (2026-12-30)
+
+Default is **Vungle only**: `unityEnabled=false`, `vungleEnabled=true`
+(missing fields in an old Admin/RTDB save keep this default). Admin has
+Unity/Vungle toggles and remote fields for every existing-network code:
+Unity Game ID, Vungle App ID, and all six placement IDs. Changing those
+needs no build (Admin Save -> Firebase + GitHub remote-ads.json; deploy
+the updated database.rules.json for the new Firebase fields).
+
+Limit: a **brand-new ad network cannot be added by remote code alone**.
+Its SDK, initialization, load/show callbacks, privacy/Data safety
+declarations and app-ads.txt entry must be integrated in a new build;
+after that one build, its switches/IDs can be remote like Unity/Vungle.

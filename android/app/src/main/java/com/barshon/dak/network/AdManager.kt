@@ -231,6 +231,10 @@ object AdManager {
     // v49: placement IDs are remote-overridable (remote-ads.json / Admin
     // RTDB) so a dashboard rename needs no new build; blank/invalid
     // remote values fall back to the compiled dashboard IDs above.
+    fun unityGameId(): String =
+        RemoteAdsManager.config.value.unityGameId.ifBlank { UNITY_GAME_ID }
+    fun vungleAppId(): String =
+        RemoteAdsManager.config.value.vungleAppId.ifBlank { VUNGLE_APP_ID }
     fun unityBannerPlacement(): String =
         RemoteAdsManager.config.value.unityBannerPlacement.ifBlank { UNITY_BANNER_PLACEMENT }
     fun unityInterstitialPlacement(): String =
@@ -342,6 +346,15 @@ object AdManager {
 
     /** Drops ready ads loaded under a placement ID that is no longer current. */
     private fun invalidateStaleReadyAds() {
+        val cfg = RemoteAdsManager.config.value
+        if (!cfg.unityEnabled) {
+            unityInterstitialReady = false; unityInterstitialPlacementId = null
+            unityRewardedReady = false; unityRewardedPlacementId = null
+        }
+        if (!cfg.vungleEnabled) {
+            vungleInterstitial = null; vungleInterstitialPlacementId = null
+            vungleRewarded = null; vungleRewardedPlacementId = null
+        }
         if (unityInterstitialReady &&
             unityInterstitialPlacementId != unityInterstitialPlacement()
         ) {
@@ -439,7 +452,8 @@ object AdManager {
             preloadInterstitial(appContext)
             preloadRewardedAd(appContext)
         }
-        if (!unityInitialized && !unityInitializing) {
+        val cfg = RemoteAdsManager.config.value
+        if (cfg.unityEnabled && !unityInitialized && !unityInitializing) {
             unityInitializing = true
             val attempt = unityInitAttempt.incrementAndGet()
             // No callback within the window: reset the flag so a later
@@ -462,7 +476,7 @@ object AdManager {
             mainHandler.postDelayed(initTimeout, INIT_TIMEOUT_MS)
             runCatching {
                 UnityAds.initialize(
-                    appContext, UNITY_GAME_ID, false,
+                    appContext, unityGameId(), false,
                     object : IUnityAdsInitializationListener {
                         override fun onInitializationComplete() {
                             mainHandler.removeCallbacks(initTimeout)
@@ -502,7 +516,7 @@ object AdManager {
                 Log.w(TAG, "Unity init exception: ${it.message}")
             }
         }
-        if (!vungleInitialized && !vungleInitializing) {
+        if (cfg.vungleEnabled && !vungleInitialized && !vungleInitializing) {
             vungleInitializing = true
             val attempt = vungleInitAttempt.incrementAndGet()
             val initTimeout = Runnable {
@@ -523,7 +537,7 @@ object AdManager {
             }
             mainHandler.postDelayed(initTimeout, INIT_TIMEOUT_MS)
             runCatching {
-                VungleAds.init(appContext, VUNGLE_APP_ID, object : InitializationListener {
+                VungleAds.init(appContext, vungleAppId(), object : InitializationListener {
                     override fun onSuccess() {
                         mainHandler.removeCallbacks(initTimeout)
                         if (attempt == vungleInitAttempt.get()) {
@@ -695,8 +709,10 @@ object AdManager {
             return
         }
         if (interstitialReady() || isLoadingInterstitial) return
-        val vungleFirst = !forceUnityFirst &&
-            RemoteAdsManager.config.value.fullscreenVungleFirst
+        val cfg = RemoteAdsManager.config.value
+        if (!cfg.unityEnabled && !cfg.vungleEnabled) return
+        val vungleFirst = cfg.vungleEnabled &&
+            (!cfg.unityEnabled || (!forceUnityFirst && cfg.fullscreenVungleFirst))
         if (vungleFirst && !vungleInitialized && vungleInitializing) {
             // Wait for Vungle init (its callback re-preloads), but
             // never forever: fall back to Unity after 8s.
@@ -710,14 +726,16 @@ object AdManager {
         isLoadingInterstitial = true
         if (vungleFirst && vungleInitialized) {
             loadVungleInterstitial(appContext) { vCode, vMsg ->
-                Log.w(TAG, "Vungle interstitial failed: $vMsg; trying Unity")
-                loadUnityInterstitial(appContext) { uCode, uMsg ->
-                    failInterstitialLoad(uCode, "$uMsg (after $vMsg)")
-                }
+                if (cfg.unityEnabled && unityInitialized) {
+                    Log.w(TAG, "Vungle interstitial failed: $vMsg; trying Unity")
+                    loadUnityInterstitial(appContext) { uCode, uMsg ->
+                        failInterstitialLoad(uCode, "$uMsg (after $vMsg)")
+                    }
+                } else failInterstitialLoad(vCode, vMsg)
             }
         } else {
             loadUnityInterstitial(appContext) { uCode, uMsg ->
-                if (vungleInitialized) {
+                if (cfg.vungleEnabled && vungleInitialized) {
                     Log.w(TAG, "Unity interstitial failed: $uMsg; trying Vungle")
                     loadVungleInterstitial(appContext) { vCode, vMsg ->
                         failInterstitialLoad(vCode, "$vMsg (after $uMsg)")
@@ -1021,7 +1039,9 @@ object AdManager {
         if (rewardedReady() || isLoadingRewarded) {
             return
         }
-        val vungleFirst = !forceUnityFirst && cfg.fullscreenVungleFirst
+        if (!cfg.unityEnabled && !cfg.vungleEnabled) return
+        val vungleFirst = cfg.vungleEnabled &&
+            (!cfg.unityEnabled || (!forceUnityFirst && cfg.fullscreenVungleFirst))
         if (vungleFirst && !vungleInitialized && vungleInitializing) {
             mainHandler.postDelayed({
                 if (!vungleInitialized && !rewardedReady() && !isLoadingRewarded) {
@@ -1033,14 +1053,16 @@ object AdManager {
         isLoadingRewarded = true
         if (vungleFirst && vungleInitialized) {
             loadVungleRewarded(appContext) { vCode, vMsg ->
-                Log.w(TAG, "Vungle rewarded failed: $vMsg; trying Unity")
-                loadUnityRewarded(appContext) { uCode, uMsg ->
-                    failRewardedLoad(uCode, "$uMsg (after $vMsg)")
-                }
+                if (cfg.unityEnabled && unityInitialized) {
+                    Log.w(TAG, "Vungle rewarded failed: $vMsg; trying Unity")
+                    loadUnityRewarded(appContext) { uCode, uMsg ->
+                        failRewardedLoad(uCode, "$uMsg (after $vMsg)")
+                    }
+                } else failRewardedLoad(vCode, vMsg)
             }
         } else {
             loadUnityRewarded(appContext) { uCode, uMsg ->
-                if (vungleInitialized) {
+                if (cfg.vungleEnabled && vungleInitialized) {
                     Log.w(TAG, "Unity rewarded failed: $uMsg; trying Vungle")
                     loadVungleRewarded(appContext) { vCode, vMsg ->
                         failRewardedLoad(vCode, "$vMsg (after $uMsg)")
