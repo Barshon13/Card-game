@@ -8,7 +8,7 @@
   "rewardedThemeEnabled": true,
   "rewardedCooldownSec": 900,
   "rewardedDailyCap": 8,
-  "unityEnabled": false,
+  "unityEnabled": true,
   "vungleEnabled": true,
   "unityGameId": "800560219",
   "vungleAppId": "6b2feed39f50059c6e7f4ab8",
